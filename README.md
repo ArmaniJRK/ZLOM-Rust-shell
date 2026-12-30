@@ -1,3 +1,4 @@
+English [README.en.md](https://github.com/ArmaniJRK/ZLOM-Rust-shell/blob/main/README.en.md)
 
 # ZLOM — powłoka w Rust
 
