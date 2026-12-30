@@ -148,6 +148,14 @@ expansion — not the insides of scripts or other programs.
 - `Programs/zlom/tests/integration.rs` — end-to-end binary tests.
 - `Translations/` — code translators (library + `translate` CLI).
 
+## Translations
+
+The `Translations/` directory holds bidirectional code translators
+between Rust, Python, Kotlin, JavaScript (Node.js), C, C++ and
+Ruby — a Rust library plus the `translate` CLI that programs can
+use to automatically translate scripts to Rust and back.
+Details: `Translations/README.en.md`.
+
 ## License
 
 MIT, see `LICENSE`.

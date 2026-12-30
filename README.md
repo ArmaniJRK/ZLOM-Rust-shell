@@ -150,6 +150,14 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 - `Programs/zlom/tests/integration.rs` — testy end-to-end binarki.
 - `Translations/` — tłumacze kodu (biblioteka + CLI `translate`).
 
+## Translations
+
+W katalogu `Translations/` mieszkają dwukierunkowe tłumacze kodu
+między Rustem, Pythonem, Kotlinem, JavaScriptem (Node.js), C, C++
+i Ruby — biblioteka Rust plus CLI `translate`, z których programy
+mogą automatycznie tłumaczyć skrypty na Rust i odwrotnie.
+Szczegóły: `Translations/README.md`.
+
 ## Licencja
 
 MIT, patrz `LICENSE`.
