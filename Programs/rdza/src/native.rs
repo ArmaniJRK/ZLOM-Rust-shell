@@ -57,6 +57,38 @@ pub struct Manifest {
     pub workspace_members: Vec<String>,
 }
 
+/// Kanoniczna, bezwzględna ścieżka katalogu projektu. Root manifestu
+/// bywa względny (cola odpalana z katalogu projektu daje "."),
+/// a zależności `path:../../Translations` rozwiązywane względem
+/// niego muszą trafić do rustc jako ścieżki bezwzględne — inaczej
+/// rustc, uruchamiany z cwd zależności, szuka ich względem złego
+/// katalogu (`./../../Translations/src/lib.rs` z wnętrza
+/// Translations). Wielkość liter zachowana (Programs != programs).
+pub fn absolute_root(root: &Path) -> PathBuf {
+    if let Ok(canon) = root.canonicalize() {
+        return canon;
+    }
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(root)
+    };
+    // Leksykalna normalizacja `.`/`..` dla nieistniejących katalogów.
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
 pub fn manifest_path(root: &Path) -> Option<PathBuf> {
     ["Cola.rdza", "Cargo.rdza"]
         .iter()
@@ -94,10 +126,7 @@ pub fn workspace_member_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(members
         .iter()
         .filter(|m| !exclude.contains(m))
-        .map(|m| {
-            let r = root.join(m);
-            r.canonicalize().unwrap_or(r)
-        })
+        .map(|m| absolute_root(&absolute_root(root).join(m)))
         .collect())
 }
 
@@ -195,6 +224,8 @@ fn find_workspace_member(from: &Path, name: &str) -> Result<Manifest, String> {
 }
 
 pub fn load_manifest(root: &Path) -> Result<Manifest, String> {
+    let root_buf = absolute_root(root);
+    let root = &root_buf;
     let path = manifest_path(root)
         .ok_or_else(|| format!("cola: brak Cola.rdza/Cargo.rdza w {}", root.display()))?;
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -208,7 +239,7 @@ pub fn load_manifest(root: &Path) -> Result<Manifest, String> {
         // budowani są tylko członkowie (native_command).
         if doc.block("workspace").is_some() {
             return Ok(Manifest {
-                root: root.to_path_buf(),
+                root: root_buf.clone(),
                 name: root
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -273,7 +304,7 @@ pub fn load_manifest(root: &Path) -> Result<Manifest, String> {
         p.is_file().then_some(p)
     };
     Ok(Manifest {
-        root: root.to_path_buf(),
+        root: root_buf.clone(),
         name,
         version: pkg.get_str("version").unwrap_or("0.1.0").to_string(),
         edition: pkg.get_str("edition").unwrap_or("2021").to_string(),
@@ -406,10 +437,51 @@ fn rustc() -> PathBuf {
 }
 
 fn run_cmd(program: &Path, args: &[String], cwd: &Path) -> Result<i32, String> {
+    run_cmd_env(program, args, cwd, &[])
+}
+
+/// Jak cargo: env!("CARGO_PKG_VERSION") i env!("CARGO_MANIFEST_DIR")
+/// w kodzie kompilowanego crate'a muszą działać też natywnie.
+fn manifest_env(manifest: &Manifest) -> Vec<(String, String)> {
+    let (maj, min, pat) = {
+        let mut it = manifest.version.split(['.', '-']);
+        (
+            it.next().unwrap_or("0").to_string(),
+            it.next().unwrap_or("0").to_string(),
+            it.next().unwrap_or("0").to_string(),
+        )
+    };
+    vec![
+        ("CARGO".into(), "cola".into()),
+        ("CARGO_PKG_NAME".into(), manifest.name.clone()),
+        ("CARGO_PKG_VERSION".into(), manifest.version.clone()),
+        ("CARGO_PKG_VERSION_MAJOR".into(), maj),
+        ("CARGO_PKG_VERSION_MINOR".into(), min),
+        ("CARGO_PKG_VERSION_PATCH".into(), pat),
+        (
+            "CARGO_MANIFEST_DIR".into(),
+            manifest.root.to_string_lossy().into_owned(),
+        ),
+        (
+            "CARGO_MANIFEST_PATH".into(),
+            manifest_path(&manifest.root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+    ]
+}
+
+fn run_cmd_env(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+) -> Result<i32, String> {
     eprintln!("[cola:native] {} {}", program.display(), args.join(" "));
     let status = Command::new(program)
         .args(args)
         .current_dir(cwd)
+        .envs(env.iter().cloned())
         .status()
         .map_err(|e| format!("cola: {}: {e}", program.display()))?;
     Ok(status.code().unwrap_or(1))
@@ -1106,11 +1178,15 @@ fn build_deps(
                 None if name_req.is_empty() => (dep.name.clone(), "*".into()),
                 None => (name_req.to_string(), "*".into()),
             };
+            // Token `no-default` w features = default-features = false.
+            let mut feats: Vec<String> = feats;
+            let default_features = !feats.iter().any(|f| f == "no-default");
+            feats.retain(|f| f != "no-default");
             registry_deps.push(crate::crates::RegistryDep {
                 name,
                 req,
                 features: feats,
-                default_features: true,
+                default_features,
             });
         } else if dep
             .spec
@@ -1157,7 +1233,7 @@ fn build_deps(
         let local: Option<(PathBuf, Option<String>)> =
             if let Some(rel) = dep.spec.strip_prefix("path:") {
                 let (rel, req) = split_req(rel);
-                Some((manifest.root.join(rel), req))
+                Some((absolute_root(&manifest.root.join(rel)), req))
             } else if let Some(rest) = dep.spec.strip_prefix("workspace:") {
                 let (name, req) = split_req(rest);
                 Some((find_workspace_member(&manifest.root, name)?.root, req))
@@ -1165,7 +1241,14 @@ fn build_deps(
                 None
             };
         if let Some((dep_root, req)) = local {
-            let dep_manifest = load_manifest(&dep_root)?;
+            let dep_manifest = load_manifest(&dep_root).map_err(|e| {
+                format!(
+                    "cola: zależność {} ({}): {e}; rozwiązana ścieżka: {}",
+                    dep.name,
+                    dep.spec,
+                    dep_root.display()
+                )
+            })?;
             if let Some(req) = &req {
                 let v = SemVer::parse(&dep_manifest.version).ok_or_else(|| {
                     format!(
@@ -1187,7 +1270,8 @@ fn build_deps(
                 .lib_path
                 .clone()
                 .ok_or_else(|| format!("cola: zależność {} bez lib", dep.name))?;
-            let rlib = dep_root
+            let rlib = dep_manifest
+                .root
                 .join("target/cola")
                 .join(if opts.release { "release" } else { "debug" })
                 .join(format!("lib{}.rlib", dep_manifest.name.replace('-', "_")));
@@ -1393,7 +1477,7 @@ fn build_project(
             "-o".into(),
             lib_out.to_string_lossy().into_owned(),
         ]);
-        if run_cmd(&rustc(), &a, &manifest.root)? != 0 {
+        if run_cmd_env(&rustc(), &a, &manifest.root, &manifest_env(manifest))? != 0 {
             return Err(format!("cola: lib {} nie kompiluje się", manifest.name));
         }
     }
@@ -1422,7 +1506,7 @@ fn build_project(
                 "-o".into(),
                 out.join(bin_name).to_string_lossy().into_owned(),
             ]);
-            if run_cmd(&rustc(), &a, &manifest.root)? != 0 {
+            if run_cmd_env(&rustc(), &a, &manifest.root, &manifest_env(manifest))? != 0 {
                 return Err(format!("cola: bin {bin_name} nie kompiluje się"));
             }
         }
@@ -2339,6 +2423,57 @@ mod tests {
         assert_eq!(native_command(&app, "check", &[]).unwrap(), 0);
         assert_eq!(native_command(&app, "clean", &[]).unwrap(), 0);
         assert!(!app.join("target/cola").exists());
+    }
+
+    #[test]
+    fn relative_root_path_dep_resolves_absolute() {
+        // Regresja: cola odpalana z katalogu projektu (root ".")
+        // budowała zależność path:../../Translations ścieżką
+        // ./../../Translations/src/lib.rs względem cwd zależności.
+        let base = tempdir("relpath");
+        let lib = base.join("Translations");
+        let app = base.join("Programs/swapsrv");
+        fs::create_dir_all(lib.join("src")).unwrap();
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(lib.join("src/lib.rs"), "pub fn odpowiedz() -> i32 { 42 }\n").unwrap();
+        fs::write(
+            lib.join("Cargo.rdza"),
+            "package {\n name = \"translations\"\n version = \"0.4.0\"\n edition = \"2021\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("src/main.rs"),
+            "fn main() { println!(\"{}\", translations::odpowiedz()); }\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("Cargo.rdza"),
+            "package {\n name = \"swapsrv\"\n version = \"0.1.0\"\n edition = \"2021\"\n}\n\
+             dependencies { translations = \"path:../../Translations\" }\n",
+        )
+        .unwrap();
+        // Względny root z komponentami .. (jak "." z katalogu projektu).
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel = PathBuf::new();
+        for _ in cwd.components() {
+            rel.push("..");
+        }
+        rel.push(app.strip_prefix("/").unwrap());
+        let m = load_manifest(&rel).unwrap();
+        assert!(
+            m.root.is_absolute(),
+            "root nie bezwzględny: {}",
+            m.root.display()
+        );
+        assert_eq!(m.root, app.canonicalize().unwrap());
+        assert_eq!(
+            native_command(&rel, "build", &["--release".into()]).unwrap(),
+            0
+        );
+        assert!(app.join("target/cola/release/swapsrv").is_file());
+        assert!(lib
+            .join("target/cola/release/libtranslations.rlib")
+            .is_file());
     }
 
     #[test]

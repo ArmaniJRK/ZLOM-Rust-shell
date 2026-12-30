@@ -55,6 +55,15 @@ pub struct IndexDep {
     pub target: Option<String>,
     pub kind: Option<String>, // null | "dev" | "build"
     pub rename: Option<String>,
+    /// Prawdziwa nazwa pakietu przy przemianowanej zależności
+    /// (sparse index: `name` = lokalna, `package` = crate.io).
+    pub package: Option<String>,
+}
+
+impl IndexDep {
+    pub fn crate_name(&self) -> &str {
+        self.package.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +183,7 @@ pub fn parse_index(text: &str) -> Result<Vec<IndexEntry>, String> {
                         target: d["target"].as_str().map(str::to_string),
                         kind: d["kind"].as_str().map(str::to_string),
                         rename: d["rename"].as_str().map(str::to_string),
+                        package: d["package"].as_str().map(str::to_string),
                     })
                     .collect()
             })
@@ -307,6 +317,9 @@ pub struct Resolved {
     pub features: BTreeSet<String>,
     /// Nazwy zależności (klucze w mapie resolved) aktywne po features.
     pub dep_names: Vec<String>,
+    /// (lokalna nazwa extern, nazwa crate'a) — przemianowane
+    /// zależności: `common = { package = "crypto-common" }`.
+    pub dep_externs: Vec<(String, String)>,
 }
 
 struct Req {
@@ -361,7 +374,23 @@ fn expand_features(
 pub fn resolve<F>(
     roots: &[RegistryDep],
     triple: &str,
+    index: F,
+) -> Result<BTreeMap<String, Resolved>, String>
+where
+    F: FnMut(&str) -> Result<Vec<IndexEntry>, String>,
+{
+    resolve_pref(roots, triple, index, &BTreeMap::new())
+}
+
+/// Resolver z preferowanymi wersjami (z istniejącego Cargo.lock):
+/// kandydat z locka próbowany pierwszy, co ucina wykładniczy
+/// backtracking na dużych grafach (reqwest/age), gdzie najwyższe
+/// wersje kolidują ze sobą nawzajem.
+pub fn resolve_pref<F>(
+    roots: &[RegistryDep],
+    triple: &str,
     mut index: F,
+    preferred: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Resolved>, String>
 where
     F: FnMut(&str) -> Result<Vec<IndexEntry>, String>,
@@ -393,11 +422,12 @@ where
         cache: &mut BTreeMap<String, Vec<IndexEntry>>,
         get: &mut F,
         depth: usize,
+        preferred: &BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, Resolved>, String>
     where
         F: FnMut(&str, &mut BTreeMap<String, Vec<IndexEntry>>) -> Result<Vec<IndexEntry>, String>,
     {
-        if depth > 64 {
+        if depth > 8192 {
             return Err("cola registry: za głęboki graf zależności".into());
         }
         // Zbierz wymagania per nazwa; sprawdź zgodność z wybranymi.
@@ -425,7 +455,7 @@ where
                     // Nowe features mogą aktywować zależności: przelicz.
                     let mut chosen2 = chosen.clone();
                     chosen2.insert(name.clone(), (entry.clone(), wanted));
-                    return solve(reqs, chosen2, triple, cache, get, depth + 1);
+                    return solve(reqs, chosen2, triple, cache, get, depth + 1, preferred);
                 }
             }
         }
@@ -437,13 +467,20 @@ where
                 let (mut active, activated, _) = expand_features(entry, wanted);
                 // Cargo ustawia też cfg feature="<opcjonalna zależność>".
                 active.extend(activated.iter().cloned());
-                let dep_names = entry
+                let active_deps: Vec<&IndexDep> = entry
                     .deps
                     .iter()
                     .filter(|d| d.kind.as_deref() != Some("dev"))
                     .filter(|d| target_matches(&d.target, triple))
                     .filter(|d| !d.optional || activated.contains(&d.name))
-                    .map(|d| d.name.clone())
+                    .collect();
+                let dep_names = active_deps
+                    .iter()
+                    .map(|d| d.crate_name().to_string())
+                    .collect();
+                let dep_externs = active_deps
+                    .iter()
+                    .map(|d| (d.name.clone(), d.crate_name().to_string()))
                     .collect();
                 out.insert(
                     name.clone(),
@@ -451,6 +488,7 @@ where
                         entry: entry.clone(),
                         features: active,
                         dep_names,
+                        dep_externs,
                     },
                 );
             }
@@ -469,6 +507,13 @@ where
             .collect();
         candidates.sort_by_key(|e| SemVer::parse(&e.vers).unwrap());
         candidates.reverse();
+        if let Some(pref) = preferred.get(name) {
+            // Wersja z locka spełnia wymagania: tylko ona, bez
+            // backtrackingu po pozostałych (duży graf).
+            if candidates.iter().any(|e| &e.vers == pref) {
+                candidates.retain(|e| &e.vers == pref);
+            }
+        }
         if candidates.is_empty() {
             return Err(format!(
                 "cola registry: żadna wersja {name} nie spełnia wymagań {}",
@@ -509,7 +554,7 @@ where
                     feats.extend(extra.iter().cloned());
                 }
                 reqs2.push(Req {
-                    name: d.name.clone(),
+                    name: d.crate_name().to_string(),
                     req: d.req.clone(),
                     features: feats,
                     default_features: d.default_features,
@@ -517,14 +562,22 @@ where
             }
             let mut chosen2 = chosen.clone();
             chosen2.insert(name.clone(), (cand.clone(), wanted));
-            match solve(reqs2, chosen2, triple, cache, get, depth + 1) {
+            match solve(reqs2, chosen2, triple, cache, get, depth + 1, preferred) {
                 Ok(done) => return Ok(done),
                 Err(e) => last_err = e,
             }
         }
         Err(last_err)
     }
-    solve(initial, BTreeMap::new(), triple, &mut cache, &mut get, 0)
+    solve(
+        initial,
+        BTreeMap::new(),
+        triple,
+        &mut cache,
+        &mut get,
+        0,
+        preferred,
+    )
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -760,9 +813,13 @@ pub fn build_resolved(
         let mut script_args: Vec<String> = Vec::new();
         if let Some(script) = script_path {
             let dep_externs: BTreeMap<String, PathBuf> = r
-                .dep_names
+                .dep_externs
                 .iter()
-                .filter_map(|d| artifacts.get(d).map(|p| (d.replace('-', "_"), p.clone())))
+                .filter_map(|(local, krate)| {
+                    artifacts
+                        .get(krate)
+                        .map(|p| (local.replace('-', "_"), p.clone()))
+                })
                 .collect();
             let output = run_build_script(
                 &script,
@@ -807,10 +864,10 @@ pub fn build_resolved(
                 args.push(format!("feature=\"{f}\""));
             }
         }
-        for dep in &r.dep_names {
-            if let Some(p) = artifacts.get(dep) {
+        for (local, krate) in &r.dep_externs {
+            if let Some(p) = artifacts.get(krate) {
                 args.push("--extern".into());
-                args.push(format!("{}={}", dep.replace('-', "_"), p.display()));
+                args.push(format!("{}={}", local.replace('-', "_"), p.display()));
                 if let Some(dir) = p.parent() {
                     args.push("-L".into());
                     args.push(format!("dependency={}", dir.display()));
@@ -884,6 +941,25 @@ pub fn build_resolved(
     })
 }
 
+/// Wersje z Cargo.lock (preferencje resolvera, nie źródło prawdy).
+pub fn parse_lock_versions(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut name: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "[[package]]" {
+            name = None;
+        } else if let Some(v) = line.strip_prefix("name = ") {
+            name = Some(v.trim_matches('"').to_string());
+        } else if let Some(v) = line.strip_prefix("version = ") {
+            if let Some(n) = &name {
+                out.insert(n.clone(), v.trim_matches('"').to_string());
+            }
+        }
+    }
+    out
+}
+
 /// Pełny tor: rozwiąż + zbuduj zależności rejestrowe projektu.
 pub fn build_registry_deps(
     deps: &[RegistryDep],
@@ -900,7 +976,10 @@ pub fn build_registry_deps(
         });
     }
     let triple = target.map(str::to_string).unwrap_or_else(host_triple);
-    let resolved = resolve(deps, &triple, |name| fetch_index(name, offline))?;
+    let preferred = fs::read_to_string(project_root.join("Cargo.lock"))
+        .map(|t| parse_lock_versions(&t))
+        .unwrap_or_default();
+    let resolved = resolve_pref(deps, &triple, |name| fetch_index(name, offline), &preferred)?;
     for (name, r) in &resolved {
         eprintln!(
             "[cola:registry] {name} {} features=[{}]",
@@ -936,6 +1015,7 @@ mod tests {
             target: None,
             kind: None,
             rename: None,
+            package: None,
         }
     }
 

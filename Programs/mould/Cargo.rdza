@@ -7,3 +7,7 @@ package {
 dependencies {
     translations = "path:../../Translations"
 }
+bin {
+    name = "mouldc"
+    path = "src/main.rs"
+}

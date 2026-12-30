@@ -1,7 +1,14 @@
-# Manifest natywny COLA (bez TOML). Zależności rejestrowe cargo
-# nie są jeszcze rozwiązywane natywnie; patrz docs/cola-native.md.
+# Manifest natywny COLA (bez TOML).
 package {
     name = "zlom-shell"
     version = "0.5.1"
     edition = "2021"
+}
+dependencies {
+    translations = "path:../../Translations"
+    mould = "path:../mould"
+}
+bin {
+    name = "zlom"
+    path = "src/main.rs"
 }

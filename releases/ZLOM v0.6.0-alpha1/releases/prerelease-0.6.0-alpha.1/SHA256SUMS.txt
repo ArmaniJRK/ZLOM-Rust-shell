@@ -1,0 +1,1 @@
+c85d7f4a58c36e0fe6a9e854a9a60cc6f04344c75399b4f46042a59b17f8b620  zlom-0.6.0-alpha.1-linux-x86_64.tar.gz

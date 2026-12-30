@@ -1,5 +1,4 @@
-# Manifest natywny COLA (bez TOML). Zależności rejestrowe cargo
-# nie są jeszcze rozwiązywane natywnie; patrz docs/cola-native.md.
+# Manifest natywny COLA (bez TOML).
 package {
     name = "swapsrv"
     version = "0.1.0"
@@ -7,4 +6,5 @@ package {
 }
 dependencies {
     translations = "path:../../Translations"
+    mould = "path:../mould"
 }
