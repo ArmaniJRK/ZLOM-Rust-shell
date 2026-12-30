@@ -18,7 +18,8 @@ every pair works, including Python -> Ruby without Rust involved.
 - `src/python.rs`, `src/ruby.rs`, `src/brace.rs` — frontends
   (brace covers Rust/Kotlin/JS/C/C++).
 - `src/emit.rs` — backends for all languages.
-- `src/lib.rs` — library API, `src/main.rs` — the `translate` CLI.
+- `src/lib.rs` — library API, `src/main.rs` — the `translate` CLI,
+  `src/cli.rs` — shared language-to-language CLI, `src/bin/` — 42 programs.
 
 ## CLI
 
@@ -67,7 +68,53 @@ Rust/C/C++/Kotlin adds annotations and `let mut`/`var` where a
 variable is reassigned; emitting to dynamic languages strips types.
 Parameters of unknown type get the integer type.
 
-## Honest limits of v0.1.0
+## Language-to-language programs
+
+Besides `translate`, the crate builds 42 separate programs, one per
+ordered language pair (7 languages, every direction). Names are
+`<from>2<to>` in short names: `py` = Python, `node` = JavaScript,
+the rest unabbreviated (`rust`, `kotlin`, `c`, `cpp`, `ruby`).
+There are no `python2rust`/`js2rust` aliases — `py` and `node` are
+canonical.
+
+    c2cpp c2kotlin c2node c2py c2ruby c2rust
+    cpp2c cpp2kotlin cpp2node cpp2py cpp2ruby cpp2rust
+    kotlin2c kotlin2cpp kotlin2node kotlin2py kotlin2ruby kotlin2rust
+    node2c node2cpp node2kotlin node2py node2ruby node2rust
+    py2c py2cpp py2kotlin py2node py2ruby py2rust
+    ruby2c ruby2cpp ruby2kotlin ruby2node ruby2py ruby2rust
+    rust2c rust2cpp rust2kotlin rust2node rust2py rust2ruby
+
+Each works the same way:
+
+py2rust [file] [-o output]
+py2rust [file] --run [-- program-args...]
+cat script.py | py2rust
+rust2py program.rs -o program.py
+
+No file means stdin, no `-o` means stdout. `--help` shows the
+direction and an example, `--version` the version. Exit codes:
+0 ok, 1 translation/runtime error, 2 usage error.
+
+`--run` translates and immediately runs the result in the target
+language: Rust via `rustc`, Python via `python3`, JavaScript via
+`node`, Ruby via `ruby`, C via `cc`, C++ via `c++` — a missing
+program in PATH is a clear error. Kotlin `--run` is not supported
+(no assumed `kotlinc`): translate to a file and compile manually.
+Compilation happens in a private 0700 temp directory.
+
+Install all programs at once:
+
+cargo install --path Translations
+# or:
+sh Translations/scripts/install.sh ~/.local/bin
+
+In the ZLOM shell these commands also run automatically on a
+language conflict: `./script.py`, `script.py`, `zlom script.py`
+and `source script.py` invoke the `py2rust --run` equivalent
+themselves (details in the repo root README).
+
+## Honest limits of v0.2.0
 
 - Only the subset above. No classes/OOP, imports and modules,
   async, pointers and memory management, macros, arrays/lists
