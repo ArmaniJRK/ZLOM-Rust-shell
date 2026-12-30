@@ -1,4 +1,4 @@
-<<<<<<< HEAD
+
 # ZLOM — powłoka w Rust
 
 ZLOM to powłoka w stylu bash/sh, w całości napisana w Rust.
@@ -473,6 +473,6 @@ ZLOM builtin `mould check|info|emit|run`, RDZA/COLA komenda
 `swapsrv mould ...` (walidacja modułów .mould przed publikacją),
 Translations frontend/backend MOULD i 14 programów język2język
 z MOULD (razem 56).
-=======
+
 # ZLOM-Rust-shell
->>>>>>> 04232bfc5136f47dcd694861290a112922cbeb73cc7661d4a4180ea0145dfb87
+ 04232bfc5136f47dcd694861290a112922cbeb73cc7661d4a4180ea0145dfb87
