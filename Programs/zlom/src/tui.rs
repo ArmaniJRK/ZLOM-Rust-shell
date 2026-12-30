@@ -2,7 +2,7 @@
 //!
 //! Pomysł (strażnik terminala przywracający stan przy Drop, filtrowana
 //! lista, tryb szukania `/`, rysowanie w jednym przebiegu) zaadaptowany
-//! z TUI COLA (`RDZA-manager/src/tui.rs`), ale bez crossterma: ZLOM ma
+//! z TUI RDZA (`RDZA-manager/src/tui.rs`), ale bez crossterma: ZLOM ma
 //! zero zależności zewnętrznych, więc używamy sekwencji ANSI i własnego
 //! FFI termios z `sys.rs` (`TermiosGuard`, `isatty`, `poll_readable`),
 //! a klawisze czytamy bajt po bajcie jak edytor linii (`editor.rs`).
@@ -742,7 +742,7 @@ fn build_frame(state: &TuiState, width: usize, height: usize) -> String {
         lines.push(styled_line(&context_line(state), width, LineStyle::Dim));
     }
     let (rows, selected) = list_rows(state);
-    // Przewijanie jak w COLA: zaznaczenie zawsze widoczne, okno
+    // Przewijanie jak w RDZA: zaznaczenie zawsze widoczne, okno
     // przesuwa się dopiero, gdy wybór wyjdzie poza dół.
     let start = match selected {
         Some(index) if list_height > 0 && index >= list_height => index + 1 - list_height,

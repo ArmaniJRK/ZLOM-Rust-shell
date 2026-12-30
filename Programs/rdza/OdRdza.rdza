@@ -1,0 +1,73 @@
+dependencies {
+    tools = ["cargo", "rustc"]
+    libraries = []
+
+    step {
+        program = "cargo"
+        args = ["fetch"]
+    }
+
+}
+
+configure {
+
+    step {
+        program = "cargo"
+        args = ["metadata", "--no-deps", "--format-version", "1"]
+    }
+
+}
+
+build {
+
+    step {
+        program = "cargo"
+        args = ["build", "--release"]
+    }
+
+}
+
+test {
+
+    step {
+        program = "cargo"
+        args = ["test", "--all-targets"]
+    }
+
+}
+
+check {
+
+    step {
+        program = "cargo"
+        args = ["check", "--all-targets"]
+    }
+
+}
+
+install {
+
+    step {
+        program = "cargo"
+        args = ["install", "--path", ".", "--root", "./target/odrdza-install", "--force"]
+    }
+
+}
+
+package {
+
+    step {
+        program = "cargo"
+        args = ["package", "--allow-dirty"]
+    }
+
+}
+
+clean {
+
+    step {
+        program = "cargo"
+        args = ["clean"]
+    }
+
+}

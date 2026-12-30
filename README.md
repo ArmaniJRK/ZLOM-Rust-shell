@@ -10,6 +10,20 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 
 Kod mieszka w katalogu `Programs/zlom/`.
 
+## Programs/rdza — menedżer pakietów RDZA
+
+W `Programs/rdza/` mieszka RDZA 0.4.0, menedżer pakietów
+w całości w Rust (binarka `rdza`). Korzysta automatycznie
+z Translations: pakiet aplikacji w Pythonie, Kotlinie, Node.js,
+C, C++ albo Ruby przy instalacji jest sam tłumaczony na Rust,
+kompilowany rustc i uruchamiany jako binarka (`rdza run`),
+bez interpretera. Wyłączenie: `RDZA_NO_AUTOTRANSLATE=1`.
+`rdza translate [--from LANG] [--to LANG] [PLIK]` tłumaczy
+dowolny plik. Builtin `rdza` w ZLOM-ie znajduje bundlowaną
+binarkę `Programs/rdza/target/release/rdza`, jak nie ma jej
+w PATH. Budowanie: `cd Programs/rdza && cargo build --release`
+(pierwsze budowanie pobiera zależności, wymaga sieci).
+
 ## Budowanie i uruchamianie
 
 W Termuxie albo na dowolnym Linuxie:
@@ -89,7 +103,7 @@ cargo test
   w globie/case/`[[ == ]]`, `coproc`, `read -s/-p/-t`, alias
   po `&&`/`||`/`|` w tej samej linii, `BASH_REMATCH` z grupami
   przechwytującymi własnego silnika regex, `printf -v` też do
-  map/elementów, builtin `cola` (passthrough do COLA z PATH).
+  map/elementów, builtin `rdza` (passthrough do RDZA z PATH).
 - Wtyczki: `~/.zlom/plugins/*.zlom` wczytywane przy starcie
   interaktywnym w kolejności alfabetycznej, z tą samą kontrolą
   właściciela/uprawnień co `.zlomrc`; `ZLOM_NO_PLUGINS=1` wyłącza.
@@ -103,7 +117,7 @@ cargo test
 - Benchmarki: `cargo run --release --example bench` w
   `Programs/zlom`; testy fuzz parsera w `tests/fuzz.rs`.
 
-- Moduły z RDZA/COLA wkompilowane w powłokę (0.4.0): format
+- Moduły z RDZA wkompilowane w powłokę (0.4.0): format
   `.rdza`, TUI i i18n. Konfiguracja `~/.zlom/config.rdza`
   w formacie .rdza, wczytywana przy starcie REPL z kontrolą
   właściciela/uprawnień jak `.zlomrc`; zmienne środowiska mają
@@ -131,10 +145,10 @@ plugins {
 
 - i18n: komunikaty powłoki po polsku albo angielsku,
   `ZLOM_LANG=pl|en`, potem `LANG`, domyślnie polski (inaczej niż
-  w COLA, gdzie domyślny był angielski). Pokrycie: błędy komend,
+  w RDZA, gdzie domyślny był angielski). Pokrycie: błędy komend,
   strażnik, powiadomienia o zadaniach, nagłówek help, opcje CLI,
   config/TUI; opisy builtinów w `help` zostają po polsku.
-- `tui`: pełnoekranowy przeglądacz z COLA (bez crossterma, ANSI
+- `tui`: pełnoekranowy przeglądacz z RDZA (bez crossterma, ANSI
   + własne FFI): zakładki Historia / Pliki / Zadania (Tab, 1/2/3),
   `/` szuka w historii, Enter wykonuje komendę albo robi cd
   na katalogu, `q`/Esc wychodzi. Wymaga terminala.
@@ -236,10 +250,10 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 - `Programs/zlom/src/sandbox.rs` — limity zasobów i timeout.
 - `Programs/zlom/src/audit.rs` — dziennik audytu opt-in.
 - `Programs/zlom/src/regex.rs` — silnik regex dla [[ =~ ]].
-- `Programs/zlom/src/format/` — format .rdza z RDZA/COLA.
+- `Programs/zlom/src/format/` — format .rdza z RDZA.
 - `Programs/zlom/src/config.rs` — ~/.zlom/config.rdza, builtin config.
-- `Programs/zlom/src/i18n.rs` — komunikaty PL/EN z RDZA/COLA.
-- `Programs/zlom/src/tui.rs` — przeglądacz TUI z RDZA/COLA.
+- `Programs/zlom/src/i18n.rs` — komunikaty PL/EN z RDZA.
+- `Programs/zlom/src/tui.rs` — przeglądacz TUI z RDZA.
 - `Programs/zlom/tests/integration.rs` — testy end-to-end binarki.
 - `Programs/zlom/tests/fuzz.rs` — testy fuzz parsera i sandboxa.
 - `Programs/zlom/examples/bench.rs` — benchmarki startu i wykonania.

@@ -1,6 +1,6 @@
 //! Minimal Polish/English message catalog for ZLOM.
 //!
-//! Adapted from `src/i18n.rs` of RDZA/COLA (~/workspace/RDZA-manager),
+//! Adapted from `src/i18n.rs` of RDZA (~/workspace/RDZA-manager),
 //! the package manager from the same author: same idea (a tiny
 //! `match (language, key)` table, `{}` placeholders), widened to the
 //! shell's messages and to `LANG` as a fallback variable.
@@ -10,7 +10,7 @@
 //!   2. `LANG` (the usual locale variable, e.g. `pl_PL.UTF-8`),
 //!   3. Polish.
 //!
-//! DEVIATION from RDZA/COLA: there, an unset `RDZA_LANG` meant
+//! DEVIATION from RDZA: there, an unset `RDZA_LANG` meant
 //! English. Here, when neither variable says anything, the default
 //! is POLISH — ZLOM is Armani's shell and its messages have always
 //! been Polish, so the out-of-the-box behaviour must not change.
@@ -18,7 +18,7 @@
 //! friendly spellings `polski`/`polish`/`english`); an empty value
 //! and the `C`/`POSIX` locales carry no language information and
 //! are treated as unset. Any other locale (e.g. `de_DE.UTF-8`)
-//! falls back to English, like in RDZA/COLA, since those are the
+//! falls back to English, like in RDZA, since those are the
 //! only two catalogs.
 //!
 //! Shell variables may differ from the process environment (a user
@@ -95,7 +95,7 @@ fn classify(value: &str) -> Option<&'static str> {
         Some("pl")
     } else {
         // `en*` and every other locale: English is the fallback
-        // catalog (same as RDZA/COLA for non-Polish values).
+        // catalog (same as RDZA for non-Polish values).
         Some("en")
     }
 }
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn language_selection_matrix() {
-        // Neither set: Polish default (the deviation from RDZA/COLA).
+        // Neither set: Polish default (the deviation from RDZA).
         assert_eq!(language_from(None, None), "pl");
         assert_eq!(language_from(Some(""), Some("")), "pl");
         assert_eq!(language_from(Some("  "), None), "pl");

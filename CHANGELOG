@@ -1,18 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- Programs/rdza 0.4.0: obsługa pakietów jak apt/pkg (update/upgrade,
+  purge, autoremove, depends/rdepends, policy, hold/pin, sbom,
+  completions), instalacja z archiwów .deb/.tar.*/.zip/.7z/.rar/
+  .rpm/.apk/.AppImage i rdza pack.
+
+- Programs/rdza: menedżer pakietów RDZA 0.3.0 w całości
+  w Rust, z automatycznym tłumaczeniem pakietów obcych języków
+  na Rust przez Translations przy instalacji; builtin rdza
+  w ZLOM-ie znajduje bundlowaną binarkę.
+
 ## 0.4.0 — 2026-12-30
 
-Moduły z RDZA/COLA wkompilowane w powłokę: format .rdza, TUI, i18n.
+Moduły z RDZA wkompilowane w powłokę: format .rdza, TUI, i18n.
 
-- Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA/COLA):
+- Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA):
   motyw, prompt PS1, rozmiar historii, podpowiedzi, podświetlanie,
   aliasy, env, wtyczki; kontrola właściciela jak .zlomrc,
   środowisko wygrywa z plikiem. Builtin config / config init /
   config edit / config path.
-- i18n PL/EN z RDZA/COLA: ZLOM_LANG, potem LANG, domyślnie polski;
+- i18n PL/EN z RDZA: ZLOM_LANG, potem LANG, domyślnie polski;
   błędy komend, strażnik, zadania, help, CLI, config/TUI.
 - tui: pełnoekranowy przeglądacz historii/plików/zadań
-  (adaptacja TUI COLA bez crossterma, ANSI + własne FFI).
+  (adaptacja TUI RDZA bez crossterma, ANSI + własne FFI).
 
 ## 0.3.0 — 2026-12-30
 
@@ -23,7 +35,7 @@ bezpieczeństwo i niezawodność.
   motywy promptu z prawym promptem (godzina, gałąź gita), Ctrl-R.
 - Tablice asocjacyjne, nameref, extglob, coproc, read -s/-t,
   alias po operatorach, BASH_REMATCH z grupami (własny regex),
-  builtin cola, obcy shebang bez rozszerzenia.
+  builtin rdza, obcy shebang bez rozszerzenia.
 - Wtyczki ~/.zlom/plugins z kontrolą właściciela.
 - Sandbox skryptów: limity zasobów, timeout, czyste środowisko.
 - Audyt opt-in ZLOM_AUDIT, testy fuzz parsera, benchmarki.

@@ -8,6 +8,21 @@ in the repo. Signals, process groups and termios go through our own
 libc FFI (`Programs/zlom/src/sys.rs`), no `libc` crate — it builds
 offline anywhere cargo runs (Linux, Termux).
 
+## Programs/rdza — RDZA package manager
+
+`Programs/rdza/` holds RDZA 0.4.0, a package manager written
+entirely in Rust (binary `rdza`). It uses Translations
+automatically: an application package in Python, Kotlin, Node.js,
+C, C++ or Ruby is translated to Rust on install, compiled with
+rustc and run as a binary (`rdza run`), no interpreter needed.
+Disable with `RDZA_NO_AUTOTRANSLATE=1`. `rdza translate
+[--from LANG] [--to LANG] [FILE]` translates any file. The `rdza`
+builtin in ZLOM finds the bundled
+`Programs/rdza/target/release/rdza` when it is not in PATH.
+Build: `cd Programs/rdza && cargo build --release` (first build
+downloads dependencies, needs network).
+
+
 The code lives in the `Programs/zlom/` directory.
 
 ## Building and running
@@ -88,7 +103,7 @@ cargo test
   `declare -n`, extglob in glob/case/`[[ == ]]`, `coproc`,
   `read -s/-p/-t`, alias after `&&`/`||`/`|` in the same line,
   `BASH_REMATCH` capture groups from an own regex engine,
-  `printf -v` into maps/elements, `cola` builtin passthrough.
+  `printf -v` into maps/elements, `rdza` builtin passthrough.
 - Plugins: `~/.zlom/plugins/*.zlom` sourced at interactive
   startup in sorted order with the same ownership check as
   `.zlomrc`; `ZLOM_NO_PLUGINS=1` disables.
@@ -99,7 +114,7 @@ cargo test
   in a 0600 file. Benchmarks: `cargo run --release --example
   bench`; parser fuzz tests in `tests/fuzz.rs`.
 
-- Modules from RDZA/COLA compiled into the shell (0.4.0): the
+- Modules from RDZA compiled into the shell (0.4.0): the
   `.rdza` format, TUI and i18n. Configuration
   `~/.zlom/config.rdza` in the .rdza format, loaded at REPL
   startup with the same ownership/permission check as `.zlomrc`;
@@ -127,11 +142,11 @@ plugins {
 }
 
 - i18n: shell messages in Polish or English, `ZLOM_LANG=pl|en`,
-  then `LANG`, Polish by default (unlike COLA, where English
+  then `LANG`, Polish by default (unlike RDZA, where English
   was the default). Coverage: command errors, the guard, job
   notifications, the help heading, CLI options, config/TUI;
   builtin descriptions in `help` stay Polish.
-- `tui`: full-screen browser from COLA (no crossterm, ANSI +
+- `tui`: full-screen browser from RDZA (no crossterm, ANSI +
   own FFI): History / Files / Jobs tabs (Tab, 1/2/3), `/`
   searches history, Enter runs the command or cds into a
   directory, `q`/Esc exits. Requires a terminal.

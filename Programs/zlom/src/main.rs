@@ -164,7 +164,7 @@ fn print_help() {
     println!("~/.zlom_audit.log (0600), ZLOM_AUDIT=/ścieżka do wskazanego pliku.");
     println!("Strażnik: ZLOM_STRICT=1 odmawia groźnych komend w skryptach,");
     println!("ZLOM_UNSAFE=1 wyłącza go całkowicie.");
-    println!("Konfiguracja: ~/.zlom/config.rdza (format .rdza z RDZA/COLA);");
+    println!("Konfiguracja: ~/.zlom/config.rdza (format .rdza z RDZA);");
     println!("w powłoce: `config` pokazuje, `config init` tworzy przykład,");
     println!("`config edit` otwiera w $EDITOR. Język komunikatów: ZLOM_LANG=pl|en");
     println!("(albo LANG; domyślnie polski). `tui` otwiera pełnoekranowy");
@@ -177,7 +177,7 @@ fn repl(unsafe_flag: bool) -> i32 {
     let mut shell = Shell::new(interactive);
     shell.unsafe_mode |= unsafe_flag;
 
-    // Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA/COLA):
+    // Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA):
     // motyw, prompt (PS1), historia, aliasy, env, wtyczki.
     // Zmienne środowiska mają pierwszeństwo przed plikiem.
     if let Some(home) = shell.get_var("HOME").map(|s| s.to_string()) {

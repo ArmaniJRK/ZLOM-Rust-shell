@@ -14,7 +14,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("break", "break [n] — przerwij pętlę (n poziomów)"),
     ("builtin", "builtin komenda [argumenty] — wymuś builtin"),
     ("cd", "cd [katalog|-|~] — zmień katalog (domyślnie $HOME)"),
-    ("cola", "cola [argumenty] — menedżer pakietów RDZA/COLA z PATH (bez niego: podpowiedź instalacji)"),
+    ("rdza", "rdza [argumenty] — menedżer pakietów RDZA z PATH albo bundlowany Programs/rdza"),
     ("config", "config [init|edit|path] — konfiguracja ~/.zlom/config.rdza (format .rdza): pokaż / utwórz przykład / otwórz w $EDITOR"),
     ("command", "command [-v] komenda — pomiń funkcję/alias"),
     ("coproc", "coproc [NAZWA] komenda / coproc [NAZWA] { ...; } — proces współbieżny; ${NAZWA[0]} fd czytania, ${NAZWA[1]} fd pisania, $NAZWA_PID"),
@@ -191,7 +191,7 @@ pub fn run(
         "config" => cmd_config(shell, args, out, err),
         "tui" => cmd_tui(shell, args, out, err),
         "translate" => crate::translate_cmd::cmd_translate(shell, args, out, err),
-        "cola" => cmd_cola(shell, args, err),
+        "rdza" => cmd_rdza(shell, args, err),
         "trap" => cmd_trap(shell, args, out, err),
         _ => return None,
     };
@@ -200,7 +200,7 @@ pub fn run(
 
 
 /// `config` — konfiguracja ~/.zlom/config.rdza w formacie .rdza
-/// (z RDZA/COLA): bez argumentów pokazuje skuteczną konfigurację,
+/// (z RDZA): bez argumentów pokazuje skuteczną konfigurację,
 /// `config init` zapisuje przykład (nie nadpisuje), `config edit`
 /// otwiera w $EDITOR (domyślnie vi), `config path` wypisuje ścieżkę.
 fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -283,7 +283,7 @@ fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
 }
 
 /// `tui` — pełnoekranowy przeglądacz historii/plików/zadań
-/// (adaptacja TUI z RDZA/COLA, bez crossterma). Enter w Historii
+/// (adaptacja TUI z RDZA, bez crossterma). Enter w Historii
 /// wykonuje komendę, Enter na katalogu w Plikach robi cd.
 fn cmd_tui(shell: &mut Shell, _args: &[String], _out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match crate::tui::run(shell) {
@@ -302,11 +302,33 @@ fn cmd_tui(shell: &mut Shell, _args: &[String], _out: &mut dyn Write, err: &mut 
     }
 }
 
-/// `cola ...`: passthrough do binarki `cola` z PATH (menedżer
-/// pakietów RDZA/COLA). Gdy jej nie ma, jasna polska podpowiedź,
+/// `rdza ...`: passthrough do binarki `rdza` z PATH (menedżer
+/// pakietów RDZA). Gdy jej nie ma, jasna polska podpowiedź,
 /// jak ją zbudować/zainstalować, i status 127.
-fn cmd_cola(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
-    match find_in_path(shell, "cola") {
+/// Bundlowana RDZA: Programs/rdza/target/release/rdza względem
+/// binarki zlom (Programs/zlom/target/release/zlom) albo repo.
+fn bundled_rdza() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..6 {
+        for candidate in [
+            dir.join("Programs/rdza/target/release/rdza"),
+            dir.join("rdza/target/release/rdza"),
+            dir.join("../rdza/target/release/rdza"),
+        ] {
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn cmd_rdza(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    match find_in_path(shell, "rdza").or_else(bundled_rdza) {
         Some(path) => {
             let mut command = std::process::Command::new(&path);
             command.args(args);
@@ -327,27 +349,27 @@ fn cmd_cola(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             match command.status() {
                 Ok(status) => crate::exec::exit_status_code(&status),
                 Err(e) => {
-                    let _ = writeln!(err, "zlom: cola: {}: {e}", path.display());
+                    let _ = writeln!(err, "zlom: rdza: {}: {e}", path.display());
                     126
                 }
             }
         }
         None => {
-            let _ = writeln!(err, "zlom: cola: nie znaleziono programu `cola` w PATH");
+            let _ = writeln!(err, "zlom: rdza: nie znaleziono `rdza` w PATH ani bundlowanej Programs/rdza/target/release/rdza");
             let _ = writeln!(
                 err,
-                "COLA to menedżer pakietów z projektu RDZA (Rust). Żeby go używać:"
+                "RDZA to menedżer pakietów w Rust. Żeby go używać:"
             );
             let _ = writeln!(
                 err,
-                "  1. sklonuj repozytorium RDZA (GitHub: ArmaniJRK/RDZA-manager, GitLab: c4hwdp-group/rdza-rust-packet-manager)"
+                "  1. RDZA jest w tym repo: Programs/rdza"
             );
-            let _ = writeln!(err, "  2. zbuduj: cargo build --release");
+            let _ = writeln!(err, "  2. zbuduj: cd Programs/rdza && cargo build --release");
             let _ = writeln!(
                 err,
-                "  3. dodaj binarkę do PATH, np.: export PATH=\"$PWD/target/release:$PATH\""
+                "  3. potem `rdza` w zlom znajdzie ją sam, albo dodaj target/release do PATH"
             );
-            let _ = writeln!(err, "  4. potem: cola --help");
+            let _ = writeln!(err, "  4. potem: rdza --help");
             127
         }
     }

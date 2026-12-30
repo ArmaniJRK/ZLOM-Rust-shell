@@ -1,17 +1,29 @@
 # Changelog
 
+## Unreleased
+
+- Programs/rdza 0.4.0: apt/pkg-style package handling (update/upgrade,
+  purge, autoremove, depends/rdepends, policy, hold/pin, sbom,
+  completions), archive installs .deb/.tar.*/.zip/.7z/.rar/.rpm/.apk/
+  .AppImage and rdza pack.
+
+- Programs/rdza: RDZA 0.3.0 package manager entirely in
+  Rust, automatically translating foreign-language packages to
+  Rust via Translations on install; the rdza builtin in ZLOM
+  finds the bundled binary.
+
 ## 0.4.0 — 2026-12-30
 
-Modules from RDZA/COLA compiled into the shell: .rdza format, TUI, i18n.
+Modules from RDZA compiled into the shell: .rdza format, TUI, i18n.
 
-- Configuration ~/.zlom/config.rdza (.rdza format from RDZA/COLA):
+- Configuration ~/.zlom/config.rdza (.rdza format from RDZA):
   theme, PS1 prompt, history size, suggestions, highlighting,
   aliases, env, plugins; ownership check like .zlomrc,
   environment overrides the file. config / config init /
   config edit / config path builtin.
-- PL/EN i18n from RDZA/COLA: ZLOM_LANG, then LANG, Polish by
+- PL/EN i18n from RDZA: ZLOM_LANG, then LANG, Polish by
   default; command errors, guard, jobs, help, CLI, config/TUI.
-- tui: full-screen history/files/jobs browser (COLA TUI adapted
+- tui: full-screen history/files/jobs browser (RDZA TUI adapted
   without crossterm, ANSI + own FFI).
 
 ## 0.3.0 — 2026-12-30
@@ -23,7 +35,7 @@ security and reliability.
   themes with right prompt (time, git branch), Ctrl-R search.
 - Associative arrays, nameref, extglob, coproc, read -s/-t,
   alias after operators, BASH_REMATCH groups (own regex engine),
-  cola builtin, foreign shebang without extension.
+  rdza builtin, foreign shebang without extension.
 - Plugins from ~/.zlom/plugins with ownership checks.
 - Script sandbox: resource limits, timeout, clean environment.
 - Opt-in ZLOM_AUDIT log, parser fuzz tests, benchmarks.
