@@ -8,6 +8,25 @@ in the repo. Signals, process groups and termios go through our own
 libc FFI (`Programs/zlom/src/sys.rs`), no `libc` crate — it builds
 offline anywhere cargo runs (Linux, Termux).
 
+## Programs in this repository
+
+- `Programs/zlom` — ZLOM shell 0.5.0 (+ Unreleased: smart
+  suggestions, mux multiplexer, sandbox full/limits/off).
+- `Translations/` — code translators 0.3.0, 42 language2language
+  programs, shared IR, type analysis, conformance tests.
+- `Programs/rdza` — RDZA 0.7.0 package manager like apt/pkg,
+  archives .deb/.tar.*/.zip/.rpm/.apk and more, autopsy and meth
+  metadata analysis, COLA program in place of cargo/make.
+- `Programs/swapsrv` — SWAPSRV two-way module server (put/get),
+  nikto audit and burp proxy-audit of your own server.
+- `SECURITY.md` — security audit of all programs (2026-12-30),
+  `docs/audit.md` reports in each program.
+
+Branch state: `main` contains the Backend-cola merge (RDZA, COLA,
+SWAPSRV); further work goes on main. Extension rule: files output
+by rdza or cola get the `.rdza` extension by default (opt out with
+`--keep-extension` / `RDZA_KEEP_EXTENSION=1`).
+
 ## Programs/rdza — RDZA package manager
 
 `Programs/rdza/` holds RDZA 0.7.0, a package manager written
@@ -99,7 +118,7 @@ Tests:
 cd Programs/zlom
 cargo test
 
-## What works in v0.4.0
+## What works (0.5.0 + Unreleased)
 
 - Language: functions (local, return, recursion), `for`/`while`/
   `until`/`select`, `if`/`case`, command substitution `$(...)` and
@@ -142,6 +161,22 @@ cargo test
   `ZLOM_THEME=plain|color|minimal`, right prompt with time and
   git branch (`ZLOM_NO_RPROMPT=1` disables), Ctrl-R incremental
   history search.
+- Smart suggestions (Unreleased, `src/suggest.rs`): Tab completes
+  commands and arguments, subcommands and flags of known tools
+  (git, cargo, rdza, cola, swapsrv), RDZA packages, history words;
+  ghost text from history or the single candidate; typo recognition
+  via Damerau-Levenshtein distance ("did you mean `git`?").
+  Disable with `ZLOM_NO_SUGGEST=1`.
+- Multiplexer (Unreleased, `src/mux.rs`): `zlom mux new|attach|
+  list|kill`, a session is a project/directory, PTY panes, detach
+  and reattach without losing processes, Ctrl-B prefix (`%`
+  vertical, `"` horizontal, `o` next, `c` new, `x` close, `d`
+  detach). Honest limits vs tmux in `Programs/zlom/README.en.md`.
+- User-chosen sandbox: `--sandbox=full|limits|off` (also
+  config/env) in ZLOM and RDZA/COLA. Full means namespace/chroot/
+  seccomp isolation or a clear error, never a silent downgrade;
+  on Termux/Android full is usually unavailable (SELinux), then
+  limits is the conscious choice. See `SECURITY.en.md`.
 - Language 0.3.0: associative arrays `declare -A`, nameref
   `declare -n`, extglob in glob/case/`[[ == ]]`, `coproc`,
   `read -s/-p/-t`, alias after `&&`/`||`/`|` in the same line,
@@ -202,6 +237,17 @@ x=$(echo substitution); echo $((6*7))
 sleep 5 & jobs; fg
 translate --run program.py
 
+## Translations 0.3.0 — shared IR
+
+The translator covers a language subset, not full compatibility.
+IR 0.3.0: lists, dictionaries, indexing, for-each, IR-known
+methods, math functions, basic try/except/throw; type analysis
+(list element, dict key/value, int+float promotion, return types);
+errors with line, column and construct name; execution-result
+conformance tests (`tests/conformance.rs`) and a compatibility
+matrix in `Translations/README.en.md`. The 42 language2language
+programs keep working.
+
 ## Auto-translation on language conflict
 
 The language-to-language commands (`py2rust`, `rust2py`, ... —
@@ -230,6 +276,14 @@ named file. No auto-translation in the background (`&`).
 
 ## Security
 
+Security audit of all programs (2026-12-30): `SECURITY.en.md`
+report and `docs/audit.md` in each program. SWAPSRV: constant-time
+token, connection/body limits, traversal and symlinks, verified
+HMAC signatures. ZLOM: guard bypasses, plugin/config trust.
+RDZA/COLA: package traversal, safe archive extraction, maintainer
+script consent separate from `RDZA_YES`. Translations: nesting
+limits, interpolation escaping.
+
 The guard is a seatbelt, not a sandbox: a shell cannot isolate the
 programs it runs, and the guard only sees a simple command after
 expansion — not the insides of scripts or other programs.
@@ -253,7 +307,7 @@ expansion — not the insides of scripts or other programs.
 - `set -u` (error on unset variable) and `set -e` (exit on error)
   work; scripts should enable both.
 
-## Honest limits of v0.4.0
+## Honest limits
 
 - `[[ =~ ]]` regex: own subset engine, POSIX longest match, no
   backreferences or lookaheads; pathological patterns step-limited.
@@ -331,3 +385,11 @@ auto-translates foreign modules to Rust. Files output by rdza or
 cola get the `.rdza` extension by default (opt out
 `--keep-extension` / `RDZA_KEEP_EXTENSION=1`).
 Details: `Programs/swapsrv/README.en.md`.
+
+Own-server audit: `swapsrv nikto [URL]` (headers, methods, version
+disclosure, dangerous paths and traversal, upload without token,
+TLS, recommendations) and `swapsrv burp` (proxy-audit of your own
+traffic, tokens redacted in the log). A non-localhost target needs
+`--i-own-this-server` and config consent. The module list requires
+a token. Details: `Programs/swapsrv/README.en.md`,
+`Programs/swapsrv/docs/audit.md`.

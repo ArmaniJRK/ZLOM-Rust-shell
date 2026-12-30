@@ -15,5 +15,11 @@
   Programs/SWAPSRV.arm21 descriptor.
 
 ## Unreleased
+
+- nikto audit and burp proxy-audit of your own server, security
+  headers; audit hardening: constant-time token, connection/body
+  limits, traversal/symlinks, verified HMAC signatures, module
+  list requires a token (docs/audit.md).
+
 - nikto audit and burp proxy audit of your own server, security headers in responses.
 - Security audit fixes: constant-time token, timeouts/limits, protocol validation, traversal/symlink, required X-Sha256, HMAC signature verification, atomic write.

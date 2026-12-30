@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Security audit of all programs (SECURITY.en.md, docs/audit.md
+  per program) and user-chosen sandbox --sandbox=full|limits|off
+  in ZLOM and RDZA/COLA, never a silent isolation downgrade.
+- ZLOM Unreleased: smart suggestions (command, argument and flag
+  completion, history, typos) and mux multiplexer (sessions/
+  projects, PTY panes, detach/reattach, Ctrl-B prefix).
+- Translations 0.3.0: richer IR (lists, dictionaries, methods,
+  try/except), type analysis, errors with column, execution-result
+  conformance tests, compatibility matrix.
+- SWAPSRV: nikto audit and burp proxy-audit of your own server,
+  security headers, audit hardening (constant-time token, limits,
+  HMAC). The module list requires a token.
+- RDZA 0.7.0: autopsy and meth (ELF/PE/APK metadata analysis),
+  COLA in place of cargo/make, APK building, Chimera and Maltego.
+- Branches: main contains the Backend-cola merge (RDZA/COLA/
+  SWAPSRV), further work on main; .rdza extension by default for
+  rdza/cola artifacts, opt out with --keep-extension.
+
+
 - SWAPSRV 0.1.0 (Programs/swapsrv): bidirectional module server,
   publishing with token and consent, SHA-256, 409/--force, audit
   log, swapsrv builtin in ZLOM, RDZA/COLA/Translations

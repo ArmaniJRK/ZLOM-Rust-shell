@@ -9,6 +9,25 @@ własne FFI do libc (`Programs/zlom/src/sys.rs`), bez crate'a `libc` —
 buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 
 
+## Programy w repozytorium
+
+- `Programs/zlom` — powłoka ZLOM 0.5.0 (+ Unreleased: inteligentne
+  podpowiedzi, multiplekser mux, sandbox full/limits/off).
+- `Translations/` — tłumacze kodu 0.3.0, 42 programy język2język,
+  wspólny IR, analiza typów, testy zgodności wyników.
+- `Programs/rdza` — RDZA 0.7.0, menedżer pakietów jak apt/pkg,
+  archiwa .deb/.tar.*/.zip/.rpm/.apk i inne, autopsy i meth
+  (analiza metadata), program COLA w miejscu cargo/make.
+- `Programs/swapsrv` — SWAPSRV, dwukierunkowy serwer modułów
+  (put/get), nikto-audyt i burp proxy-audyt własnego serwera.
+- `SECURITY.md` — audyt bezpieczeństwa wszystkich programów
+  (2026-12-30), raporty `docs/audit.md` w każdym programie.
+
+Stan gałęzi: `main` zawiera merge gałęzi Backend-cola (RDZA, COLA,
+SWAPSRV); dalsza praca idzie na mainie. Zasada rozszerzenia: pliki
+po wyjściu z rdza albo cola domyślnie dostają rozszerzenie `.rdza`
+(opt-out `--keep-extension` / `RDZA_KEEP_EXTENSION=1`).
+
 ## Architektura: rdzeń Rust, auto-tłumaczenie, transport Tor/HTTPS
 
 Zasada (Armani, 2026-12-30): **wszystkie programy mają rdzeń
@@ -97,7 +116,7 @@ Testy:
 cd Programs/zlom
 cargo test
 
-## Co działa w v0.4.0
+## Co działa (0.5.0 + Unreleased)
 
 - Język: funkcje (local, return, rekurencja), `for`/`while`/`until`/
   `select`, `if`/`case`, podstawianie komend `$(...)` i procesów
@@ -140,6 +159,22 @@ cargo test
   `ZLOM_THEME=plain|color|minimal`, prawy prompt z godziną
   i gałęzią gita (`ZLOM_NO_RPROMPT=1` wyłącza), Ctrl-R wyszukuje
   w historii przyrostowo.
+- Inteligentne podpowiedzi (Unreleased, `src/suggest.rs`): Tab
+  dopełnia komendy i argumenty, subkomendy i flagi znanych narzędzi
+  (git, cargo, rdza, cola, swapsrv), pakiety RDZA, słowa z historii;
+  duch podpowiedzi z historii albo jedynego kandydata; literówki
+  rozpoznawane odległością Damerau–Levenshteina („czy chodziło
+  o `git`?”). Wyłączenie `ZLOM_NO_SUGGEST=1`.
+- Multiplekser (Unreleased, `src/mux.rs`): `zlom mux new|attach|
+  list|kill`, sesja = projekt/katalog, panele na PTY, detach
+  i reattach bez utraty procesów, prefix Ctrl-B (`%` pionowy,
+  `"` poziomy, `o` następny, `c` nowy, `x` zamknij, `d` detach).
+  Limity vs tmux uczciwie w `Programs/zlom/README.md`.
+- Sandbox z wyborem użytkownika: `--sandbox=full|limits|off`
+  (też config/env) w ZLOM-ie i RDZA/COLA. Full = izolacja
+  namespace/chroot/seccomp albo jasny błąd bez cichego obniżania;
+  w Termuxie/Androidzie full zwykle niedostępne (SELinux), wtedy
+  świadomy wybór limits. Patrz `SECURITY.md`.
 - Język 0.3.0: tablice asocjacyjne `declare -A`, nameref
   `declare -n`, extglob `?(...) *(...) +(...) @(...) !(...)`
   w globie/case/`[[ == ]]`, `coproc`, `read -s/-p/-t`, alias
@@ -203,6 +238,16 @@ x=$(echo podstawienie); echo $((6*7))
 sleep 5 & jobs; fg
 translate --run program.py
 
+## Translations 0.3.0 — wspólny IR
+
+Translator to podzbiór języków, nie pełna kompatybilność. IR 0.3.0:
+listy, słowniki, indeksowanie, for-each, metody znane IR, funkcje
+matematyczne, podstawowe try/except/throw; analiza typów (element
+listy, klucz/wartość słownika, promocja int+float, typy zwracane);
+błędy z linią, kolumną i nazwą konstrukcji; testy zgodności wyników
+wykonywania (`tests/conformance.rs`) i macierz kompatybilności
+w `Translations/README.md`. 42 programy język2język działają dalej.
+
 ## Auto-tłumaczenie przy konflikcie języka
 
 Komendy język2język (`py2rust`, `rust2py`, ... — 42 programy
@@ -231,6 +276,14 @@ jawnie wskazanego pliku. W tle (`&`) auto-tłumaczenie nie działa.
 
 ## Bezpieczeństwo
 
+Audyt bezpieczeństwa wszystkich programów (2026-12-30): raport
+`SECURITY.md` PL+EN i `docs/audit.md` w każdym programie. SWAPSRV:
+constant-time token, limity połączeń/body, traversal i symlinki,
+podpis HMAC weryfikowany. ZLOM: obejścia guarda, trust wtyczek
+i configów. RDZA/COLA: traversal pakietów, bezpieczna ekstrakcja
+archiwów, zgoda na skrypty maintainerów osobna od `RDZA_YES`.
+Translations: limity zagnieżdżenia, escapowanie interpolacji.
+
 Strażnik to pas bezpieczeństwa, nie piaskownica: powłoka nie potrafi
 odizolować programów, które uruchamia, a strażnik widzi tylko prostą
 komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
@@ -256,7 +309,7 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 - `set -u` (błąd przy nieustawionej zmiennej) i `set -e` (wyjście
   przy błędzie) działają; w skryptach warto włączyć oba.
 
-## Uczciwe limity v0.4.0
+## Uczciwe limity
 
 - Regex `[[ =~ ]]`: własny silnik podzbioru, semantyka POSIX
   (najdłuższe dopasowanie), bez backreferencji i lookaheadów;
@@ -348,3 +401,11 @@ publish/fetch dla COLA, `swapsrv get --translate` tłumaczy obcy
 moduł na Rust. Pliki po wyjściu z rdza albo cola domyślnie dostają
 rozszerzenie `.rdza` (opt-out `--keep-extension` /
 `RDZA_KEEP_EXTENSION=1`). Szczegóły: `Programs/swapsrv/README.md`.
+
+Audyt własnego serwera: `swapsrv nikto [URL]` (nagłówki, metody,
+ujawnianie wersji, niebezpieczne ścieżki i traversal, upload bez
+tokenu, TLS, rekomendacje) oraz `swapsrv burp` (proxy-audyt
+własnego ruchu, tokeny redagowane w logu). Cel spoza localhost
+wymaga `--i-own-this-server` i zgody w configu. Lista modułów
+wymaga tokenu. Szczegóły: `Programs/swapsrv/README.md`,
+`Programs/swapsrv/docs/audit.md`.
