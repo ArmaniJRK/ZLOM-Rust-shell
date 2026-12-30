@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- COLA native: zależności SWAPSRV z wymaganiem semver
+  (`swapsrv:nazwa@^1.2`, `~`, zakresy, `1.x`, `latest`; gołe x.y.z
+  nadal dokładne), rozwiązywanie z `GET /module/<nazwa>`, `--offline`
+  z cache; podstawowe workspace'y (`workspace { members }`, kolejność
+  zależności, `-p`/`--workspace`/`--exclude`, `workspace:nazwa@req`);
+  `cola doctor` (toolchain/targety/manifest/SWAPSRV); `cola doc`
+  z zależnościami, wersją, indeksem i `--document-private-items`/
+  `--open`/`--no-deps`. `rdza release sign|verify|check`:
+  podpisywanie wydań (Ed25519 PEM / HMAC, payload z metadanymi)
+  i kanały aktualizacji stable/beta/nightly (docs/release.md).
+
 - ZLOM 0.5.1: hardening Plugin API 2.0 (host.fs/host.exec),
   testy regresji, CI przygotowane do włączenia po powrocie minut.
 - Audyt bezpieczeństwa wszystkich programów (SECURITY.md PL+EN,

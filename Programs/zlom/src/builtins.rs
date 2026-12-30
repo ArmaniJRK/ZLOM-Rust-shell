@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub const BUILTINS: &[(&str, &str)] = &[
     (":", ": — nic nie rób, status 0"),
     ("alias", "alias [nazwa='wartość'] — pokaż lub ustaw aliasy"),
+    ("backup", "backup create [nazwa] [--keep N]|list|show|verify|restore <nazwa> [--force]|delete <nazwa> — snapshoty sesji/configu/pluginów (~/.zlom/backups, SHA-256)"),
     ("bg", "bg [%id] — wznów zadanie w tle (SIGCONT)"),
     ("break", "break [n] — przerwij pętlę (n poziomów)"),
     ("builtin", "builtin komenda [argumenty] — wymuś builtin"),
@@ -41,10 +42,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("kill", "kill [-s SYGNAŁ|-SYGNAŁ] pid|%id... — wyślij sygnał (wbudowany, kill(2)); kill -l lista"),
     ("let", "let wyrażenie... — arytmetyka, status 0 gdy wynik != 0"),
     ("local", "local [nazwa[=wartość]...] — zmienne lokalne funkcji"),
-    ("mux", "mux new <nazwa> [katalog] [-d] | attach <nazwa> | list | detach | kill <nazwa> — multiplekser: sesje i panele (Ctrl-B %/\" podział, Ctrl-B d detach)"),
+    ("mux", "mux new <nazwa> [katalog] [-d] | attach <nazwa> | list | windows <nazwa> | detach | kill <nazwa> — multiplekser: sesje, okna i panele, kolory SGR, scrollback (Ctrl-B %/\" podział, c/n/p okna, [ scroll, d detach)"),
     ("mapfile", "mapfile [-t] [tablica] — wczytaj linie stdin do tablicy (też readarray)"),
     ("popd", "popd — wróć do katalogu ze stosu"),
-    ("plugin", "plugin list|info <nazwa>|install <katalog> [--force]|enable|disable <nazwa>|run <nazwa> [--trust-native] [args] — pluginy API 2.0 (manifest plugin.rdza, Python/Rust/native, uprawnienia, sandbox)"),
+    ("plugin", "plugin list|search [zapytanie]|info <nazwa>|install <katalog|nazwa[@wersja]> [--force]|publish|fetch|enable|disable <nazwa>|run <nazwa> [--trust-native] [args] — pluginy API 2.0 + rejestr SWAPSRV (manifest plugin.rdza, Python/Rust/native, uprawnienia, sandbox)"),
     ("printf", "printf [-v zmienna] format [argumenty] — formatowane wyjście %s %d %x %f %c %%; -v zapisuje do zmiennej"),
     ("pushd", "pushd [katalog] — odłóż katalog na stos i przejdź"),
     ("pwd", "pwd [-L|-P] — bieżący katalog"),
@@ -208,6 +209,7 @@ pub fn run(
         "doctor" => crate::tools::cmd_doctor(Some(shell), args, out, err),
         "watch" => crate::tools::cmd_watch(args, out, err),
         "session" => crate::tools::cmd_session(Some(shell), args, out, err),
+        "backup" => crate::backup::cmd_backup(Some(shell), args, out, err),
         "sysmon" => crate::tools::cmd_sysmon(args, out, err),
         _ => {
             // Dynamiczne komendy pluginów API 2.0 (commands w

@@ -1,5 +1,30 @@
 # CHANGELOG — Translations
 
+## 0.4.0 — 2026-12-30
+
+- IR: klasy podstawowe (pola z wartościami domyślnymi, jeden
+  konstruktor, metody instancji i statyczne, dostęp/przypisanie
+  pola, tworzenie obiektu), domknięcia (też przechwytujące,
+  funkcje zagnieżdżone, zwracane z funkcji), zakres jako wartość,
+  wycinki, `in`/`not in`, wyrażenie warunkowe, typy nazwane
+  i funkcyjne.
+- Frontendy wszystkich 7 języków: składnia klas i domknięć
+  każdego języka; C: `struct` + `Nazwa_new`/`Nazwa_metoda(self)`
+  składane w klasę IR. Dziedziczenie i inne nieobsługiwane
+  konstrukcje OOP dają jasny błąd z nazwą konstrukcji.
+- Backendy: klasy i domknięcia we wszystkich celach; C dostaje
+  struct + funkcje i tylko domknięcia bez przechwycenia
+  (hoistowane), przechwytujące to jasny błąd.
+- Więcej metod stdlib IR: map/filter/sum/min/max/first/last/
+  index_of/insert/remove_at/slice/capitalize/title/is_empty/
+  get/has_key/repeat/any/all/each/find/count_of/abs/reduce
+  (z aliasami nazw źródłowych), uzupełnione split/join/keys/
+  values/reverse dla C++.
+- Testy: tests/oop_closures.rs (jednostkowe + zgodność wyników
+  wykonywania; ruby/kotlinc pomijane przy braku narzędzi),
+  korpus klas/domknięć w tests/conformance.rs. Limit
+  zagnieżdżenia 48 -> 32 (większe ramki parsera).
+
 ## 0.3.0 — 2026-12-30
 
 - IR: listy, słowniki, indeksowanie, for-each, metody znane IR,

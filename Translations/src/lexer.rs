@@ -356,6 +356,21 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
             tokens.push(Token { tok: Tok::Number(num), line, col });
             continue;
         }
+        // Ruby @pole / @@zmienna-klasy, dekoratory Pythona @staticmethod
+        if c == '@' && matches!(chars.get(i + 1), Some(ch) if ch.is_ascii_alphabetic() || *ch == '_' || *ch == '@') {
+            let mut name = String::from("@");
+            i += 1;
+            if chars.get(i) == Some(&'@') {
+                name.push('@');
+                i += 1;
+            }
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                name.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(Token { tok: Tok::Ident(name), line, col });
+            continue;
+        }
         if c.is_ascii_alphabetic() || c == '_' || c == '$' && lang == Language::Ruby {
             let mut name = String::new();
             while i < chars.len()
@@ -374,7 +389,7 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
         // symbole, najdłuższe najpierw
         let rest: String = chars[i..].iter().take(3).collect();
         let syms = [
-            "..=", "...", "**=", "//=", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=",
+            "..=", "...", "**=", "//=", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=",
             "/=", "%=", "++", "--", "->", "=>", "<<", ">>", "::", "**", "//", "..",
         ];
         let mut matched: Option<&str> = None;

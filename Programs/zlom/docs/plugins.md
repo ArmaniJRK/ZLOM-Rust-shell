@@ -10,8 +10,11 @@ ZLOM ma dwa rodzaje wtyczek:
 ## Komendy
 
     plugin list
+    plugin search [zapytanie]
     plugin info <nazwa>
     plugin install <katalog> [--force]
+    plugin install <nazwa>[@wersja] [--force]
+    plugin publish <nazwa> [--version W] [--force]
     plugin enable <nazwa>
     plugin disable <nazwa>
     plugin run <nazwa> [--trust-native] [argumenty...]
@@ -138,6 +141,30 @@ uprawnień**. Wymagane jest jawne zaufanie: `native_trust = true`
 w manifeście ORAZ flaga `--trust-native` przy `plugin run`, oraz
 `sandbox = "off"` w manifeście. Przykład:
 `examples/plugins/witaj-native/`.
+
+## Rejestr przez SWAPSRV
+
+Plugin mieszka w SWAPSRV jako moduł `plugin-<nazwa>`, artefakt
+kind `rdza-package`: jeden plik .rdza (bundle) z blokiem
+`plugin_bundle { name, version, api, kind, description }` i blokami
+`file { path, mode, encoding = "base64", content }` dla manifestu
+i każdego pliku pluginu. `plugin publish <nazwa>` buduje bundle
+z zainstalowanego pluginu i wysyła `swapsrv put` (token i zgoda
+na upload po stronie serwera jak zwykle); `plugin search
+[zapytanie]` listuje paczki z `swapsrv list` (najnowsza wersja
+każdej nazwy, znacznik zainstalowanych); `plugin install
+<nazwa>[@wersja]` pobiera bundle (`swapsrv get`, klient weryfikuje
+SHA-256 artefaktu), waliduje manifest i ścieżki (bez `../`,
+duplikatów i przekroczenia limitów) i instaluje tą samą drogą co
+katalog lokalny. Goła nazwa bez istniejącej ścieżki znaczy rejestr;
+`--from-swapsrv` wymusza rejestr. `native_trust` z bundle jest
+zawsze zerowane — zaufanie do native podejmuje tylko użytkownik
+lokalnie. Podpis w metadata SWAPSRV nie jest weryfikowany
+kryptograficznie: rejestr to źródło kodu, któremu ufasz.
+Adres/token: `SWAPSRV_URL`/`SWAPSRV_TOKEN`; binarka swapsrv
+z PATH, bundlowana `Programs/swapsrv` albo `ZLOM_SWAPSRV_BIN`.
+Samo native .so: `plugin publish <nazwa> --native-so [--platform P]`
+i `plugin fetch <nazwa> [wersja] [--platform P]` (artefakt dylib).
 
 ## Przykłady
 

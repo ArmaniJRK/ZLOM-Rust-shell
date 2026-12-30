@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- COLA native: SWAPSRV dependencies with semver requirements
+  (`swapsrv:name@^1.2`, `~`, ranges, `1.x`, `latest`; bare x.y.z
+  still exact), resolved from `GET /module/<name>`, `--offline`
+  from cache; basic workspaces (`workspace { members }`, dependency
+  order, `-p`/`--workspace`/`--exclude`, `workspace:name@req`);
+  `cola doctor` (toolchain/targets/manifest/SWAPSRV); `cola doc`
+  with deps, crate version, index and `--document-private-items`/
+  `--open`/`--no-deps`. `rdza release sign|verify|check`: release
+  signing (Ed25519 PEM / HMAC, metadata payload) and
+  stable/beta/nightly update channels (docs/release.en.md).
+
 - Repository set: main (1000, signed), local swapsrv
   127.0.0.1:7421 (900), testing (700, disabled), mirror (100,
   fallback). Official addresses are *.example.invalid placeholders,

@@ -1,19 +1,24 @@
 //! Frontend Ruby: bloki kończy `end`.
 
-use crate::ir::{Expr, Function, Item, Program, Stmt};
+use crate::ir::{Class, Expr, Field, Function, Item, Program, Stmt, Type};
 use crate::lexer::Tok;
-use crate::parser::{check_unsupported, Parser};
+use crate::parser::{
+    check_unsupported, implicit_return, infer_fields, normalize_class, Parser,
+};
 use crate::{Error, Language};
 use std::collections::HashSet;
 
 pub fn parse(source: &str) -> Result<Program, Error> {
     let mut p = Parser::new(source, Language::Ruby)?;
+    p.ruby_block = Some(ruby_block);
     let mut program = Program::default();
     let mut declared: HashSet<String> = HashSet::new();
     p.skip_seps();
     while !p.at_eof() {
         if p.is_ident("def") {
             program.items.push(Item::Function(parse_function(&mut p)?));
+        } else if p.is_ident("class") {
+            program.items.push(Item::Class(parse_class(&mut p)?));
         } else {
             program.items.push(Item::Stmt(parse_stmt(&mut p, &mut declared)?));
         }
@@ -46,6 +51,13 @@ fn expect_end(p: &mut Parser) -> Result<(), Error> {
 
 fn parse_function(p: &mut Parser) -> Result<Function, Error> {
     p.bump(); // def
+    // def self.nazwa — metoda statyczna (w klasie)
+    let mut is_static = false;
+    if p.is_ident("self") && p.peek_is_sym(1, ".") {
+        p.bump();
+        p.bump();
+        is_static = true;
+    }
     let name = p.ident()?;
     let mut params = Vec::new();
     let mut declared: HashSet<String> = HashSet::new();
@@ -74,7 +86,126 @@ fn parse_function(p: &mut Parser) -> Result<Function, Error> {
     }
     let body = parse_block(p, &mut declared)?;
     expect_end(p)?;
-    Ok(Function { name, params, ret: None, body })
+    let mut func = Function::new(name, params, None, implicit_return(body));
+    func.is_static = is_static;
+    Ok(func)
+}
+
+/// Blok Ruby: { |x, y| ... } albo do |x| ... end (też bez parametrów).
+fn ruby_block(p: &mut Parser) -> Result<(Vec<(String, Option<Type>)>, Vec<Stmt>), Error> {
+    let brace = if p.eat_sym("{") {
+        true
+    } else if p.eat_ident("do") {
+        false
+    } else {
+        return Err(p.err("expected a block '{ ... }' or 'do ... end'"));
+    };
+    let mut params = Vec::new();
+    let mut declared: HashSet<String> = HashSet::new();
+    if p.eat_sym("|") {
+        if !p.is_sym("|") {
+            loop {
+                let param = p.ident()?;
+                declared.insert(param.clone());
+                params.push((param, None));
+                if !p.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        p.expect_sym("|")?;
+    }
+    let body = if brace {
+        let mut stmts = Vec::new();
+        loop {
+            p.skip_seps();
+            if p.eat_sym("}") {
+                break;
+            }
+            if p.at_eof() {
+                return Err(p.err("expected '}'"));
+            }
+            stmts.push(parse_stmt(p, &mut declared)?);
+        }
+        stmts
+    } else {
+        let body = parse_block(p, &mut declared)?;
+        expect_end(p)?;
+        body
+    };
+    Ok((params, body))
+}
+
+/// Klasa podstawowa Ruby: initialize, metody, def self.x,
+/// attr_accessor/reader/writer. Bez dziedziczenia i modułów.
+fn parse_class(p: &mut Parser) -> Result<Class, Error> {
+    p.enter()?;
+    let result = parse_class_inner(p);
+    p.leave();
+    result
+}
+
+fn parse_class_inner(p: &mut Parser) -> Result<Class, Error> {
+    p.bump(); // class
+    let name = p.ident()?;
+    if p.eat_sym("<") {
+        return Err(p.err_construct(
+            "inheritance",
+            "unsupported construct: inheritance ('class X < Y')",
+        ));
+    }
+    p.register_class(&name, Vec::new());
+    let mut class = Class { name: name.clone(), fields: Vec::new(), ctor: None, methods: Vec::new() };
+    loop {
+        p.skip_seps();
+        if p.at_eof() {
+            return Err(p.err("expected 'end' for class"));
+        }
+        if p.eat_ident("end") {
+            break;
+        }
+        if let Tok::Comment(_) = &p.cur().tok {
+            p.bump();
+            continue;
+        }
+        if p.is_ident("def") {
+            let mut method = parse_function(p)?;
+            if method.name == "initialize" && !method.is_static {
+                method.name = name.clone();
+                class.ctor = Some(method);
+            } else {
+                class.methods.push(method);
+            }
+            continue;
+        }
+        if p.is_ident("attr_accessor") || p.is_ident("attr_reader") || p.is_ident("attr_writer") {
+            p.bump();
+            loop {
+                p.expect_sym(":")?;
+                let field = p.ident()?;
+                class.fields.push(Field { name: field, ty: None, default: None });
+                if !p.eat_sym(",") {
+                    break;
+                }
+            }
+            continue;
+        }
+        if p.is_ident("class") || p.is_ident("module") {
+            return Err(p.err_construct(
+                "nested class/module",
+                "unsupported construct: nested class/module",
+            ));
+        }
+        return Err(p.err("unsupported construct in class body"));
+    }
+    infer_fields(&mut class);
+    normalize_class(&mut class, false, true);
+    p.register_class(&name, class.fields.iter().map(|f| f.name.clone()).collect());
+    p.register_class_methods(
+        &name,
+        class.methods.iter().map(|m| m.name.clone()).collect(),
+    );
+    Ok(class)
 }
 
 /// Instrukcja z limitem głębokości zagnieżdżenia (MAX_DEPTH) —
@@ -185,6 +316,56 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
             p.pos = save;
         }
     }
+    // @pole (=|+=) wartość / obj.pole (=|+=) wartość
+    if let Tok::Ident(name) = &p.cur().tok {
+        if let Some(field) = name.strip_prefix('@') {
+            if !field.starts_with('@') {
+                let aug = match &p.peek(1).tok {
+                    Tok::Sym(x) if ["+=", "-=", "*=", "/=", "%="].contains(&x.as_str()) => {
+                        Some(x.trim_end_matches('=').to_string())
+                    }
+                    _ => None,
+                };
+                if p.peek_is_sym(1, "=") || aug.is_some() {
+                    let field = field.to_string();
+                    p.bump();
+                    p.bump();
+                    let value = p.expr()?;
+                    return Ok(Stmt::SetField {
+                        target: Expr::Var("self".into()),
+                        field,
+                        op: aug,
+                        value,
+                    });
+                }
+            }
+        }
+        if p.peek_is_sym(1, ".") && matches!(p.peek(2).tok, Tok::Ident(_)) {
+            let aug = match &p.peek(3).tok {
+                Tok::Sym(x) if ["+=", "-=", "*=", "/=", "%="].contains(&x.as_str()) => {
+                    Some(x.trim_end_matches('=').to_string())
+                }
+                _ => None,
+            };
+            if p.peek_is_sym(3, "=") || aug.is_some() {
+                let obj = name.clone();
+                let field = match &p.peek(2).tok {
+                    Tok::Ident(f) => f.clone(),
+                    _ => unreachable!(),
+                };
+                for _ in 0..4 {
+                    p.bump();
+                }
+                let value = p.expr()?;
+                let target = if obj == "self" {
+                    Expr::Var("self".into())
+                } else {
+                    Expr::Var(obj)
+                };
+                return Ok(Stmt::SetField { target, field, op: aug, value });
+            }
+        }
+    }
     if p.eat_ident("return") {
         if matches!(p.cur().tok, Tok::Newline | Tok::Eof) || p.is_sym(";") || p.is_ident("end") {
             return Ok(Stmt::Return(None));
@@ -236,20 +417,15 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
     Ok(Stmt::ExprStmt(p.expr()?))
 }
 
-/// a..b (włącznie) / a...b (wyłącznie) -> (start, end wyłączny)
+/// a..b (włącznie) / a...b (wyłącznie) -> (start, end wyłączny);
+/// parser wyrażeń normalizuje '..' Ruby do końca wyłącznego.
 fn parse_range(p: &mut Parser) -> Result<(Expr, Expr), Error> {
-    let start = p.expr()?;
-    if p.eat_sym("...") {
-        let end = p.expr()?;
-        Ok((start, end))
-    } else if p.eat_sym("..") {
-        let end = p.expr()?;
-        Ok((
-            start,
-            Expr::Bin(Box::new(end), "+".into(), Box::new(Expr::Int("1".into()))),
-        ))
-    } else {
-        Err(p.err("expected a range 'a..b'"))
+    // Rozróżnienie ../... wymaga spojrzenia na token operatora:
+    // parsujemy start jako wyrażenie proste przez expr() z zakresem
+    // już skonsumowanym, więc zamiast tego sprawdzamy kształt:
+    match p.expr()? {
+        Expr::Range { start, end, .. } => Ok((*start, *end)),
+        _ => Err(p.err("expected a range 'a..b'")),
     }
 }
 

@@ -16,6 +16,8 @@
 
 ## Unreleased
 
+- Server replication: GET /replication/manifest (.rdza, SHA-256+metadata), swapsrv replicate pull|push|sync [--name] [--force] [--dry-run], exact GET /module/<name>/<version>/<file>, conflicts without silent overwrite, no deletes; users and per-user/token limits: limits {} and user { name, token, upload } config blocks, rate_per_minute/transfer_bytes_per_minute (429+Retry-After), max_artifact_bytes (413), quota_bytes from owner metadata (507), per-user publish permission.
+
 - Ready Rust artifacts: rlib/dylib/staticlib/object/binary/rdza-package beside sources, kind/platform/arch/rustc/abi/executable metadata, list/get filters, magic-byte validation, safe executable bit; COLA (ready .rlib), RDZA (install swapsrv:), ZLOM (plugin/session publish|fetch) integration.
 
 - nikto audit and burp proxy-audit of your own server, security

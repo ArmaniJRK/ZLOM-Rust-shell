@@ -1768,20 +1768,721 @@ fn install_plugin(home: &str, source: &Path, force: bool) -> Result<Manifest, St
 }
 
 // ---------------------------------------------------------------------------
+// Rejestr pluginów przez SWAPSRV (`plugin search|install|publish`)
+//
+// Konwencja: plugin <nazwa> mieszka w SWAPSRV jako moduł
+// `plugin-<nazwa>`, artefakt kind=rdza-package: jeden plik .rdza
+// (bundle) z manifestem i wszystkimi plikami pluginu zakodowanymi
+// base64. Dzięki temu instalacja z rejestru przechodzi tę samą
+// walidację co lokalna (parse_manifest + install_plugin: limity,
+// brak symlinków, uprawnienia 0700/0600), a native_trust z paczki
+// jest zawsze zerowane — zaufanie do native .so podejmuje tylko
+// użytkownik lokalnie, nigdy rejestr. Integralność transportu:
+// klient swapsrv weryfikuje X-Sha256 przy `get`; podpis (signature
+// w metadata SWAPSRV) nie jest tu weryfikowany kryptograficznie —
+// rejestr traktuj jak źródło kodu, któremu ufasz (jak lokalny katalog).
+// Adres/token: SWAPSRV_URL/SWAPSRV_TOKEN (jak builtin swapsrv),
+// binarka: ZLOM_SWAPSRV_BIN, PATH albo bundlowana Programs/swapsrv.
+// ---------------------------------------------------------------------------
+
+pub const REGISTRY_PREFIX: &str = "plugin-";
+pub const MAX_BUNDLE_BYTES: u64 = 96 * 1024 * 1024;
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(B64[(b[0] >> 2) as usize] as char);
+        out.push(B64[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '=' {
+            break;
+        }
+        let v = B64
+            .iter()
+            .position(|b| *b as char == c)
+            .ok_or_else(|| format!("base64: zły znak {c:?}"))?;
+        vals.push(v as u8);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() == 1 {
+            return Err("base64: urwana grupa".to_string());
+        }
+        let n = chunk
+            .iter()
+            .fold(0u32, |acc, v| (acc << 6) | *v as u32)
+            << (6 * (4 - chunk.len()));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Porównanie wersji kropkowych: 1.10 > 1.9, brak członu = 0.
+pub fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa: Vec<&str> = a.split(['.', '-']).collect();
+    let pb: Vec<&str> = b.split(['.', '-']).collect();
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (pa.get(i).copied().unwrap_or("0"), pb.get(i).copied().unwrap_or("0"));
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+            _ => x.cmp(y),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegistryEntry {
+    /// Nazwa pluginu bez prefiksu `plugin-`.
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    pub description: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Parsuje JSON `swapsrv list` ({modules:[...]}) albo
+/// `swapsrv info` ({name, versions:[...]}); zostawia tylko moduły
+/// `plugin-*` (rejestr pluginów), opcjonalnie filtruje zapytaniem.
+pub fn parse_registry(text: &str, query: Option<&str>) -> Result<Vec<RegistryEntry>, String> {
+    let root = parse_json(text).map_err(|e| format!("swapsrv: zły JSON listy: {e}"))?;
+    let modules: Vec<&Json> = match root.get("modules") {
+        Some(Json::Arr(items)) => items.iter().collect(),
+        _ => vec![&root],
+    };
+    let query = query.map(|q| q.to_ascii_lowercase());
+    let mut out = Vec::new();
+    for module in modules {
+        let Some(module_name) = module.get("name").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(name) = module_name.strip_prefix(REGISTRY_PREFIX) else {
+            continue;
+        };
+        if !valid_plugin_name(name) {
+            continue;
+        }
+        let Some(Json::Arr(versions)) = module.get("versions") else {
+            continue;
+        };
+        for version in versions {
+            let entry = RegistryEntry {
+                name: name.to_string(),
+                version: version
+                    .get("version")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                kind: version
+                    .get("kind")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                description: version
+                    .get("description")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                size: version.get("size").and_then(Json::as_i64).unwrap_or(0) as u64,
+                sha256: version
+                    .get("sha256")
+                    .and_then(Json::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            if let Some(q) = &query {
+                if !entry.name.to_ascii_lowercase().contains(q)
+                    && !entry.description.to_ascii_lowercase().contains(q)
+                {
+                    continue;
+                }
+            }
+            out.push(entry);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(cmp_version(&a.version, &b.version)));
+    Ok(out)
+}
+
+fn collect_bundle_files(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Err("publish: za głęboki katalog pluginu".to_string());
+    }
+    let mut items: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .map_err(|e| format!("publish: {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .collect();
+    items.sort();
+    for (name, path) in items {
+        if name == ".disabled" {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("publish: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("publish: symlink w pluginie odrzucony: {rel}"));
+        }
+        if meta.is_dir() {
+            collect_bundle_files(&path, &rel, out, depth + 1)?;
+        } else if meta.is_file() {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// Serializuje zainstalowany plugin do bundle .rdza (rejestr SWAPSRV).
+pub fn serialize_bundle(manifest: &Manifest) -> Result<String, String> {
+    let mut files = Vec::new();
+    collect_bundle_files(&manifest.dir, "", &mut files, 0)?;
+    if files.len() > MAX_PLUGIN_FILES {
+        return Err("publish: za dużo plików w pluginie".to_string());
+    }
+    if !files.iter().any(|(rel, _)| rel == "plugin.rdza") {
+        return Err("publish: brak plugin.rdza w katalogu pluginu".to_string());
+    }
+    let mut out = format!(
+        "plugin_bundle {{\n  name = \"{}\"\n  version = \"{}\"\n  api = \"{}\"\n  kind = \"{}\"\n  description = \"{}\"\n}}\n",
+        crate::tools::json_escape(&manifest.name),
+        crate::tools::json_escape(&manifest.version),
+        crate::tools::json_escape(&manifest.api),
+        manifest.kind.name(),
+        crate::tools::json_escape(&manifest.description)
+    );
+    let mut total: u64 = 0;
+    for (rel, path) in &files {
+        let data = std::fs::read(path).map_err(|e| format!("publish: {rel}: {e}"))?;
+        total += data.len() as u64;
+        if total > MAX_PLUGIN_BYTES {
+            return Err("publish: plugin za duży".to_string());
+        }
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o600)
+        };
+        #[cfg(not(unix))]
+        let mode = 0o600;
+        out.push_str(&format!(
+            "file {{\n  path = \"{}\"\n  mode = {}\n  encoding = \"base64\"\n  content = \"{}\"\n}}\n",
+            crate::tools::json_escape(rel),
+            mode,
+            base64_encode(&data)
+        ));
+    }
+    Ok(out)
+}
+
+/// Parsuje i waliduje bundle z rejestru. Zwraca (manifest, pliki).
+/// Manifest przechodzi parse_manifest; nazwa musi zgadzać się
+/// z bundle i oczekiwaną nazwą z instalacji.
+pub fn parse_bundle(
+    text: &str,
+    expected_name: &str,
+) -> Result<(Manifest, Vec<(String, u32, Vec<u8>)>), String> {
+    if text.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err("rejestr: bundle za duży".to_string());
+    }
+    let doc = parse_rdza(text).map_err(|e| format!("rejestr: bundle .rdza: {e}"))?;
+    let head = doc
+        .block("plugin_bundle")
+        .ok_or("rejestr: bundle bez bloku plugin_bundle (to nie paczka pluginu?)")?;
+    let bundle_name = head.get_str("name").unwrap_or_default();
+    if bundle_name != expected_name {
+        return Err(format!(
+            "rejestr: bundle nazywa się {bundle_name}, oczekiwano {expected_name} — odrzucam"
+        ));
+    }
+    let bundle_version = head.get_str("version").unwrap_or_default().to_string();
+    let mut files: Vec<(String, u32, Vec<u8>)> = Vec::new();
+    let mut total: u64 = 0;
+    for block in doc.blocks_named("file") {
+        let rel = block.get_str("path").ok_or("rejestr: file bez path")?.to_string();
+        validate_entry(&rel).map_err(|e| format!("rejestr: {e}"))?;
+        if files.iter().any(|(existing, _, _)| *existing == rel) {
+            return Err(format!("rejestr: duplikat pliku w bundle: {rel}"));
+        }
+        if block.get_str("encoding") != Some("base64") {
+            return Err(format!("rejestr: {rel}: encoding musi być base64"));
+        }
+        let content = block.get_str("content").ok_or("rejestr: file bez content")?;
+        let data = base64_decode(content).map_err(|e| format!("rejestr: {rel}: {e}"))?;
+        total += data.len() as u64;
+        if total > MAX_PLUGIN_BYTES || files.len() >= MAX_PLUGIN_FILES {
+            return Err("rejestr: bundle przekracza limity pluginu".to_string());
+        }
+        let mode = match block.get("mode") {
+            Some(RdzaValue::Number(n)) => n.parse::<u32>().unwrap_or(0o600),
+            _ => 0o600,
+        };
+        files.push((rel, mode, data));
+    }
+    let manifest_text = files
+        .iter()
+        .find(|(rel, _, _)| rel == "plugin.rdza")
+        .map(|(_, _, data)| String::from_utf8_lossy(data).to_string())
+        .ok_or("rejestr: bundle bez plugin.rdza")?;
+    if manifest_text.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("rejestr: manifest za duży".to_string());
+    }
+    let manifest = parse_manifest(&manifest_text, Path::new("/rejestr"))?;
+    if manifest.name != expected_name {
+        return Err(format!(
+            "rejestr: manifest nazywa się {}, oczekiwano {expected_name} — odrzucam",
+            manifest.name
+        ));
+    }
+    if !bundle_version.is_empty() && manifest.version != bundle_version {
+        return Err(format!(
+            "rejestr: wersja bundle {bundle_version} != manifest {} — odrzucam",
+            manifest.version
+        ));
+    }
+    if !files.iter().any(|(rel, _, _)| *rel == manifest.entry) {
+        return Err(format!(
+            "rejestr: bundle bez pliku entry {}",
+            manifest.entry
+        ));
+    }
+    Ok((manifest, files))
+}
+
+/// Zeruje native_trust w tekście manifestu: rejestr nigdy nie
+/// udziela zaufania do kodu native w procesie powłoki.
+pub fn force_native_trust_false(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("native_trust") {
+                let indent = &line[..line.len() - trimmed.len()];
+                format!("{indent}native_trust = false")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + if text.ends_with('\n') { "\n" } else { "" }
+}
+
+fn find_swapsrv(shell: &Shell) -> Option<PathBuf> {
+    if let Some(bin) = shell
+        .get_var("ZLOM_SWAPSRV_BIN")
+        .map(str::to_string)
+        .or_else(|| std::env::var("ZLOM_SWAPSRV_BIN").ok())
+        .filter(|b| !b.is_empty())
+    {
+        return Some(PathBuf::from(bin));
+    }
+    if let Some(path) = crate::builtins::find_in_path(shell, "swapsrv") {
+        return Some(path);
+    }
+    // Bundlowana binarka z repo (jak builtin swapsrv).
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..6 {
+        for candidate in [
+            dir.join("Programs/swapsrv/target/release/swapsrv"),
+            dir.join("swapsrv/target/release/swapsrv"),
+            dir.join("../swapsrv/target/release/swapsrv"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn swapsrv_command(shell: &Shell) -> Result<Command, String> {
+    let bin = find_swapsrv(shell).ok_or_else(|| {
+        "nie znaleziono `swapsrv` w PATH ani bundlowanej Programs/swapsrv \
+         (zbuduj: cd Programs/swapsrv && cargo build --release)"
+            .to_string()
+    })?;
+    let mut command = Command::new(bin);
+    command.env_clear();
+    for (key, value) in shell.child_env() {
+        command.env(key, value);
+    }
+    for key in ["HOME", "PATH", "SWAPSRV_URL", "SWAPSRV_TOKEN", "ALL_PROXY", "RDZA_TOR"] {
+        if shell.get_var(key).is_none() {
+            if let Ok(value) = std::env::var(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    if shell.get_var("SWAPSRV_URL").is_none() && std::env::var_os("SWAPSRV_URL").is_none() {
+        command.env("SWAPSRV_URL", "http://127.0.0.1:7421");
+    }
+    Ok(command)
+}
+
+/// swapsrv z przechwyconym wyjściem: (status, stdout, stderr).
+fn run_swapsrv_capture(shell: &Shell, args: &[String]) -> Result<(i32, String, String), String> {
+    let output = swapsrv_command(shell)?
+        .args(args)
+        .output()
+        .map_err(|e| format!("swapsrv: {e}"))?;
+    Ok((
+        output.status.code().unwrap_or(1),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    ))
+}
+
+/// Delegacja do binarki swapsrv (wyjście na żywo, jak builtin swapsrv).
+fn run_swapsrv(shell: &Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    match swapsrv_command(shell) {
+        Ok(mut command) => match command.args(args).status() {
+            Ok(status) => status.code().unwrap_or(1),
+            Err(e) => {
+                let _ = writeln!(err, "zlom: plugin: swapsrv: {e}");
+                1
+            }
+        },
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_plugin_search(
+    shell: &Shell,
+    home: &str,
+    query: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (code, stdout, stderr) = match run_swapsrv_capture(shell, &["list".to_string()]) {
+        Ok(result) => result,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin search: {e}");
+            return 1;
+        }
+    };
+    if code != 0 {
+        let _ = write!(err, "{stderr}");
+        let _ = writeln!(err, "zlom: plugin search: swapsrv list: status {code} (serwer działa? SWAPSRV_URL)");
+        return code;
+    }
+    let entries = match parse_registry(&stdout, query) {
+        Ok(entries) => entries,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin search: {e}");
+            return 1;
+        }
+    };
+    // Tylko paczki pluginów; dla każdej nazwy najnowsza wersja.
+    let mut latest: Vec<&RegistryEntry> = Vec::new();
+    for entry in entries.iter().filter(|e| e.kind == "rdza-package") {
+        match latest.iter_mut().find(|e| e.name == entry.name) {
+            Some(slot) => {
+                if cmp_version(&entry.version, &slot.version) == std::cmp::Ordering::Greater {
+                    *slot = entry;
+                }
+            }
+            None => latest.push(entry),
+        }
+    }
+    if latest.is_empty() {
+        let _ = writeln!(
+            out,
+            "rejestr SWAPSRV: brak pluginów{} (plugin publish <nazwa> publikuje)",
+            query.map(|q| format!(" dla zapytania {q:?}")).unwrap_or_default()
+        );
+        return 0;
+    }
+    for entry in latest {
+        let installed = find(home, &entry.name)
+            .map(|m| format!(" [zainstalowany {}]", m.version))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{} {} ({} B){}{}",
+            entry.name,
+            entry.version,
+            entry.size,
+            if entry.description.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", entry.description)
+            },
+            installed
+        );
+    }
+    let _ = writeln!(out, "instalacja: plugin install <nazwa>[@wersja]");
+    0
+}
+
+fn install_from_registry(
+    shell: &Shell,
+    home: &str,
+    spec: &str,
+    force: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (name, requested) = match spec.split_once('@') {
+        Some((name, version)) => (name.to_string(), Some(version.to_string())),
+        None => (spec.to_string(), None),
+    };
+    if !valid_plugin_name(&name) {
+        let _ = writeln!(err, "zlom: plugin install: zła nazwa pluginu: {name}");
+        return 2;
+    }
+    let module = format!("{REGISTRY_PREFIX}{name}");
+    // Bez wersji: najnowsza paczka rdza-package z metadata.
+    let version = match requested {
+        Some(version) => version,
+        None => {
+            let (code, stdout, stderr) =
+                match run_swapsrv_capture(shell, &["info".into(), module.clone()]) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        let _ = writeln!(err, "zlom: plugin install: {e}");
+                        return 1;
+                    }
+                };
+            if code != 0 {
+                let _ = write!(err, "{stderr}");
+                let _ = writeln!(
+                    err,
+                    "zlom: plugin install: brak {module} w rejestrze SWAPSRV (plugin search)"
+                );
+                return 1;
+            }
+            let entries = parse_registry(&stdout, None).unwrap_or_default();
+            let best = entries
+                .iter()
+                .filter(|e| e.kind == "rdza-package")
+                .max_by(|a, b| cmp_version(&a.version, &b.version));
+            match best {
+                Some(entry) => entry.version.clone(),
+                None => {
+                    let _ = writeln!(
+                        err,
+                        "zlom: plugin install: {module} nie ma paczki rdza-package \
+                         (sam native .so pobierzesz: plugin fetch {name})"
+                    );
+                    return 1;
+                }
+            }
+        }
+    };
+    let root = plugins_root(home);
+    if let Err(e) = std::fs::create_dir_all(&root) {
+        let _ = writeln!(err, "zlom: plugin install: {e}");
+        return 1;
+    }
+    let tmp = root.join(format!(".registry-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let result = (|| -> Result<Manifest, String> {
+        std::fs::create_dir_all(&tmp).map_err(|e| format!("install: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+        }
+        let bundle_path = tmp.join("bundle.rdza");
+        let (code, stdout, stderr) = run_swapsrv_capture(
+            shell,
+            &[
+                "get".into(),
+                module.clone(),
+                version.clone(),
+                "--kind".into(),
+                "rdza-package".into(),
+                "-o".into(),
+                bundle_path.to_string_lossy().into_owned(),
+            ],
+        )?;
+        if code != 0 {
+            return Err(format!(
+                "swapsrv get {module} {version}: status {code}\n{stderr}{stdout}"
+            ));
+        }
+        // swapsrv get weryfikuje SHA-256 artefaktu (X-Sha256).
+        let text = std::fs::read_to_string(&bundle_path)
+            .map_err(|e| format!("install: bundle: {e}"))?;
+        let (manifest, files) = parse_bundle(&text, &name)?;
+        if manifest.version != version {
+            return Err(format!(
+                "rejestr: pobrano wersję {}, manifest mówi {} — odrzucam",
+                version, manifest.version
+            ));
+        }
+        let staging = tmp.join("stage");
+        for (rel, mode, data) in &files {
+            let target = staging.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("install: {e}"))?;
+            }
+            let data: Vec<u8> = if rel == "plugin.rdza" {
+                // Rejestr nie udziela zaufania native.
+                force_native_trust_false(&String::from_utf8_lossy(data)).into_bytes()
+            } else {
+                data.clone()
+            };
+            std::fs::write(&target, &data).map_err(|e| format!("install: {rel}: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if mode & 0o111 != 0 { 0o700 } else { 0o600 };
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
+            }
+        }
+        install_plugin(home, &staging, force)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    match result {
+        Ok(manifest) => {
+            let _ = writeln!(
+                out,
+                "zainstalowano plugin {} {} [{}] z rejestru SWAPSRV ({module} {version}) do {}",
+                manifest.name,
+                manifest.version,
+                manifest.kind.name(),
+                manifest.dir.display()
+            );
+            if manifest.kind == PluginKind::Native {
+                let _ = writeln!(
+                    out,
+                    "plugin {}: native z rejestru ma native_trust = false; \
+                     włącz świadomie w plugin.rdza, potem plugin run {} --trust-native",
+                    manifest.name, manifest.name
+                );
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin {e}");
+            1
+        }
+    }
+}
+
+fn publish_to_registry(
+    shell: &Shell,
+    home: &str,
+    name: &str,
+    version_override: Option<&str>,
+    force: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let manifest = match find(home, name) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: {e}");
+            return 1;
+        }
+    };
+    let bundle = match serialize_bundle(&manifest) {
+        Ok(bundle) => bundle,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin {e}");
+            return 1;
+        }
+    };
+    let version = version_override.unwrap_or(&manifest.version).to_string();
+    let root = plugins_root(home);
+    let tmp = root.join(format!(".publish-{}-{}.rdza", std::process::id(), manifest.name));
+    if let Err(e) = std::fs::write(&tmp, &bundle) {
+        let _ = writeln!(err, "zlom: plugin publish: {e}");
+        return 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    let mut args = vec![
+        "put".to_string(),
+        tmp.to_string_lossy().into_owned(),
+        "--name".into(),
+        format!("{REGISTRY_PREFIX}{}", manifest.name),
+        "--version".into(),
+        version.clone(),
+        "--kind".into(),
+        "rdza-package".into(),
+    ];
+    if force {
+        args.push("--force".into());
+    }
+    let code = run_swapsrv(shell, &args, err);
+    let _ = std::fs::remove_file(&tmp);
+    if code == 0 {
+        let _ = writeln!(
+            out,
+            "opublikowano plugin {} {} w rejestrze SWAPSRV jako {}{} (instalacja: plugin install {})",
+            manifest.name,
+            version,
+            REGISTRY_PREFIX,
+            manifest.name,
+            manifest.name
+        );
+    }
+    code
+}
+
+// ---------------------------------------------------------------------------
 // Builtin `plugin`
 // ---------------------------------------------------------------------------
 
-const USAGE: &str = "użycie: plugin list | info <nazwa> | install <katalog> [--force] | \
+const USAGE: &str = "użycie: plugin list | search [zapytanie] | info <nazwa> | \
+install <katalog> [--force] | install <nazwa>[@wersja] [--force] (rejestr SWAPSRV) | \
 enable <nazwa> | disable <nazwa> | run <nazwa> [--trust-native] [argumenty...] | \
-publish <nazwa> [--platform P] | fetch <nazwa> [wersja] [--platform P]  (SWAPSRV, native .so)";
-
-/// Delegacja do binarki swapsrv (PATH); SWAPSRV_URL/TOKEN ze środowiska.
-fn run_swapsrv(args: &[String], err: &mut dyn Write) -> i32 {
-    match std::process::Command::new("swapsrv").args(args).status() {
-        Ok(st) => st.code().unwrap_or(1),
-        Err(e) => { let _ = writeln!(err, "zlom: plugin: swapsrv: {e} (zbuduj Programs/swapsrv)"); 1 }
-    }
-}
+publish <nazwa> [--version W] [--force] (bundle do rejestru SWAPSRV) | \
+publish <nazwa> --native-so [--platform P] | fetch <nazwa> [wersja] [--platform P] (native .so)";
 
 pub fn cmd_plugin(
     shell: &mut Shell,
@@ -1837,6 +2538,9 @@ pub fn cmd_plugin(
             }
             0
         }
+        Some("search") => {
+            cmd_plugin_search(shell, &home, args.get(1).map(|s| s.as_str()), out, err)
+        }
         Some("info") => {
             let Some(name) = args.get(1) else {
                 let _ = writeln!(err, "zlom: {USAGE}");
@@ -1877,10 +2581,20 @@ pub fn cmd_plugin(
         }
         Some("install") => {
             let force = args.iter().any(|a| a == "--force");
+            let from_swapsrv = args.iter().any(|a| a == "--from-swapsrv");
             let Some(source) = args.get(1).filter(|a| !a.starts_with("--")) else {
                 let _ = writeln!(err, "zlom: {USAGE}");
                 return 2;
             };
+            // Goła nazwa (opcjonalnie @wersja), która nie jest istniejącą
+            // ścieżką, znaczy rejestr SWAPSRV; ścieżka = instalacja lokalna.
+            let looks_like_path = source.contains('/')
+                || source.starts_with('~')
+                || source.starts_with('.')
+                || expand_home(source, &home).exists();
+            if from_swapsrv || !looks_like_path {
+                return install_from_registry(shell, &home, source, force, out, err);
+            }
             let source = expand_home(source, &home);
             match install_plugin(&home, &source, force) {
                 Ok(m) => {
@@ -1961,8 +2675,20 @@ pub fn cmd_plugin(
             }
         }
         Some("publish") => {
-            // Native .so pluginu do SWAPSRV jako artefakt dylib.
             let Some(name) = args.get(1) else { let _ = writeln!(err, "zlom: {USAGE}"); return 2; };
+            if !args.iter().any(|a| a == "--native-so") {
+                // Domyślnie: cały plugin jako bundle rdza-package
+                // do rejestru (plugin-<nazwa>), instalowalny przez
+                // plugin install <nazwa>.
+                let version = args
+                    .iter()
+                    .position(|a| a == "--version")
+                    .and_then(|i| args.get(i + 1))
+                    .map(|s| s.as_str());
+                let force = args.iter().any(|a| a == "--force");
+                return publish_to_registry(shell, &home, name, version, force, out, err);
+            }
+            // --native-so: samo .so pluginu do SWAPSRV jako artefakt dylib.
             match find(&home, name) {
                 Ok(m) => {
                     let entry = m.dir.join(&m.entry);
@@ -1972,7 +2698,7 @@ pub fn cmd_plugin(
                     if let Some(i) = args.iter().position(|x| x == "--platform") {
                         if let Some(p) = args.get(i + 1) { a.push("--platform".into()); a.push(p.clone()); }
                     }
-                    run_swapsrv(&a, err)
+                    run_swapsrv(shell, &a, err)
                 }
                 Err(e) => { let _ = writeln!(err, "zlom: {e}"); 1 }
             }
@@ -1992,7 +2718,7 @@ pub fn cmd_plugin(
             if let Some(i) = args.iter().position(|x| x == "--platform") {
                 if let Some(p) = args.get(i + 1) { a.push("--platform".into()); a.push(p.clone()); }
             }
-            let code = run_swapsrv(&a, err);
+            let code = run_swapsrv(shell, &a, err);
             if code == 0 && !dir.join("plugin.rdza").exists() {
                 let manifest = format!("plugin {{\n    name = \"{name}\"\n    version = \"0.1.0\"\n    api = \"2.0\"\n    kind = \"native\"\n    entry = \"{}\"\n    native_trust = false\n}}\n",
                     so.file_name().unwrap_or_default().to_string_lossy());
@@ -2340,5 +3066,60 @@ mod tests {
         assert!(output.contains("secret=brak"), "{output}");
         std::env::remove_var("ZLOM_TEST_SECRET");
     }
+    #[test]
+    fn registry_base64_and_version_cmp() {
+        for data in [&b""[..], b"a", b"ab", b"abc", b"plugin\x00\xff\xfe"] {
+            assert_eq!(base64_decode(&base64_encode(data)).unwrap(), data);
+        }
+        assert!(base64_decode("nie!base64").is_err());
+        use std::cmp::Ordering::*;
+        assert_eq!(cmp_version("1.10.0", "1.9.9"), Greater);
+        assert_eq!(cmp_version("1.0", "1.0.0"), Equal);
+        assert_eq!(cmp_version("0.2", "1.0"), Less);
+    }
+
+    #[test]
+    fn registry_parse_search_filter() {
+        let list = r#"{"server":"swapsrv","modules":[
+          {"name":"plugin-witaj","versions":[
+            {"version":"0.1.0","file":"witaj.rdza","size":10,"sha256":"aa","description":"powitanie","kind":"rdza-package"},
+            {"version":"0.2.0","file":"witaj.rdza","size":12,"sha256":"bb","description":"powitanie","kind":"rdza-package"}]},
+          {"name":"plugin-logi","versions":[
+            {"version":"1.0.0","file":"logi.rdza","size":5,"sha256":"cc","description":"czyta logi","kind":"rdza-package"}]},
+          {"name":"inny-modul","versions":[
+            {"version":"9.9.9","file":"x","size":1,"sha256":"dd","description":"","kind":"source"}]}
+        ]}"#;
+        let all = parse_registry(list, None).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].name, "logi");
+        let filtered = parse_registry(list, Some("WITAJ")).unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert!(parse_registry("{zle", None).is_err());
+    }
+
+    #[test]
+    fn registry_bundle_roundtrip_and_guards() {
+        let home = temp_home("registry");
+        let home_s = home.to_string_lossy().to_string();
+        let source = home.join("src-witaj");
+        std::fs::create_dir_all(&source).unwrap();
+        write600(&source.join("plugin.rdza"), MANIFEST);
+        write600(&source.join("witaj.py"), "print('witaj')\n");
+        let installed = install_plugin(&home_s, &source, false).unwrap();
+        let bundle = serialize_bundle(&installed).unwrap();
+        assert!(bundle.contains("plugin_bundle"));
+        let (manifest, files) = parse_bundle(&bundle, "witaj").unwrap();
+        assert_eq!(manifest.name, "witaj");
+        assert_eq!(files.len(), 2);
+        // Zła oczekiwana nazwa i traversal w bundle są odrzucane.
+        assert!(parse_bundle(&bundle, "inny").is_err());
+        let evil = bundle.replace("witaj.py", "../witaj.py");
+        assert!(parse_bundle(&evil, "witaj").is_err());
+        // Rejestr nie udziela zaufania native.
+        let trusted = "plugin {\n    native_trust = true\n}\n";
+        assert!(force_native_trust_false(trusted).contains("native_trust = false"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
 }
 

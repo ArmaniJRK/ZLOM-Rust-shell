@@ -1,5 +1,30 @@
 # CHANGELOG — Translations
 
+## 0.4.0 — 2026-12-30
+
+- IR: basic classes (fields with defaults, one constructor,
+  instance and static methods, field access/assignment, object
+  creation), closures (including capturing, nested functions,
+  returned from functions), ranges as values, slices,
+  `in`/`not in`, conditional expressions, named and function
+  types.
+- Frontends for all 7 languages: each language's class and
+  closure syntax; C: `struct` + `Name_new`/`Name_method(self)`
+  folded into an IR class. Inheritance and other unsupported OOP
+  constructs produce a clear error naming the construct.
+- Backends: classes and closures in every target; C gets a
+  struct plus functions and only non-capturing closures
+  (hoisted), a capturing one is a clear error.
+- More IR stdlib methods: map/filter/sum/min/max/first/last/
+  index_of/insert/remove_at/slice/capitalize/title/is_empty/
+  get/has_key/repeat/any/all/each/find/count_of/abs/reduce
+  (with source-name aliases), C++ split/join/keys/values/reverse
+  filled in.
+- Tests: tests/oop_closures.rs (unit + execution-result
+  conformance; ruby/kotlinc skipped when tools are missing),
+  class/closure corpus in tests/conformance.rs. Nesting limit
+  48 -> 32 (larger parser frames).
+
 ## 0.3.0 — 2026-12-30
 
 - IR: lists, dicts, indexing, for-each, IR-known methods,

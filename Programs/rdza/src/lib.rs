@@ -13,5 +13,6 @@ pub mod format;
 pub mod meth;
 pub mod native;
 pub mod platform;
+pub mod release;
 pub mod repositories;
 pub mod sandbox;

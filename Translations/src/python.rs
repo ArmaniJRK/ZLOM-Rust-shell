@@ -1,8 +1,11 @@
 //! Frontend Pythona: wcięcia wyznaczają bloki.
 
-use crate::ir::{Expr, Function, Item, Program, Stmt};
+use crate::ir::{Class, Expr, Field, Function, Item, Program, Stmt};
 use crate::lexer::Tok;
-use crate::parser::{check_unsupported, type_from_name, Parser};
+use crate::parser::{
+    check_unsupported, infer_fields, normalize_class, rename_var_stmts, type_from_name_or_named,
+    Parser,
+};
 use crate::{Error, Language};
 use std::collections::HashSet;
 
@@ -14,6 +17,8 @@ pub fn parse(source: &str) -> Result<Program, Error> {
     while !p.at_eof() {
         if p.is_ident("def") {
             program.items.push(Item::Function(parse_function(&mut p)?));
+        } else if p.is_ident("class") {
+            program.items.push(Item::Class(parse_class(&mut p)?));
         } else if is_main_guard(&p) {
             // if __name__ == "__main__": — ciało wchodzi na poziom główny
             while !p.is_sym(":") && !p.at_eof() {
@@ -78,7 +83,7 @@ fn parse_function(p: &mut Parser) -> Result<Function, Error> {
             let mut ty = None;
             if p.eat_sym(":") {
                 let tname = p.ident()?;
-                ty = type_from_name(&tname);
+                ty = Some(type_from_name_or_named(&tname));
             }
             if p.eat_sym("=") {
                 return Err(p.err("unsupported: default parameter value"));
@@ -94,11 +99,152 @@ fn parse_function(p: &mut Parser) -> Result<Function, Error> {
     let mut ret = None;
     if p.eat_sym("->") {
         let tname = p.ident()?;
-        ret = type_from_name(&tname);
+        ret = Some(type_from_name_or_named(&tname));
     }
     p.expect_sym(":")?;
     let body = parse_block(p, &mut declared)?;
-    Ok(Function { name, params, ret, body })
+    Ok(Function::new(name, params, ret, body))
+}
+
+/// Klasa podstawowa: pola (atrybuty klasy i self.x z metod),
+/// __init__ jako konstruktor, metody, @staticmethod/@classmethod.
+/// Bez dziedziczenia (poza object) i metaklas.
+fn parse_class(p: &mut Parser) -> Result<Class, Error> {
+    p.enter()?;
+    let result = parse_class_inner(p);
+    p.leave();
+    result
+}
+
+fn parse_class_inner(p: &mut Parser) -> Result<Class, Error> {
+    p.bump(); // class
+    let name = p.ident()?;
+    if p.eat_sym("(") {
+        // class Foo(object): ok; inne bazy to dziedziczenie
+        if !p.is_sym(")") {
+            let base = p.ident()?;
+            if base != "object" {
+                return Err(p.err_construct(
+                    "inheritance",
+                    &format!("unsupported construct: inheritance from '{base}'"),
+                ));
+            }
+            if p.eat_sym(",") {
+                return Err(p.err_construct(
+                    "inheritance",
+                    "unsupported construct: multiple inheritance",
+                ));
+            }
+        }
+        p.expect_sym(")")?;
+    }
+    p.expect_sym(":")?;
+    p.register_class(&name, Vec::new());
+    let mut class = Class { name: name.clone(), fields: Vec::new(), ctor: None, methods: Vec::new() };
+    // jednolinijkowa klasa: class Foo: pass
+    if !matches!(p.cur().tok, Tok::Newline) {
+        if p.eat_ident("pass") {
+            p.register_class(&name, Vec::new());
+            return Ok(class);
+        }
+        return Err(p.err("unsupported: one-line class body (only 'pass')"));
+    }
+    p.skip_seps();
+    if p.at_eof() {
+        return Ok(class);
+    }
+    let indent = p.cur().col;
+    if indent == 0 {
+        return Err(p.err("expected an indented class body"));
+    }
+    let mut is_static = false;
+    loop {
+        p.skip_seps();
+        if p.at_eof() || p.cur().col < indent {
+            break;
+        }
+        if let Tok::Comment(_) = &p.cur().tok {
+            p.bump();
+            continue;
+        }
+        if p.is_ident("@staticmethod") || p.is_ident("@classmethod") {
+            p.bump();
+            is_static = true;
+            continue;
+        }
+        if matches!(&p.cur().tok, Tok::Ident(n) if n.starts_with('@')) {
+            let deco = match &p.cur().tok {
+                Tok::Ident(n) => n.clone(),
+                _ => unreachable!(),
+            };
+            return Err(p.err_construct(
+                "decorator",
+                &format!("unsupported construct: decorator '{deco}'"),
+            ));
+        }
+        if p.eat_ident("pass") {
+            continue;
+        }
+        if p.is_ident("def") {
+            let mut method = parse_function(p)?;
+            if method.name.starts_with("__") && method.name != "__init__" {
+                return Err(p.err_construct(
+                    &method.name.clone(),
+                    &format!("unsupported construct: dunder method '{}'", method.name),
+                ));
+            }
+            if is_static {
+                method.is_static = true;
+                // @classmethod: pierwszy parametr cls odrzucamy
+                if method.params.first().is_some_and(|(n, _)| n == "cls") {
+                    method.params.remove(0);
+                }
+                class.methods.push(method);
+            } else {
+                // pierwszy parametr to self (dowolna nazwa)
+                if method.params.is_empty() {
+                    return Err(p.err("method without self parameter"));
+                }
+                let self_name = method.params.remove(0).0;
+                if self_name != "self" {
+                    rename_var_stmts(&mut method.body, &self_name, "self");
+                }
+                if method.name == "__init__" {
+                    method.name = name.clone();
+                    class.ctor = Some(method);
+                } else {
+                    class.methods.push(method);
+                }
+            }
+            is_static = false;
+            continue;
+        }
+        if p.is_ident("class") {
+            return Err(p.err_construct("nested class", "unsupported construct: nested class"));
+        }
+        // atrybut klasy: nazwa [: typ] [= wartość]
+        if let Tok::Ident(field) = &p.cur().tok {
+            let field = field.clone();
+            p.bump();
+            let mut ty = None;
+            if p.eat_sym(":") {
+                let t = p.ident()?;
+                ty = Some(type_from_name_or_named(&t));
+            }
+            let default = if p.eat_sym("=") { Some(p.expr()?) } else { None };
+            class.fields.push(Field { name: field, ty, default });
+            continue;
+        }
+        return Err(p.err("unsupported construct in class body"));
+    }
+    infer_fields(&mut class);
+    normalize_class(&mut class, false, false);
+    p.register_class(&name, class.fields.iter().map(|f| f.name.clone()).collect());
+    p.register_class_methods(
+        &name,
+        class.methods.iter().map(|m| m.name.clone()).collect(),
+    );
+    Ok(class)
 }
 
 /// Instrukcja z limitem głębokości zagnieżdżenia (MAX_DEPTH) —
@@ -115,6 +261,19 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
         let text = text.clone();
         p.bump();
         return Ok(Stmt::Comment(text));
+    }
+    // nonlocal/global: semantykę niesie IR (przypisanie przechwyconej
+    // zmiennej), deklarację regeneruje emitter Pythona.
+    if p.is_ident("nonlocal") || p.is_ident("global") {
+        let kw = p.ident()?;
+        let mut names = Vec::new();
+        loop {
+            names.push(p.ident()?);
+            if !p.eat_sym(",") {
+                break;
+            }
+        }
+        return Ok(Stmt::Comment(format!("{kw} {}", names.join(", "))));
     }
     check_unsupported(p)?;
     if p.eat_ident("if") {
@@ -204,7 +363,42 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
         return Ok(Stmt::Comment("pass".into()));
     }
     if p.is_ident("def") {
-        return Err(p.err("unsupported: nested function definition"));
+        // Funkcja zagnieżdżona = domknięcie przypisane do nazwy.
+        let func = parse_function(p)?;
+        declared.insert(func.name.clone());
+        return Ok(Stmt::Let {
+            name: func.name,
+            ty: None,
+            value: Expr::Lambda { params: func.params, body: func.body },
+        });
+    }
+    // obj.field (=|+=|...) wartość
+    if let Tok::Ident(obj) = &p.cur().tok {
+        if p.peek_is_sym(1, ".") && matches!(p.peek(2).tok, Tok::Ident(_)) {
+            let aug = match &p.peek(3).tok {
+                Tok::Sym(x) if ["+=", "-=", "*=", "/=", "%="].contains(&x.as_str()) => {
+                    Some(x.trim_end_matches('=').to_string())
+                }
+                _ => None,
+            };
+            if p.peek_is_sym(3, "=") || aug.is_some() {
+                let obj = obj.clone();
+                let field = match &p.peek(2).tok {
+                    Tok::Ident(f) => f.clone(),
+                    _ => unreachable!(),
+                };
+                for _ in 0..4 {
+                    p.bump();
+                }
+                let value = p.expr()?;
+                let target = if obj == "self" || obj == "this" {
+                    Expr::Var("self".into())
+                } else {
+                    Expr::Var(obj)
+                };
+                return Ok(Stmt::SetField { target, field, op: aug, value });
+            }
+        }
     }
     if p.is_ident("print") && p.peek_is_sym(1, "(") {
         p.bump();
@@ -233,7 +427,7 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
         let mut lookahead = 1;
         if p.peek_is_sym(1, ":") && matches!(p.peek(2).tok, Tok::Ident(_)) {
             if let Tok::Ident(t) = &p.peek(2).tok {
-                ty = type_from_name(t);
+                ty = Some(type_from_name_or_named(t));
             }
             lookahead = 3;
         }

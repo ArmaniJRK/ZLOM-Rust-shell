@@ -40,6 +40,23 @@ KLIENT:
   po cichu (409, --force wymusza), zapisuje audit log.
   Token klienta: zmienna SWAPSRV_TOKEN.
 
+REPLIKACJA MIĘDZY SERWERAMI:
+  swapsrv replicate pull [--server ADRES] [--root modules]
+                        [--name MODUŁ] [--force] [--dry-run]
+  swapsrv replicate push [--server ADRES] [--root modules]
+                        [--name MODUŁ] [--force] [--dry-run]
+  swapsrv replicate sync [--server ADRES] [--root modules] [--force]
+  Pull pobiera brakujące artefakty ze zdalnego serwera do --root,
+  push wysyła lokalne na zdalny (tam upload=true i token użytkownika
+  z prawem publikacji), sync robi pull+push. Manifest
+  GET /replication/manifest, SHA-256 weryfikowany przed zapisem,
+  identyczne pomijane, inna zawartość = konflikt (nadpisuje --force),
+  --dry-run tylko liczy. Token: SWAPSRV_TOKEN albo --token.
+  Kod wyjścia 2 przy konfliktach/błędach pojedynczych artefaktów.
+  Limity per użytkownik w configu serwera: bloki limits {{ }} i
+  user {{ name, token, upload, rate_per_minute,
+  transfer_bytes_per_minute, max_artifact_bytes, quota_bytes }}.
+
 AUDYT WŁASNEGO SERWERA:
   swapsrv nikto [URL] [--i-own-this-server]
   Defensywny audyt własnego SWAPSRV: nagłówki, metody, ścieżki,
@@ -81,6 +98,7 @@ struct Args {
     rustc: Option<String>,
     abi: Option<String>,
     executable: bool,
+    dry_run: bool,
 }
 
 fn parse_args(argv: &[String]) -> Args {
@@ -105,6 +123,7 @@ fn parse_args(argv: &[String]) -> Args {
         log: None,
         kind: None, platform: None, arch: None, rustc: None, abi: None,
         executable: false,
+        dry_run: false,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -147,6 +166,7 @@ fn parse_args(argv: &[String]) -> Args {
             "--rustc" => { i += 1; a.rustc = argv.get(i).cloned(); }
             "--abi" => { i += 1; a.abi = argv.get(i).cloned(); }
             "--executable" => a.executable = true,
+            "--dry-run" => a.dry_run = true,
             "--name" => { i += 1; a.name = argv.get(i).cloned(); }
             "--version" => { i += 1; a.version = argv.get(i).cloned(); }
             "--signature" => { i += 1; a.signature = argv.get(i).cloned(); }
@@ -247,11 +267,17 @@ fn main() {
             if cfg.token.as_deref().map(|t| t.len() < 16).unwrap_or(false) {
                 eprintln!("swapsrv: UWAGA token krótszy niż 16 znaków");
             }
-            if !cfg.bind.starts_with("127.0.0.1") && !cfg.bind.starts_with("[::1]") && cfg.token.is_none() {
-                fail("bind poza localhost wymaga tokenu".into());
+            if !cfg.bind.starts_with("127.0.0.1") && !cfg.bind.starts_with("[::1]")
+                && cfg.token.is_none() && cfg.users.is_empty() {
+                fail("bind poza localhost wymaga tokenu albo użytkowników w configu".into());
             }
-            if cfg.upload && cfg.token.is_none() {
-                fail("upload wymaga tokenu (--token albo token w configu)".into());
+            if cfg.upload && cfg.token.is_none() && cfg.users.is_empty() {
+                fail("upload wymaga tokenu (--token, token albo user w configu)".into());
+            }
+            for u in &cfg.users {
+                if u.token.len() < 16 {
+                    eprintln!("swapsrv: UWAGA token użytkownika {} krótszy niż 16 znaków", u.name);
+                }
             }
             if let Err(e) = serve(cfg) {
                 fail(e);
@@ -412,6 +438,37 @@ fn main() {
                 Ok(r) if r.status == 201 => println!("{}", String::from_utf8_lossy(&r.body)),
                 Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
                 Err(e) => fail(e),
+            }
+        }
+        "replicate" | "sync" => {
+            // swapsrv replicate pull|push|sync; samo sync = dwukierunkowo
+            let mode = if cmd == "sync" {
+                "sync"
+            } else {
+                match args.pos.first().map(|s| s.as_str()) {
+                    Some(m @ ("pull" | "push" | "sync")) => m,
+                    _ => fail("usage: swapsrv replicate pull|push|sync [--server ADRES] [--root modules] [--force] [--dry-run]".into()),
+                }
+            };
+            let root = PathBuf::from(args.root.clone().unwrap_or_else(|| "modules".into()));
+            let opts = swapsrv::replication::SyncOptions {
+                force: args.force,
+                dry_run: args.dry_run,
+                only_name: args.name.clone(),
+            };
+            let result = match mode {
+                "pull" => swapsrv::replication::replicate_pull(&root, &args.server, args.token.as_deref(), &opts),
+                "push" => swapsrv::replication::replicate_push(&root, &args.server, args.token.as_deref(), &opts),
+                _ => swapsrv::replication::replicate_sync(&root, &args.server, args.token.as_deref(), &opts),
+            };
+            match result {
+                Ok(report) => {
+                    println!("replicate {mode} {} <-> {}: {}", args.server, root.display(), report.summary());
+                    if !report.is_clean() {
+                        std::process::exit(2);
+                    }
+                }
+                Err(e) => fail(format!("replicate {mode}: {e}")),
             }
         }
         "nikto" => {

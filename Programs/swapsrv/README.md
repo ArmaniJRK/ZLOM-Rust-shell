@@ -78,10 +78,11 @@ env `SWAPSRV_URL`/`SWAPSRV_TOKEN`.
 
 ## Limity
 
-Podzbiór HTTP/1.1 bez TLS i bez keep-alive, jeden artefakt na wersję,
-podpis to pole metadata (weryfikacja Ed25519 po stronie RDZA keyring),
-brak limitów szybkości. Testy: `cargo test` (lista/info/pobranie,
-auth, publikacja dwukierunkowa, 409/--force, checksum, audit).
+Podzbiór HTTP/1.1 bez TLS i bez keep-alive; podpis HMAC weryfikowany
+przy `signing_key`, inaczej pole metadata. Liczniki szybkości/transferu
+są w pamięci (restart zeruje), quota liczona z metadata `owner` jest
+trwała. Testy: `cargo test` (lista/info/pobranie, auth, publikacja
+dwukierunkowa, 409/--force, checksum, audit, replikacja, limity).
 
 ## Bezpieczeństwo
 Zobacz docs/audit.md. Token wymagany poza localhost, upload tylko z tokenem i zgodą, podpis HMAC-SHA256 przy signing_key, transport HTTP tylko localhost/Tor/TLS proxy.
@@ -126,3 +127,77 @@ gotowego .rlib wprost jako `--extern`, RDZA instaluje binarkę
 przez `rdza install swapsrv:nazwa@wersja`, ZLOM publikuje/pobiera
 native .so pluginów (`plugin publish|fetch`) i artefakty sesji
 (`session publish|fetch`, rdza-package).
+
+## Replikacja między serwerami
+
+Dwa serwery SWAPSRV synchronizują moduły/artefakty przez manifest
+`GET /replication/manifest` (format .rdza: nazwa, wersja, plik,
+rozmiar, SHA-256, metadata kind/platform/arch/rustc/abi/executable/
+signature/owner). Pull pobiera brakujące artefakty dokładnym
+`GET /module/<nazwa>/<wersja>/<plik>`, push wysyła lokalne przez PUT
+z zachowaniem dokładnej nazwy pliku. SHA-256 weryfikowany przed
+zapisem (manifest + nagłówek odpowiedzi), identyczne artefakty
+pomijane, inna zawartość pod tą samą nazwą/wersją/plikiem to konflikt
+— nadpisuje tylko `--force`. Zapis atomowy, pliki 0644, metadata
+per artefakt zachowywane.
+
+    swapsrv replicate pull --server http://127.0.0.1:7422 --root modules
+    swapsrv replicate push --server http://127.0.0.1:7422 --root modules
+    swapsrv replicate sync --server http://127.0.0.1:7422 --root modules
+    swapsrv replicate pull --name witaj --dry-run   # tylko podgląd
+
+Token: `SWAPSRV_TOKEN` albo `--token`. Push wymaga na zdalnym
+serwerze `upload = true` i tokenu użytkownika z prawem publikacji
+(albo starego wspólnego tokenu). Wyłączenie manifestu:
+`replication = false` w bloku `server {}`. Kod wyjścia 2 przy
+konfliktach/błędach pojedynczych artefaktów (reszta się synchronizuje).
+Brak usuwania: replikacja nigdy nie kasuje artefaktów po drugiej stronie.
+Uwaga: pull/push to 1 zapytanie manifestu + 1 na artefakt, więc
+`rate_per_minute` użytkownika replikacji musi to pomieścić.
+
+## Użytkownicy i limity per użytkownik
+
+Poza starym wspólnym `token` serwer przyjmuje konta użytkowników
+z własnymi tokenami, prawem publikacji i limitami. Blok `limits {}`
+to wartości domyślne dla wszystkich (też wspólnego tokenu i anonima
+na localhost), pola w `user {}` je nadpisują. Brak pola = bez limitu.
+
+    server {
+        bind = "127.0.0.1:7421"
+        root = "modules"
+        upload = true
+        replication = true
+    }
+    limits {
+        rate_per_minute = 120
+        transfer_bytes_per_minute = 104857600
+        max_artifact_bytes = 67108864
+        quota_bytes = 1073741824
+    }
+    user {
+        name = "alice"
+        token = "dlugi-sekret-alice"
+        upload = true
+        rate_per_minute = 30
+        quota_bytes = 10485760
+    }
+    user {
+        name = "bob"
+        token = "dlugi-sekret-boba"
+        # upload domyślnie false: tylko pobieranie/replikacja pull
+    }
+
+- `rate_per_minute` — zapytania/min (przesuwne okno 60 s), ponad
+  limit `429` + `Retry-After`. Zapytania bez poprawnego tokenu liczone
+  per IP, gdy ustawiony jest domyślny limit.
+- `transfer_bytes_per_minute` — suma bajtów pobrań+publikacji/min,
+  ponad limit `429` + `Retry-After`.
+- `max_artifact_bytes` — rozmiar pojedynczego artefaktu przy PUT
+  i GET, ponad limit `413`.
+- `quota_bytes` — suma bajtów artefaktów użytkownika (metadata
+  `owner` zapisywana przy publikacji, zachowywana w replikacji),
+  ponad limit `507`. Nadpisanie własnego pliku `--force` nie podwaja
+  zużycia; quota sprawdzana pod zamkiem publikacji.
+- Publikacja wymaga globalnego `upload = true` ORAZ `upload = true`
+  użytkownika (wspólny token ma prawo publikacji jak dotąd).
+  Audit log zapisuje użytkownika przy publish/download/limitach.

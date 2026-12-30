@@ -80,10 +80,14 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
             "translate", "tui", "unhold", "update", "upgrade", "verify", "why",
         ],
         "swapsrv" => &["get", "info", "list", "put", "serve"],
-        "zlom" => &["doctor", "mux", "session", "sysmon", "watch"],
+        "zlom" => &["backup", "doctor", "mux", "session", "sysmon", "watch"],
+        "backup" => &["create", "delete", "list", "restore", "show", "verify"],
         "session" => &["delete", "list", "mux", "restore", "save", "show"],
-        "mux" => &["attach", "detach", "kill", "list", "new"],
-        "plugin" => &["disable", "enable", "info", "install", "list", "run"],
+        "mux" => &["attach", "detach", "kill", "list", "new", "windows"],
+        "plugin" => &[
+            "disable", "enable", "fetch", "info", "install", "list", "publish", "run",
+            "search",
+        ],
         "tor" => &["off", "on", "status"],
         "config" => &["edit", "init", "path"],
         "translate" => &["plan", "routes"],
@@ -194,8 +198,12 @@ pub fn subcommand_flags(command: &str, sub: &str) -> &'static [&'static str] {
         ("swapsrv", "get") => &["--executable", "--keep-extension", "--kind",
             "--platform", "--translate"],
         ("swapsrv", "list") | ("swapsrv", "info") => &["--kind", "--platform"],
-        ("plugin", "publish") | ("plugin", "fetch") => &["--name", "--platform", "--version"],
-        ("plugin", "install") => &["--force"],
+        ("plugin", "publish") | ("plugin", "fetch") => {
+            &["--force", "--native-so", "--name", "--platform", "--version"]
+        }
+        ("plugin", "install") => &["--force", "--from-swapsrv"],
+        ("backup", "create") => &["--keep"],
+        ("backup", "restore") => &["--force"],
         ("plugin", "run") => &["--trust-native"],
         _ => &[],
     }

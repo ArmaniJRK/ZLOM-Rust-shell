@@ -8,3 +8,20 @@ server {
     upload = false
     audit_log = "swapsrv-audit.log"
 }
+
+# Replikacja: manifest GET /replication/manifest (replication = false
+# w bloku server wyłącza). Synchronizacja: swapsrv replicate pull|push|sync.
+# Limity domyślne i użytkownicy (odkomentuj i ustaw własne tokeny):
+# limits {
+#     rate_per_minute = 120
+#     transfer_bytes_per_minute = 104857600
+#     max_artifact_bytes = 67108864
+#     quota_bytes = 1073741824
+# }
+# user {
+#     name = "alice"
+#     token = "dlugi-sekret-alice"
+#     upload = true
+#     rate_per_minute = 30
+#     quota_bytes = 10485760
+# }

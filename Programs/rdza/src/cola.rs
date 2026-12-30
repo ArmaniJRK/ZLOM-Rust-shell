@@ -77,6 +77,7 @@ pub enum Route {
     Apk(String, Vec<String>),
     Chimera(Vec<String>),
     Maltego(Vec<String>),
+    Doctor(Vec<String>),
     Help(Option<String>),
     InstallAlias,
     Error(String),
@@ -149,6 +150,7 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
     let cmd = args[0].as_str();
     let rest = &args[1..];
     match cmd {
+        "doctor" => return Route::Doctor(rest.to_vec()),
         "chimera" => return Route::Chimera(rest.to_vec()),
         "maltego" => return Route::Maltego(rest.to_vec()),
         "apk" => {
@@ -346,6 +348,9 @@ APK W RUST (cargo-apk):
   cola build --apk         skrót
 
 MODUŁY:
+  cola doctor [--offline]  toolchain: rustc/cargo/rustfmt/clippy/
+                           rustdoc/make/cc, targety, manifest/
+                           workspace, SWAPSRV; kod 1 tylko przy FAIL
   cola chimera             Chimera CI z bloku chimera w Cola.rdza
   cola maltego export      encje i transformy Maltego
   cola --install-alias     jak postawić cola w miejscu cargo
@@ -355,9 +360,12 @@ MODUŁY:
                            nigdy cichy downgrade; off = jawnie bez)
   cola --version
 
-Priorytet: flagi cargo (--release, -p, ...) idą do cargo; bez flag
-projekt z Cola.rdza buduje deskryptor, z Cargo.toml cargo, z Makefile
-make. COLA deleguje do cargo/make, nie reimplementuje ich wnętrzności.";
+Natywny projekt Cola.rdza (blok package/workspace) buduje COLA
+native przez rustc: zależności path/workspace/swapsrv:nazwa@^1.2
+(semver ze SWAPSRV), workspace members z -p/--workspace/--exclude,
+cola doc z indeksem (--document-private-items, --open, --no-deps).
+Priorytet poza native: flagi cargo idą do cargo; bez flag deskryptor,
+Cargo.toml cargo, Makefile make.";
 
 pub const HELP_EN: &str = "\
 COLA — build backend standing in for cargo and make, Rust core
@@ -385,6 +393,9 @@ APK IN RUST (cargo-apk):
   cola build --apk         shortcut
 
 MODULES:
+  cola doctor [--offline]  toolchain: rustc/cargo/rustfmt/clippy/
+                           rustdoc/make/cc, targets, manifest/
+                           workspace, SWAPSRV; exit 1 only on FAIL
   cola chimera             Chimera CI from the chimera block
   cola maltego export      Maltego entities and transforms
   cola --install-alias     put cola in place of cargo
@@ -394,10 +405,12 @@ MODULES:
                            never a silent downgrade; off = explicit)
   cola --version
 
-Priority: cargo flags (--release, -p, ...) go to cargo; without flags
-a Cola.rdza project builds via the descriptor, Cargo.toml via cargo,
-Makefile via make. COLA delegates to cargo/make; it does not
-reimplement their internals.";
+A native Cola.rdza project (package/workspace block) builds via
+COLA native on rustc: path/workspace/swapsrv:name@^1.2 deps (semver
+from SWAPSRV), workspace members with -p/--workspace/--exclude,
+cola doc with an index (--document-private-items, --open, --no-deps).
+Outside native: cargo flags go to cargo; without flags descriptor,
+Cargo.toml cargo, Makefile make.";
 
 fn install_alias_text() -> String {
     "Postaw cola w miejscu cargo:\n\n\
@@ -480,6 +493,7 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
             apk_args.extend(extra);
             apk_command_root(&apk_args, &root).map(|()| 0)
         }
+        Route::Doctor(extra) => crate::native::doctor_command(&root, &extra),
         Route::Chimera(extra) => {
             let mut a = extra;
             a.push("--dir".into());
@@ -934,6 +948,13 @@ mod tests {
             Route::Apk("build".into(), Vec::new()));
         assert_eq!(route(&args(&["apk", "run"]), proj(false, true, false)),
             Route::Apk("run".into(), Vec::new()));
+    }
+
+    #[test]
+    fn doctor_route() {
+        assert_eq!(route(&args(&["doctor", "--offline"]), proj(false, false, false)),
+            Route::Doctor(args(&["--offline"])));
+        assert!(HELP_PL.contains("cola doctor") && HELP_EN.contains("cola doctor"));
     }
 
     #[test]

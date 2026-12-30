@@ -24,7 +24,7 @@ mod parser;
 mod python;
 mod ruby;
 
-pub use ir::{Expr, Function, Item, Part, Program, Stmt, Type};
+pub use ir::{Class, Expr, Field, Function, Item, Part, Program, Stmt, Type};
 
 use std::fmt;
 
@@ -35,9 +35,9 @@ pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TOKENS: usize = 200_000;
 /// Maksymalna głębokość zagnieżdżenia wyrażeń/instrukcji.
 /// Chroni rekurencyjny parser, emitter i Drop IR przed stack overflow
-/// (48, nie więcej: ramki debug parsera są duże, a wątek testowy/
+/// (32, nie więcej: ramki debug parsera są duże, a wątek testowy/
 /// osadzony może mieć tylko 2 MiB stosu).
-pub const MAX_DEPTH: usize = 48;
+pub const MAX_DEPTH: usize = 32;
 /// Maksymalny rozmiar wygenerowanego kodu (bajty).
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -250,10 +250,18 @@ mod tests {
 
     #[test]
     fn unsupported_construct_is_clear_error() {
-        let err = translate("class Foo:\n    pass\n", Language::Python, Language::Rust)
+        let err = translate("import os\nprint(1)\n", Language::Python, Language::Rust)
             .unwrap_err();
-        assert!(err.to_string().contains("class"), "{err}");
+        assert!(err.to_string().contains("import"), "{err}");
         assert!(err.line.is_some());
+        // klasa podstawowa jest obsługiwana od 0.4.0
+        let out = translate(
+            "class Foo:\n    pass\n",
+            Language::Python,
+            Language::Rust,
+        )
+        .unwrap();
+        assert!(out.contains("struct Foo"), "{out}");
     }
 
     #[test]

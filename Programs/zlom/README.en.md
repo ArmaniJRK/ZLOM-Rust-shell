@@ -14,7 +14,14 @@ heredocs, plugins in `~/.zlom/plugins`, config
 history/files/jobs), PL/EN i18n, script sandbox, command audit,
 destructive-command guard.
 
-Plugin API 2.0: `plugin list|install|enable|disable|info|run`,
+Plugin API 2.0: `plugin list|search|install|enable|disable|info|run`,
+registry via SWAPSRV: `plugin search [query]` lists `plugin-<name>`
+packages (kind rdza-package), `plugin install <name>[@version]`
+downloads the bundle (manifest + base64 files) and installs with
+the same validation as local installs (native_trust from the
+registry is always cleared), `plugin publish <name>` publishes a
+bundle; `--native-so` publishes just the .so, `plugin fetch`
+downloads just the .so,
 `plugin.rdza` manifests, dynamic loading without restart, Python
 plugins (`zlom_plugin` shim), Rust/process plugins (JSON-RPC over
 stdio) and native .so (dlopen, explicit `--trust-native`, no
@@ -41,12 +48,20 @@ command typo gets a correction hint ("did you mean `git`?").
 Disable with `ZLOM_NO_SUGGEST=1` or `suggest = false`.
 
 Multiplexer: `zlom mux new <name> [dir]`, `mux attach`,
-`mux list`, `mux kill` — project sessions with PTY panes, daemon
-and socket in `~/.zlom/mux/`, detach/reattach without losing
-processes. Prefix Ctrl-B: % vertical split, " horizontal,
-o next pane, c new, x close, d detach. Limits vs tmux: minimal
-terminal emulator (no SGR colors or alternate screen), one
-client per session, no windows or scrollback.
+`mux list`, `mux windows <name>`, `mux kill` — project sessions
+with windows and PTY panes, daemon and socket in `~/.zlom/mux/`,
+detach/reattach without losing processes. SGR colors (fg/bg
+16/256/RGB, bold/dim/italic/underline/reverse) are kept per cell
+and replayed in each frame. Pane scrollback (1000 lines by
+default, `ZLOM_MUX_SCROLLBACK`, 0 disables): Ctrl-B [ copy mode
+(k/j, arrows, PgUp/PgDn, g/G, q exits). Prefix Ctrl-B: % vertical
+split, " horizontal, o next pane, x close pane, c new window,
+n/p next/previous window, 0-9 select window, , rename window,
+& close window, l last window, d detach. Limits vs tmux: minimal
+emulator (no alternate screen, so full-screen programs draw in
+the main buffer; wide chars count as 1; no mouse or selection
+copy to clipboard — copy mode only scrolls), one client per
+session, no automatic window names or window moving/joining.
 
 Build and test:
 
@@ -85,6 +100,15 @@ Tools:
   <name>` — terminal sessions: cwd, env (no secrets), aliases and
   history in `~/.zlom/sessions/<name>.rdza`, mux integration.
   Also `zlom session`.
+- ZLOM Backup: `backup create [name] [--keep N]|list|show|verify|
+  restore <name> [--force]|delete <name>` — snapshots of sessions
+  and configuration (`~/.zlomrc`, `~/.zlom/config.rdza`,
+  `~/.zlom/sessions/*.rdza`, `~/.zlom/plugins/`) in
+  `~/.zlom/backups/<name>/` with a SHA-256 manifest; restore
+  verifies checksums first and without `--force` never overwrites
+  differing files. Out of scope: history, audit logs, mux sockets,
+  other programs' configs. Snapshots are not encrypted (0700/0600).
+  Also `zlom backup`.
 - ZLOM Sysmon: `sysmon [--json] [--top] [--cpu-max PCT]
   [--mem-max PCT] [--disk-max PCT]` — system monitoring from
   /proc: CPU, RAM, disk, network, processes; threshold breach

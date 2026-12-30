@@ -27,6 +27,11 @@ fn normalize(s: &str) -> String {
     s.lines()
         .map(|line| {
             let t = line.trim();
+            match t {
+                "True" => return "true".to_string(),
+                "False" => return "false".to_string(),
+                _ => {}
+            }
             if let Ok(f) = t.parse::<f64>() {
                 if f == f.trunc() && f.abs() < 1e15 {
                     return format!("{}", f as i64);
@@ -141,4 +146,53 @@ fn c_target_arithmetic_corpus() {
     let expected = execute_translated(src, Language::Python, Language::Python, "c-py").unwrap();
     let out = execute_translated(src, Language::Python, Language::C, "py-c").unwrap();
     assert_eq!(out, expected);
+}
+
+const PY_CLASS_CORPUS: &str = "\
+class Counter:
+    def __init__(self, start):
+        self.count = start
+    def inc(self):
+        self.count += 1
+        return self.count
+
+c = Counter(5)
+print(c.inc())
+print(c.count)
+double = lambda x: x * 2
+xs = [1, 2, 3, 4]
+print(sum(list(map(double, xs))))
+print(sum(list(filter(lambda x: x % 2 == 0, xs))))
+print(xs.index(3))
+print(\"hello world\".title())
+d = {\"a\": 5}
+print(d.get(\"b\", 7))
+";
+
+#[test]
+fn python_class_closure_corpus_same_output() {
+    let expected =
+        execute_translated(PY_CLASS_CORPUS, Language::Python, Language::Python, "cls-py")
+            .expect("python3 required for conformance baseline");
+    for to in [Language::Rust, Language::JavaScript, Language::Cpp, Language::Ruby] {
+        if let Some(out) =
+            execute_translated(PY_CLASS_CORPUS, Language::Python, to, &format!("cls-{to}"))
+        {
+            assert_eq!(out, expected, "python->{to} output differs");
+        }
+    }
+}
+
+#[test]
+fn capturing_closure_same_output() {
+    let src = "def make_counter():\n    count = 0\n    def inc():\n        nonlocal count\n        count += 1\n        return count\n    return inc\n\nf = make_counter()\nprint(f())\nprint(f())\n";
+    let expected =
+        execute_translated(src, Language::Python, Language::Python, "cap-py").unwrap();
+    for to in [Language::Rust, Language::JavaScript, Language::Cpp, Language::Ruby] {
+        if let Some(out) =
+            execute_translated(src, Language::Python, to, &format!("cap-{to}"))
+        {
+            assert_eq!(out, expected, "python->{to} output differs");
+        }
+    }
 }

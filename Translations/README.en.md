@@ -66,7 +66,28 @@ In all languages, in every direction:
 - lists and dicts (literals, indexing `xs[i]`/`d[k]`,
   `xs[i] = v`), for-each loops,
 - IR-known methods: `upper/lower/trim/split/join/replace/contains/
-  starts_with/ends_with/append/pop/len/keys/values/sort/reverse`,
+  starts_with/ends_with/append/pop/len/keys/values/sort/reverse/
+  map/filter/sum/min/max/first/last/index_of/insert/remove_at/
+  slice/capitalize/title/is_empty/get/has_key/repeat/any/all/
+  each/find/count_of/abs/reduce` (source names mapped, e.g.
+  `toUpperCase`, `upcase`, `strip`, `includes`, `select`, `fold`),
+- basic classes: fields (with defaults), one constructor,
+  instance and static methods, field access/assignment, object
+  creation in source-language syntax (`Counter(5)`,
+  `new Counter(5)`, `Counter.new(5)`, `Counter::new(5)`, Rust
+  struct literal); a C target gets a `struct` plus
+  `Counter_new`/`Counter_inc(self, ...)` functions, and C source
+  in that shape is folded back into an IR class,
+- closures: `lambda`, nested functions, JS arrows, Rust
+  `|x| ...`, Ruby blocks/`->(x)`, Kotlin `{ it * 2 }`, C++
+  `[&](x) { ... }`; they capture surrounding variables (Python
+  `global`/`nonlocal` regenerated; a function returning a closure
+  works in Rust/C++/JS/Python), higher-order methods
+  `map/filter/any/all/find/reduce/each` take a closure or a
+  function name,
+- ranges as values (`range(...)`, `0..n`, `0 until n`, step),
+  slices `xs[a:b]`, `in`/`not in`, conditional expressions
+  (`a if c else b`, `c ? a : b`, `if c { a } else { b }`),
 - math functions `abs/sqrt/floor/ceil/round/pow/min/max`,
   conversions `int/float/len`,
 - basic exceptions: `try/except|catch|rescue/finally|ensure`,
@@ -87,12 +108,16 @@ compatibility matrix (construct × target):
 | variables, if/while/for-range, functions | yes | yes | yes | yes | yes | yes | yes |
 | lists, indexing, for-each, append | yes | yes | yes | yes | no | yes | yes |
 | dicts | yes | yes | yes | yes | no | yes | yes |
-| string/list methods | yes | yes | yes | yes | no | partial | yes |
+| string/list methods (extended) | yes | yes | yes | yes | no | yes | yes |
 | try/except + throw | no* | yes | yes | yes | no | yes | yes |
-| classes/OOP, imports, async, closures | no | no | no | no | no | no | no |
+| basic classes (fields/ctor/methods/static) | yes | yes | yes | yes | partial** | yes | yes |
+| closures (incl. capturing) | yes | yes | yes | yes | partial*** | yes | yes |
+| inheritance, imports, async, generics | no | no | no | no | no | no | no |
 
 *Rust: `throw` is `panic!`, a try/except handler is a clear error
-(use Result). Translation errors carry line, column and construct
+(use Result). **C: a class is a `struct` plus functions, with no
+list/dict fields. ***C: only a non-capturing closure assigned to a
+variable (hoisted function); a capturing one is a clear error. Translation errors carry line, column and construct
 name. Conformance tests (`tests/conformance.rs`) execute a corpus
 after translation and compare stdout.
 
@@ -145,7 +170,7 @@ themselves (details in the repo root README).
 ## Security
 
 Translating untrusted code should neither crash the translator nor
-inject code into the output: source-size (2 MiB) and nesting (48)
+inject code into the output: source-size (2 MiB) and nesting (32)
 limits, context-aware string/interpolation escaping (f-strings,
 template literals, `printf`, Kotlin `$`, Ruby `#{`), comment
 sanitization, target-language keyword renaming, `-o` refusing to
@@ -154,12 +179,32 @@ with no current-directory binaries via PATH. Details and limits:
 `docs/audit.md` (Polish). Note: `--run` executes code with the
 user's privileges — it is not a sandbox.
 
-## Honest limits of v0.3.0
+## Honest limits of v0.4.0
 
-- Only the subset above. No classes/OOP, imports and modules,
-  async, pointers and memory management, macros, closures,
-  generics, methods outside the IR-known list. Lists/dicts/methods
-  do not work for a C target.
+- Only the subset above. Classes are basic: no inheritance,
+  interfaces/traits, visibility (C++ fields/methods come out
+  public, Ruby always `attr_accessor`), overloads or default
+  parameters, destructors, metaclasses, custom operators. No
+  imports and modules, async, pointers and memory management,
+  macros, generics. Lists/dicts/methods do not work for a C target.
+- Stdlib method names are reserved by name and arity: a user
+  method with the same name and arity as a stdlib method is
+  treated as the stdlib one.
+- Field/method types are inferred from annotations, defaults and
+  call-site literals; an unknown type is int, so an ambiguous
+  program may not typecheck in typed targets. A closure-typed
+  field does not work for a Rust target.
+- A multi-statement closure as a value (argument) does not work
+  for a Python target — assign it to a variable (nested `def`).
+  An early `return` inside a closure does not work for a Kotlin
+  target. Capture semantics differ between languages (reference,
+  Rust `move` for a returned closure, C++ copy for a returned
+  closure).
+- `first`/`last`/`find`/`get`/`index_of` on an empty list or a
+  missing key/element behave like the target language
+  (panic/undefined/nil/None/-1). String `slice` uses target
+  indices (Rust: bytes, may panic off ASCII).
+  `capitalize`/`title` are simple/ASCII in several targets.
 - An unsupported construct produces a clear error naming the line
   and the construct instead of a silent mistranslation.
 - String concatenation with `+` does not work for a C target;

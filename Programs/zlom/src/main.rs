@@ -7,6 +7,7 @@
 
 mod arith;
 mod audit;
+mod backup;
 mod builtins;
 mod config;
 mod editor;
@@ -83,6 +84,11 @@ fn real_main(args: &[String]) -> i32 {
             let mut out = std::io::stdout();
             let mut err = std::io::stderr();
             tools::cmd_session(None, &args[1..], &mut out, &mut err)
+        }
+        Some("backup") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            backup::cmd_backup(None, &args[1..], &mut out, &mut err)
         }
         Some("sysmon") => {
             let mut out = std::io::stdout();
@@ -215,12 +221,16 @@ fn print_help() {
     println!("bez zapisu dla grupy/innych), potem wtyczki ~/.zlom/plugins/*.zlom");
     println!("(alfabetycznie, te same zasady zaufania; ZLOM_NO_PLUGINS=1 wyłącza),");
     println!("historia w ~/.zlom_history (0600).");
-    println!("Pluginy API 2.0: plugin list|install|enable|disable|info|run");
+    println!("Pluginy API 2.0: plugin list|search [zapytanie]|install <katalog|nazwa[@wersja]>");
+    println!("                 plugin publish|fetch (rejestr SWAPSRV), enable|disable|info|run");
     println!("Narzędzia: zlom doctor [--json] [--fix] | watch <ścieżka> --exec KOMENDA");
     println!("           zlom session list|save|restore|mux <nazwa> | sysmon [--json] [--top]");
+    println!("           zlom backup create [nazwa] [--keep N] | list | restore <nazwa> [--force]");
+    println!("                        snapshoty sesji/configu/pluginów (~/.zlom/backups, SHA-256)");
     println!("(manifest plugin.rdza, Python/Rust/native, uprawnienia i sandbox).");
-    println!("  zlom mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux kill <nazwa>");
-    println!("                        multiplekser: sesje/panele, Ctrl-B %/\" podział, Ctrl-B d detach");
+    println!("  zlom mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux windows <nazwa> | mux kill <nazwa>");
+    println!("                        multiplekser: sesje/okna/panele, kolory SGR, scrollback");
+    println!("                        Ctrl-B %/\" podział, c/n/p/0-9 okna, [ scrollback, d detach");
     println!("Edytor: inteligentne podpowiedzi (historia, subkomendy, flagi,");
     println!("literówki; strzałka w prawo/End przyjmuje, Tab dopełnia,");
     println!("ZLOM_NO_SUGGEST=1 wyłącza), podświetlanie składni (ZLOM_NO_COLOR");

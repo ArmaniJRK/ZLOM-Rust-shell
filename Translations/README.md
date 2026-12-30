@@ -67,8 +67,28 @@ We wszystkich językach, w każdą stronę:
   przypisanie `xs[i] = v`), pętla po elementach
   (`for x in xs`, `xs.each do |x|`, `for (const x of xs)`),
 - metody znane IR: `upper/lower/trim/split/join/replace/contains/
-  starts_with/ends_with/append/pop/len/keys/values/sort/reverse`
-  (nazwy źródłowe mapowane, np. `toUpperCase`, `upcase`, `strip`),
+  starts_with/ends_with/append/pop/len/keys/values/sort/reverse/
+  map/filter/sum/min/max/first/last/index_of/insert/remove_at/
+  slice/capitalize/title/is_empty/get/has_key/repeat/any/all/
+  each/find/count_of/abs/reduce` (nazwy źródłowe mapowane, np.
+  `toUpperCase`, `upcase`, `strip`, `includes`, `select`, `fold`),
+- klasy podstawowe: pola (z wartościami domyślnymi), jeden
+  konstruktor, metody instancji i statyczne, dostęp/przypisanie
+  pola, tworzenie obiektu składnią języka źródłowego
+  (`Counter(5)`, `new Counter(5)`, `Counter.new(5)`,
+  `Counter::new(5)`, literał struct w Rust); cel C dostaje
+  `struct` + funkcje `Counter_new`/`Counter_inc(self, ...)`,
+  a źródło C w tym kształcie jest składane z powrotem w klasę IR,
+- domknięcia: `lambda`, funkcje zagnieżdżone, strzałki JS,
+  `|x| ...` Rust, bloki/`->(x)` Ruby, `{ it * 2 }` Kotlin,
+  `[&](x) { ... }` C++; przechwytują zmienne z otoczenia
+  (Python: `global`/`nonlocal` regenerowane; funkcja zwracająca
+  domknięcie działa w Rust/C++/JS/Python), metody wyższego rzędu
+  `map/filter/any/all/find/reduce/each` przyjmują domknięcie
+  albo nazwę funkcji,
+- zakres jako wartość (`range(...)`, `0..n`, `0 until n`, krok),
+  wycinki `xs[a:b]`, operator `in`/`not in`, wyrażenie warunkowe
+  (`a if c else b`, `c ? a : b`, `if c { a } else { b }`),
 - funkcje matematyczne `abs/sqrt/floor/ceil/round/pow/min/max`
   i konwersje `int/float/len`,
 - wyjątki podstawowe: `try/except|catch|rescue/finally|ensure`,
@@ -90,12 +110,17 @@ zgodności (konstrukcja × cel) w skrócie:
 | zmienne, if/while/for-range, funkcje | tak | tak | tak | tak | tak | tak | tak |
 | listy, indeks, for-each, append | tak | tak | tak | tak | nie | tak | tak |
 | słowniki | tak | tak | tak | tak | nie | tak | tak |
-| metody stringów/list | tak | tak | tak | tak | nie | częściowo | tak |
+| metody stringów/list (rozszerzone) | tak | tak | tak | tak | nie | tak | tak |
 | try/except + throw | nie* | tak | tak | tak | nie | tak | tak |
-| klasy/OOP, importy, async, domknięcia | nie | nie | nie | nie | nie | nie | nie |
+| klasy podstawowe (pola/ctor/metody/static) | tak | tak | tak | tak | częściowo** | tak | tak |
+| domknięcia (też przechwytujące) | tak | tak | tak | tak | częściowo*** | tak | tak |
+| dziedziczenie, importy, async, generyki | nie | nie | nie | nie | nie | nie | nie |
 
 *Rust: `throw` to `panic!`, handler try/except daje jasny błąd
-(użyj Result). Błędy tłumaczenia mają linię, kolumnę i nazwę
+(użyj Result). **C: klasa to `struct` + funkcje, bez pól
+listowych/słownikowych. ***C: tylko domknięcie bez przechwycenia
+przypisane do zmiennej (hoistowana funkcja); przechwytujące daje
+jasny błąd. Błędy tłumaczenia mają linię, kolumnę i nazwę
 konstrukcji. Testy zgodności wyników (`tests/conformance.rs`)
 wykonują korpus programów po tłumaczeniu i porównują stdout.
 
@@ -148,7 +173,7 @@ i `source skrypt.py` same wołają odpowiednik `py2rust --run`
 
 Tłumaczenie niezaufanego kodu nie powinno wywracać tłumacza ani
 wstrzykiwać kodu do wyniku: limity rozmiaru źródła (2 MiB) i
-zagnieżdżenia (48), kontekstowe escapowanie stringów/interpolacji
+zagnieżdżenia (32), kontekstowe escapowanie stringów/interpolacji
 (f-string, template literal, `printf`, Kotlin `$`, Ruby `#{`),
 czyszczenie komentarzy, przemianowanie słów kluczowych języka
 docelowego, `-o` bez podążania za symlinkiem (nowy plik 0600),
@@ -156,12 +181,33 @@ docelowego, `-o` bez podążania za symlinkiem (nowy plik 0600),
 przez PATH. Szczegóły i granice: `docs/audit.md`. Uwaga: `--run`
 wykonuje kod z prawami użytkownika — to nie jest sandbox.
 
-## Uczciwe limity v0.3.0
+## Uczciwe limity v0.4.0
 
-- Tylko powyższy podzbiór. Brak klas/OOP, importów i modułów,
-  async, wskaźników i zarządzania pamięcią, makr, domknięć,
-  generyków, metod spoza listy znanych IR. Listy/słowniki/metody
+- Tylko powyższy podzbiór. Klasy są podstawowe: brak
+  dziedziczenia, interfejsów/traitów, widoczności (pola/metody
+  C++ wychodzą publiczne, Ruby zawsze `attr_accessor`),
+  przeciążeń i parametrów domyślnych, destruktorów, metaklas,
+  operatorów własnych. Brak importów i modułów, async, wskaźników
+  i zarządzania pamięcią, makr, generyków. Listy/słowniki/metody
   nie działają dla celu C.
+- Nazwy metod stdlib są zarezerwowane przez nazwę i liczbę
+  argumentów: własna metoda o tej samej nazwie i arności co
+  stdlib będzie potraktowana jako stdlib.
+- Typy pól/metod są wnioskowane z adnotacji, wartości domyślnych
+  i literałów w miejscach wywołań; nieznany typ to int, więc
+  niejednoznaczny program może nie przejść typów w celach
+  typowanych. Pole typu domknięcie nie działa dla celu Rust.
+- Domknięcie wieloinstrukcyjne jako wartość (argument) nie działa
+  dla celu Python — przypisz je do zmiennej (zagnieżdżony `def`).
+  Wczesny `return` w domknięciu nie działa dla celu Kotlin.
+  Semantyka przechwycenia różni się między językami (referencja,
+  `move` w Rust dla zwracanego domknięcia, kopia w C++ dla
+  zwracanego domknięcia).
+- `first`/`last`/`find`/`get`/`index_of` przy pustej liście albo
+  braku klucza/elementu zachowują się jak język docelowy
+  (panic/undefined/nil/None/-1). `slice` na stringu używa
+  indeksów języka docelowego (Rust: bajty, może panikować poza
+  ASCII). `capitalize`/`title` są proste/ASCII w kilku celach.
 - Nieobsługiwana konstrukcja daje jasny błąd z numerem linii
   i nazwą konstrukcji, zamiast cichego błędnego tłumaczenia.
 - Konkatenacja stringów przez `+` nie działa dla celu C;

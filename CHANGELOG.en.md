@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- COLA native: SWAPSRV dependencies with semver requirements
+  (`swapsrv:name@^1.2`, `~`, ranges, `1.x`, `latest`; bare x.y.z
+  still exact), resolved from `GET /module/<name>`, `--offline`
+  from cache; basic workspaces (`workspace { members }`, dependency
+  order, `-p`/`--workspace`/`--exclude`, `workspace:name@req`);
+  `cola doctor` (toolchain/targets/manifest/SWAPSRV); `cola doc`
+  with deps, crate version, index and `--document-private-items`/
+  `--open`/`--no-deps`. `rdza release sign|verify|check`: release
+  signing (Ed25519 PEM / HMAC, metadata payload) and
+  stable/beta/nightly update channels (docs/release.en.md).
+
 - ZLOM 0.5.1: Plugin API 2.0 hardening (host.fs/host.exec),
   regression tests, CI ready to enable when minutes return.
 - Security audit of all programs (SECURITY.en.md, docs/audit.md

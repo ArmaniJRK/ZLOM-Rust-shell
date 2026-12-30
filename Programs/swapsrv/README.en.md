@@ -60,8 +60,9 @@ Protocol is an HTTP/1.1 subset: `GET /`, `GET /module/<name>`,
 Snippets in `integration/`. Shared config: `Programs/SWAPSRV.arm21`,
 `~/.swapsrv/config.rdza`, env `SWAPSRV_URL`/`SWAPSRV_TOKEN`.
 
-Limits: HTTP/1.1 subset, no TLS/keep-alive, one artifact per version,
-signature is a metadata field (Ed25519 verification in RDZA keyring).
+Limits: HTTP/1.1 subset, no TLS/keep-alive; HMAC signature verified
+with `signing_key`, otherwise a metadata field. Rate/transfer counters
+are in-memory (reset on restart), quota from `owner` metadata persists.
 Tests: `cargo test`.
 
 ## Security
@@ -107,3 +108,72 @@ filled automatically on put); COLA uses a ready .rlib directly as
 `rdza install swapsrv:name@version`, ZLOM publishes/fetches native
 plugin .so files (`plugin publish|fetch`) and session artifacts
 (`session publish|fetch`, rdza-package).
+
+## Replication between servers
+
+Two SWAPSRV servers sync modules/artifacts via the
+`GET /replication/manifest` endpoint (.rdza format: name, version,
+file, size, SHA-256, kind/platform/arch/rustc/abi/executable/
+signature/owner metadata). Pull fetches missing artifacts with the
+exact `GET /module/<name>/<version>/<file>`, push sends local ones
+via PUT preserving the exact file name. SHA-256 is verified before
+storing (manifest + response header), identical artifacts are
+skipped, different content under the same name/version/file is a
+conflict — only `--force` overwrites. Atomic writes, 0644 files,
+per-artifact metadata preserved.
+
+    swapsrv replicate pull --server http://127.0.0.1:7422 --root modules
+    swapsrv replicate push --server http://127.0.0.1:7422 --root modules
+    swapsrv replicate sync --server http://127.0.0.1:7422 --root modules
+    swapsrv replicate pull --name witaj --dry-run   # preview only
+
+Token: `SWAPSRV_TOKEN` or `--token`. Push needs `upload = true` on
+the remote server and a user token with publish permission (or the
+legacy shared token). Disable the manifest with
+`replication = false` in `server {}`. Exit code 2 on conflicts or
+per-artifact failures (the rest still syncs). Replication never
+deletes artifacts on the other side.
+Note: pull/push is 1 manifest request + 1 per artifact, so the
+replication user's `rate_per_minute` must accommodate that.
+
+## Users and per-user limits
+
+Besides the legacy shared `token`, the server accepts user accounts
+with their own tokens, publish permission and limits. The
+`limits {}` block holds defaults for everyone (including the shared
+token and anonymous localhost), `user {}` fields override them.
+A missing field means unlimited.
+
+    limits {
+        rate_per_minute = 120
+        transfer_bytes_per_minute = 104857600
+        max_artifact_bytes = 67108864
+        quota_bytes = 1073741824
+    }
+    user {
+        name = "alice"
+        token = "long-alice-secret"
+        upload = true
+        rate_per_minute = 30
+        quota_bytes = 10485760
+    }
+    user {
+        name = "bob"
+        token = "long-bob-secret"
+        # upload defaults to false: download / replication pull only
+    }
+
+- `rate_per_minute` — requests/min (sliding 60 s window), over the
+  limit `429` + `Retry-After`. Requests without a valid token count
+  per IP when a default limit is set.
+- `transfer_bytes_per_minute` — download+publish bytes/min, over
+  the limit `429` + `Retry-After`.
+- `max_artifact_bytes` — single artifact size on PUT and GET,
+  over the limit `413`.
+- `quota_bytes` — total bytes of the user's artifacts (`owner`
+  metadata written on publish, preserved by replication), over the
+  limit `507`. Force-overwriting your own file does not double-count;
+  quota is checked under the publish lock.
+- Publishing needs global `upload = true` AND the user's
+  `upload = true` (the shared token keeps publish rights as before).
+  The audit log records the user on publish/download/limit events.

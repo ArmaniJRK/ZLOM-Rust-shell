@@ -31,14 +31,29 @@ z tabel. Literówka komendy dostaje propozycję poprawki
 albo `suggest = false` w configu.
 
 Multiplekser: `zlom mux new <nazwa> [katalog]`, `mux attach`,
-`mux list`, `mux kill` — sesje projektów z panelami na PTY,
-daemon i socket w `~/.zlom/mux/`, detach/reattach bez utraty
-procesów. W sesji prefix Ctrl-B: % podział pionowy, " poziomy,
-o następny panel, c nowy, x zamknij, d detach. Limity wobec
-tmux: minimalny emulator terminala (bez kolorów SGR i ekranu
-alternatywnego), jeden klient na sesję, brak okien i scrollbacku.
+`mux list`, `mux windows <nazwa>`, `mux kill` — sesje projektów
+z oknami i panelami na PTY, daemon i socket w `~/.zlom/mux/`,
+detach/reattach bez utraty procesów. Kolory SGR (fg/bg 16/256/RGB,
+bold/dim/italic/underline/reverse) są trzymane per komórka
+i odtwarzane w klatce. Scrollback panelu (domyślnie 1000 linii,
+`ZLOM_MUX_SCROLLBACK`, 0 wyłącza): Ctrl-B [ tryb kopiowania
+(k/j, strzałki, PgUp/PgDn, g/G, q wyjście). W sesji prefix Ctrl-B:
+% podział pionowy, " poziomy, o następny panel, x zamknij panel,
+c nowe okno, n/p następne/poprzednie okno, 0-9 wybór okna,
+, nazwa okna, & zamknij okno, l poprzednie okno, d detach.
+Limity wobec tmux: minimalny emulator (brak ekranu alternatywnego,
+więc programy pełnoekranowe rysują w głównym buforze; znaki szerokie
+liczone jako 1; brak myszy i kopiowania zaznaczenia do schowka —
+tryb kopiowania tylko przewija), jeden klient na sesję, okna bez
+automatycznych nazw i bez przesuwania/łączenia.
 
-Pluginy API 2.0: `plugin list|install|enable|disable|info|run`,
+Pluginy API 2.0: `plugin list|search|install|enable|disable|info|run`,
+rejestr przez SWAPSRV: `plugin search [zapytanie]` listuje paczki
+`plugin-<nazwa>` (kind rdza-package), `plugin install <nazwa>[@wersja]`
+pobiera bundle (manifest + pliki base64) i instaluje z tą samą
+walidacją co lokalnie (native_trust z rejestru zawsze zerowane),
+`plugin publish <nazwa>` publikuje bundle; `--native-so` publikuje
+samo .so, `plugin fetch` pobiera samo .so,
 manifest `plugin.rdza`, dynamiczne ładowanie bez restartu, pluginy
 Python (shim `zlom_plugin`), Rust/proces (JSON-RPC po stdio) i native
 .so (dlopen, jawne zaufanie `--trust-native`, bez izolacji).
@@ -84,6 +99,14 @@ Narzędzia:
   <nazwa>` — sesje terminala: cwd, env (bez sekretów), aliasy
   i historia w `~/.zlom/sessions/<nazwa>.rdza`, integracja
   z multiplekserem mux. Też `zlom session`.
+- ZLOM Backup: `backup create [nazwa] [--keep N]|list|show|verify|
+  restore <nazwa> [--force]|delete <nazwa>` — snapshoty sesji
+  i konfiguracji (`~/.zlomrc`, `~/.zlom/config.rdza`,
+  `~/.zlom/sessions/*.rdza`, `~/.zlom/plugins/`) w
+  `~/.zlom/backups/<nazwa>/` z manifestem SHA-256; restore najpierw
+  weryfikuje sumy, bez `--force` nie nadpisuje różniących się plików.
+  Poza zakresem: historia, audit logi, sockety mux, configi innych
+  programów. Snapshot nie jest szyfrowany (0700/0600). Też `zlom backup`.
 - ZLOM Sysmon: `sysmon [--json] [--top] [--cpu-max PCT]
   [--mem-max PCT] [--disk-max PCT]` — monitoring systemu z /proc:
   CPU, RAM, dysk, sieć, procesy; przekroczenie progu daje ALERT

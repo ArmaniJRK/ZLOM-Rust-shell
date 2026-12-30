@@ -702,7 +702,7 @@ fn translate_builtin() {
     assert!(std::fs::read_to_string(&dest).unwrap().contains("fn main()"));
     // Błąd tłumaczenia: jasny komunikat i status 1.
     let bad = dir.join("zly.py");
-    std::fs::write(&bad, "class Foo:\n    pass\n").unwrap();
+    std::fs::write(&bad, "class Foo(Bar):\n    pass\n").unwrap();
     let out = zlom(&format!("translate {}", bad.display()));
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("błąd tłumaczenia"), "stderr: {}", stderr(&out));
@@ -1430,4 +1430,143 @@ fn plugin_api_install_run_and_command() {
     let out = run("plugin disable witaj; plugin run witaj");
     assert_ne!(out.status.code(), Some(0));
     std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn backup_snapshot_cli_and_builtin() {
+    let home = std::env::temp_dir().join(format!("zlom-it-backup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".zlom/sessions")).unwrap();
+    std::fs::write(home.join(".zlom/config.rdza"), "zlom {\n  theme = \"color\"\n}\n").unwrap();
+    std::fs::write(home.join(".zlom/sessions/dom.rdza"), "session {\n  name = \"dom\"\n}\n")
+        .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zlom"))
+            .args(args)
+            .env("HOME", &home)
+            .output()
+            .unwrap()
+    };
+    let out = cli(&["backup", "create", "przed"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("backup przed:"), "{}", stdout(&out));
+    let out = cli(&["backup", "list"]);
+    assert!(stdout(&out).contains("przed"), "{}", stdout(&out));
+    let out = cli(&["backup", "verify", "przed"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    // Zmiana configu: restore bez --force odmawia, z --force przywraca.
+    std::fs::write(home.join(".zlom/config.rdza"), "zmieniony\n").unwrap();
+    let out = cli(&["backup", "restore", "przed"]);
+    assert_ne!(out.status.code(), Some(0));
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("-c")
+        .arg("backup restore przed --force")
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::fs::read_to_string(home.join(".zlom/config.rdza"))
+        .unwrap()
+        .contains("color"));
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn plugin_registry_search_install_publish_via_swapsrv() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("zlom-it-registry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".zlom/plugins")).unwrap();
+    let registry = home.join("fake-registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [&home, &home.join(".zlom"), &home.join(".zlom/plugins")] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    // Udawany swapsrv: list/info/get/put na katalogu plików.
+    let fake = home.join("fake-swapsrv.sh");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nDIR='{}'\ncase \"$1\" in\n\
+             list) printf '{{\"server\":\"swapsrv\",\"modules\":['; first=1; \
+             for f in \"$DIR\"/*.bundle; do [ -e \"$f\" ] || continue; \
+             name=$(basename \"$f\" .bundle); ver=$(cat \"$DIR/$name.version\"); \
+             [ $first -eq 1 ] || printf ','; first=0; \
+             printf '{{\"name\":\"%s\",\"versions\":[{{\"version\":\"%s\",\"file\":\"b.rdza\",\"size\":1,\"sha256\":\"x\",\"description\":\"testowy\",\"kind\":\"rdza-package\"}}]}}' \"$name\" \"$ver\"; \
+             done; printf ']}}\\n';;\n\
+             info) ver=$(cat \"$DIR/$2.version\") || exit 1; \
+             printf '{{\"name\":\"%s\",\"versions\":[{{\"version\":\"%s\",\"file\":\"b.rdza\",\"size\":1,\"sha256\":\"x\",\"description\":\"testowy\",\"kind\":\"rdza-package\"}}]}}\\n' \"$2\" \"$ver\";;\n\
+             get) cp \"$DIR/$2.bundle\" \"$7\" && echo \"$2 $3 -> $7\";;\n\
+             put) cp \"$2\" \"$DIR/$4.bundle\" && printf %s \"$6\" > \"$DIR/$4.version\" && echo \"put $4 $6\";;\n\
+             *) echo \"fake swapsrv: $1\" >&2; exit 2;;\nesac\n",
+            registry.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/plugins/witaj-python");
+    let run = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_zlom"))
+            .arg("-c")
+            .arg(command)
+            .env("HOME", &home)
+            .env("ZLOM_SWAPSRV_BIN", &fake)
+            .output()
+            .unwrap()
+    };
+    let out = run(&format!("plugin install {example}"));
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run("plugin publish witaj");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("opublikowano plugin witaj"), "{}", stdout(&out));
+    // Usuń lokalną kopię: instalacja ma przyjść z rejestru.
+    std::fs::remove_dir_all(home.join(".zlom/plugins/witaj")).unwrap();
+    let out = run("plugin search witaj");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("witaj 0.1.0"), "{}", stdout(&out));
+    let out = run("plugin install witaj");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        stdout(&out).contains("z rejestru SWAPSRV"),
+        "{}",
+        stdout(&out)
+    );
+    let out = run("plugin run witaj Armani");
+    assert_eq!(stdout(&out), "witaj, Armani!\n");
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn mux_windows_cli() {
+    let dir = std::env::temp_dir().join(format!("zlom-it-mux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zlom"))
+            .args(args)
+            .env("HOME", &dir)
+            .env("ZLOM_MUX_DIR", dir.join("mux"))
+            .output()
+            .unwrap()
+    };
+    let cwd = dir.to_string_lossy().to_string();
+    let out = run(&["mux", "new", "testwin", &cwd, "-d"]);
+    let created = out.status.code();
+    let windows = run(&["mux", "windows", "testwin"]);
+    let windows_text = stdout(&windows);
+    let _ = run(&["mux", "kill", "testwin"]);
+    assert_eq!(created, Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(windows.status.code(), Some(0), "{windows_text}");
+    assert!(windows_text.contains("0: zlom*"), "{windows_text}");
+    std::fs::remove_dir_all(&dir).ok();
 }

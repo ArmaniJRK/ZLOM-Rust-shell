@@ -87,7 +87,7 @@ fn cli_help_version_and_stdin() {
         assert!(stdout.contains("Użycie:"), "{bin} --help:\n{stdout}");
         let (code, stdout, _) = run_bin(bin, &["--version"], "");
         assert_eq!(code, 0, "{bin} --version");
-        assert!(stdout.contains("0.3.0"), "{bin} --version: {stdout}");
+        assert!(stdout.contains("0.4.0"), "{bin} --version: {stdout}");
         let (code, stdout, stderr) = run_bin(bin, &[], input);
         assert_eq!(code, 0, "{bin} stdin: {stderr}");
         assert!(stdout.contains(marker), "{bin} stdin: brak {marker} w:\n{stdout}");
@@ -99,9 +99,9 @@ fn cli_usage_and_translation_errors() {
     let bin = env!("CARGO_BIN_EXE_py2rust");
     let (code, _, _) = run_bin(bin, &["--nieznana"], "");
     assert_eq!(code, 2);
-    let (code, _, stderr) = run_bin(bin, &[], "class Foo:\n    pass\n");
+    let (code, _, stderr) = run_bin(bin, &[], "import os\nprint(1)\n");
     assert_eq!(code, 1);
-    assert!(stderr.contains("class"), "{stderr}");
+    assert!(stderr.contains("import"), "{stderr}");
     let (code, _, _) = run_bin(bin, &["/nie/ma/takiego/pliku.py"], "");
     assert_eq!(code, 1);
 }

@@ -10,8 +10,11 @@ ZLOM has two kinds of extensions:
 ## Commands
 
     plugin list
+    plugin search [query]
     plugin info <name>
     plugin install <directory> [--force]
+    plugin install <name>[@version] [--force]
+    plugin publish <name> [--version V] [--force]
     plugin enable <name>
     plugin disable <name>
     plugin run <name> [--trust-native] [args...]
@@ -131,6 +134,31 @@ enforcement**. Explicit trust is required: `native_trust = true` in the
 manifest AND the `--trust-native` flag on `plugin run`, plus
 `sandbox = "off"` in the manifest. Example:
 `examples/plugins/witaj-native/`.
+
+## Registry via SWAPSRV
+
+A plugin lives in SWAPSRV as module `plugin-<name>`, a
+`rdza-package` artifact: one .rdza file (bundle) with a
+`plugin_bundle { name, version, api, kind, description }` block
+and `file { path, mode, encoding = "base64", content }` blocks
+for the manifest and every plugin file. `plugin publish <name>`
+builds the bundle from the installed plugin and sends it with
+`swapsrv put` (server token/upload consent as usual);
+`plugin search [query]` lists packages from `swapsrv list`
+(latest version per name, installed marker); `plugin install
+<name>[@version]` downloads the bundle (`swapsrv get`, the client
+verifies the artifact SHA-256), validates the manifest and paths
+(no `../`, duplicates, or limit breaches) and installs through
+the same path as a local directory. A bare name with no existing
+path means the registry; `--from-swapsrv` forces it.
+`native_trust` from a bundle is always cleared — only the local
+user grants native trust. The SWAPSRV metadata signature is not
+verified cryptographically: the registry is a code source you
+trust. Address/token: `SWAPSRV_URL`/`SWAPSRV_TOKEN`; the swapsrv
+binary comes from PATH, the bundled `Programs/swapsrv`, or
+`ZLOM_SWAPSRV_BIN`. Native .so only: `plugin publish <name>
+--native-so [--platform P]` and `plugin fetch <name> [version]
+[--platform P]` (dylib artifact).
 
 ## Examples
 

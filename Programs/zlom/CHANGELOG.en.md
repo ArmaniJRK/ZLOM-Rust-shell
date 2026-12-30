@@ -1,5 +1,34 @@
 # CHANGELOG — ZLOM
 
+## Unreleased
+
+- Mux multiplexer: per-cell SGR colors (fg/bg 16/256/RGB,
+  bold/dim/italic/underline/reverse, 38:5:n form too), pane
+  scrollback (1000 lines by default, ZLOM_MUX_SCROLLBACK) with
+  Ctrl-B [ copy mode (k/j, arrows, PgUp/PgDn, g/G, q), tmux-like
+  windows (Ctrl-B c/n/p/0-9/,/&/l, window list in the status bar,
+  `mux windows <session>`). Note: Ctrl-B c now creates a window
+  (previously a pane; splits are still %/"). Limits: no alternate
+  screen, mouse, or selection copy to clipboard.
+- ZLOM Backup: `backup create [name] [--keep N]|list|show|verify|
+  restore <name> [--force]|delete` (builtin and `zlom backup`) —
+  snapshots of ~/.zlomrc, ~/.zlom/config.rdza,
+  ~/.zlom/sessions/*.rdza and ~/.zlom/plugins/ in
+  ~/.zlom/backups/<name>/ (0700/0600) with a SHA-256 manifest;
+  restore verifies checksums before writing, without --force it
+  overwrites neither differing files nor symlinks, --keep prunes
+  old snapshots. No encryption; history, audit logs and mux
+  sockets are out of scope.
+- Plugin registry via SWAPSRV: `plugin search [query]`,
+  `plugin install <name>[@version]` (rdza-package bundle
+  plugin-<name>: manifest + base64 files, same validation as a
+  local install, native_trust from the registry cleared, SHA-256
+  verified by the swapsrv client), `plugin publish <name>
+  [--version V] [--force]` publishes a bundle; the previous
+  .so-only flow is under `plugin publish --native-so` and
+  `plugin fetch`. The SWAPSRV metadata signature is not verified
+  cryptographically.
+
 ## 0.5.1 — 2026-12-30
 
 - Plugin API 2.0 security: host.fs.read/write on canonical paths

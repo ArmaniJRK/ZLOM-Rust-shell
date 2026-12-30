@@ -8,10 +8,21 @@
 //! `target/cola/fingerprints/`; lockfile `cola.lock.rdza`.
 //! `Cargo.toml` powstaje tylko przy jawnym `--compat-cargo`.
 //!
+//! Zależności SWAPSRV przyjmują wymagania semver
+//! (`swapsrv:modul@^1.2`, `@~1.2.3`, `@>=1,<2`, `@1.x`, `@*`,
+//! `@latest`; pełne `x.y.z` = dokładna wersja jak dotąd) —
+//! rozwiązywane z listy wersji `GET /module/<nazwa>`, offline
+//! (`--offline`) z cache `target/cola/deps`. Workspace podstawowy:
+//! blok `workspace { members = [...] }` (z pakietem głównym albo
+//! bez), budowa członków w kolejności zależności, `-p NAZWA`,
+//! `--workspace`/`--all`, `--exclude NAZWA`; zależność członka:
+//! `workspace:nazwa[@wymaganie]` albo `path:...[@wymaganie]`.
+//!
 //! Limity uczciwie: brak ekosystemu crates.io (zależności rejestrowe
 //! tylko SWAPSRV/rdza jako artefakt źródłowy), brak proc-macro
-//! z rejestru, brak workspace'ów cargo, fmt/clippy delegowane do
-//! rustfmt/clippy-driver gdy są w PATH.
+//! z rejestru, workspace bez wspólnego target/profili/dziedziczenia
+//! pól (każdy członek ma własny manifest i target/cola), fmt/clippy
+//! delegowane do rustfmt/clippy-driver gdy są w PATH.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -41,6 +52,9 @@ pub struct Manifest {
     pub deps: Vec<Dep>,
     pub features_default: Vec<String>,
     pub build_script: Option<PathBuf>,
+    /// Członkowie workspace z bloku `workspace { members = [...] }`
+    /// (ścieżki względne); puste = zwykły projekt.
+    pub workspace_members: Vec<String>,
 }
 
 pub fn manifest_path(root: &Path) -> Option<PathBuf> {
@@ -55,7 +69,89 @@ pub fn is_native_project(root: &Path) -> bool {
     manifest_path(root)
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|t| crate::format::parse(&t).ok())
-        .is_some_and(|d| d.block("package").is_some())
+        .is_some_and(|d| d.block("package").is_some() || d.block("workspace").is_some())
+}
+
+/// Czy manifest jest (też) korzeniem workspace?
+pub fn is_workspace(root: &Path) -> bool {
+    manifest_path(root)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|t| crate::format::parse(&t).ok())
+        .is_some_and(|d| d.block("workspace").is_some())
+}
+
+/// Członkowie workspace (bez pakietu głównego), w kolejności z manifestu.
+pub fn workspace_member_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let path = manifest_path(root)
+        .ok_or_else(|| format!("cola: brak Cola.rdza/Cargo.rdza w {}", root.display()))?;
+    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let doc = crate::format::parse(&text).map_err(|e| e.to_string())?;
+    let Some(ws) = doc.block("workspace") else { return Ok(Vec::new()) };
+    let members = ws.get_string_list("members").unwrap_or_default();
+    let exclude = ws.get_string_list("exclude").unwrap_or_default();
+    Ok(members.iter().filter(|m| !exclude.contains(m))
+        .map(|m| { let r = root.join(m); r.canonicalize().unwrap_or(r) }).collect())
+}
+
+/// Manifesty członków workspace; błąd wskazuje członka bez manifestu.
+pub fn load_workspace(root: &Path) -> Result<Vec<Manifest>, String> {
+    workspace_member_roots(root)?.iter().map(|r| {
+        load_manifest(r).map_err(|e| format!("cola workspace: członek {}: {e}", r.display()))
+    }).collect()
+}
+
+/// Kolejność budowy członków: zależności path/workspace między
+/// członkami przed zależnymi (topologicznie, stabilnie).
+pub fn workspace_build_order(members: &[Manifest]) -> Result<Vec<usize>, String> {
+    let mut order = Vec::new();
+    let mut state = vec![0u8; members.len()]; // 0=nowy 1=w trakcie 2=gotowy
+    fn visit(i: usize, members: &[Manifest], state: &mut [u8], order: &mut Vec<usize>)
+        -> Result<(), String> {
+        match state[i] {
+            2 => return Ok(()),
+            1 => return Err(format!("cola workspace: cykl zależności przy {}", members[i].name)),
+            _ => {}
+        }
+        state[i] = 1;
+        for dep in &members[i].deps {
+            let target = dep.spec.strip_prefix("workspace:")
+                .map(|r| r.split('@').next().unwrap_or(r).to_string())
+                .or_else(|| dep.spec.strip_prefix("path:").and_then(|rel| {
+                    let rel = rel.split('@').next().unwrap_or(rel);
+                    let root = members[i].root.join(rel);
+                    let canon = root.canonicalize().unwrap_or(root);
+                    members.iter().position(|m| m.root.canonicalize().unwrap_or_else(|_| m.root.clone()) == canon)
+                        .map(|j| members[j].name.clone())
+                }));
+            if let Some(name) = target {
+                if let Some(j) = members.iter().position(|m| m.name == name) {
+                    if j != i { visit(j, members, state, order)?; }
+                }
+            }
+        }
+        state[i] = 2;
+        order.push(i);
+        Ok(())
+    }
+    for i in 0..members.len() { visit(i, members, &mut state, &mut order)?; }
+    Ok(order)
+}
+
+/// Członek workspace o danej nazwie, szukany w górę od `from`
+/// (korzeń workspace może być katalogiem nadrzędnym).
+fn find_workspace_member(from: &Path, name: &str) -> Result<Manifest, String> {
+    let mut dir = Some(from);
+    for _ in 0..6 {
+        let Some(d) = dir else { break };
+        if is_workspace(d) {
+            for m in load_workspace(d)? {
+                if m.name == name { return Ok(m); }
+            }
+            return Err(format!("cola: workspace {} nie ma członka {name}", d.display()));
+        }
+        dir = d.parent();
+    }
+    Err(format!("cola: zależność workspace:{name}: brak korzenia workspace nad {}", from.display()))
 }
 
 pub fn load_manifest(root: &Path) -> Result<Manifest, String> {
@@ -63,9 +159,24 @@ pub fn load_manifest(root: &Path) -> Result<Manifest, String> {
         .ok_or_else(|| format!("cola: brak Cola.rdza/Cargo.rdza w {}", root.display()))?;
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let doc = crate::format::parse(&text).map_err(|e| e.to_string())?;
-    let pkg = doc
-        .block("package")
-        .ok_or("cola: manifest .rdza bez bloku package (to deskryptor akcji, nie manifest)")?;
+    let workspace_members = doc.block("workspace")
+        .and_then(|b| b.get_string_list("members")).unwrap_or_default();
+    let Some(pkg) = doc.block("package") else {
+        // Korzeń workspace bez pakietu głównego: manifest syntetyczny,
+        // budowani są tylko członkowie (native_command).
+        if doc.block("workspace").is_some() {
+            return Ok(Manifest {
+                root: root.to_path_buf(),
+                name: root.file_name().map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "workspace".into()),
+                version: "0.0.0".into(), edition: "2021".into(),
+                lib_path: None, lib_crate_type: "rlib".into(), bins: Vec::new(),
+                deps: Vec::new(), features_default: Vec::new(), build_script: None,
+                workspace_members,
+            });
+        }
+        return Err("cola: manifest .rdza bez bloku package (to deskryptor akcji, nie manifest)".into());
+    };
     let name = pkg.get_str("name").unwrap_or("app").to_string();
     let lib_block = doc.block("lib");
     let lib_path = lib_block
@@ -118,6 +229,7 @@ pub fn load_manifest(root: &Path) -> Result<Manifest, String> {
         deps,
         features_default,
         build_script,
+        workspace_members,
     })
 }
 
@@ -128,6 +240,17 @@ pub struct BuildOptions {
     pub target: Option<String>,
     pub bin: Option<String>,
     pub compat_cargo: bool,
+    /// `-p/--package NAZWA`: tylko ten członek workspace.
+    pub package: Option<String>,
+    /// `--workspace/--all`: wszyscy członkowie (domyślnie też).
+    pub workspace: bool,
+    pub exclude: Vec<String>,
+    /// `--offline`: zależności swapsrv tylko z cache target/cola/deps.
+    pub offline: bool,
+    /// `cola doc --document-private-items`, `--open`, `--no-deps`.
+    pub doc_private: bool,
+    pub doc_open: bool,
+    pub doc_no_deps: bool,
 }
 
 pub fn parse_options(args: &[String]) -> BuildOptions {
@@ -151,12 +274,27 @@ pub fn parse_options(args: &[String]) -> BuildOptions {
                 o.bin = args.get(i + 1).cloned();
                 i += 1;
             }
+            "-p" | "--package" => {
+                o.package = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--workspace" | "--all" => o.workspace = true,
+            "--exclude" => {
+                if let Some(v) = args.get(i + 1) { o.exclude.push(v.clone()); }
+                i += 1;
+            }
+            "--offline" => o.offline = true,
+            "--document-private-items" => o.doc_private = true,
+            "--open" => o.doc_open = true,
+            "--no-deps" => o.doc_no_deps = true,
             a if a.starts_with("--features=") => {
                 o.features
                     .extend(a[11..].split(',').map(|s| s.trim().to_string()))
             }
             a if a.starts_with("--target=") => o.target = Some(a[9..].to_string()),
             a if a.starts_with("--bin=") => o.bin = Some(a[6..].to_string()),
+            a if a.starts_with("--package=") => o.package = Some(a[10..].to_string()),
+            a if a.starts_with("--exclude=") => o.exclude.push(a[10..].to_string()),
             _ => {}
         }
         i += 1;
@@ -276,42 +414,303 @@ fn run_build_script(manifest: &Manifest, out_dir: &Path) -> Result<Vec<String>, 
     }
 }
 
+// --- semver (std-only; COLA native nie zależy od crate semver) ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer { pub major: u64, pub minor: u64, pub patch: u64, pub pre: String }
+
+impl SemVer {
+    pub fn parse(s: &str) -> Option<SemVer> {
+        let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) => (c, p.split('+').next().unwrap_or("").to_string()),
+            None => (s.split('+').next().unwrap_or(s), String::new()),
+        };
+        let mut it = core.split('.');
+        let major: u64 = it.next()?.parse().ok()?;
+        let minor: u64 = it.next().unwrap_or("0").parse().ok()?;
+        let patch: u64 = it.next().unwrap_or("0").parse().ok()?;
+        if it.next().is_some() { return None; }
+        Some(SemVer { major, minor, patch, pre })
+    }
+    fn cmp_key(&self, other: &SemVer) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
+            Equal => match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Equal,
+                (true, false) => Greater, // release > prerelease
+                (false, true) => Less,
+                (false, false) => {
+                    let (a, b): (Vec<&str>, Vec<&str>) =
+                        (self.pre.split('.').collect(), other.pre.split('.').collect());
+                    for i in 0..a.len().max(b.len()) {
+                        match (a.get(i), b.get(i)) {
+                            (None, Some(_)) => return Less,
+                            (Some(_), None) => return Greater,
+                            (Some(x), Some(y)) => {
+                                let c = match (x.parse::<u64>(), y.parse::<u64>()) {
+                                    (Ok(m), Ok(n)) => m.cmp(&n),
+                                    (Ok(_), Err(_)) => Less,
+                                    (Err(_), Ok(_)) => Greater,
+                                    _ => x.cmp(y),
+                                };
+                                if c != Equal { return c; }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Equal
+                }
+            },
+            c => c,
+        }
+    }
+}
+impl Ord for SemVer { fn cmp(&self, o: &Self) -> std::cmp::Ordering { self.cmp_key(o) } }
+impl PartialOrd for SemVer { fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(o)) } }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Op { Exact, Caret, Tilde, Gt, Ge, Lt, Le, Wildcard }
+#[derive(Debug, Clone)]
+struct Clause { op: Op, parts: Vec<Option<u64>>, pre: String }
+
+/// Wymaganie wersji jak w cargo: `^1.2`, `~1.2.3`, `>=1,<2`, `=1.2.3`,
+/// `1.x`, `*`; gołe pełne `x.y.z` = dokładna (zgodność wsteczna
+/// specyfikacji swapsrv), gołe `1`/`1.2` = caret jak w cargo.
+#[derive(Debug, Clone)]
+pub struct VersionReq { pub raw: String, clauses: Vec<Clause> }
+
+impl VersionReq {
+    pub fn parse(raw: &str) -> Result<VersionReq, String> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "*" || raw.eq_ignore_ascii_case("latest") {
+            return Ok(VersionReq { raw: raw.to_string(), clauses: Vec::new() });
+        }
+        let mut clauses = Vec::new();
+        for part in raw.split(',') {
+            let part = part.trim();
+            if part.is_empty() || part == "*" { continue; }
+            let (op, rest) = if let Some(r) = part.strip_prefix(">=") { (Op::Ge, r) }
+                else if let Some(r) = part.strip_prefix("<=") { (Op::Le, r) }
+                else if let Some(r) = part.strip_prefix('>') { (Op::Gt, r) }
+                else if let Some(r) = part.strip_prefix('<') { (Op::Lt, r) }
+                else if let Some(r) = part.strip_prefix('=') { (Op::Exact, r) }
+                else if let Some(r) = part.strip_prefix('^') { (Op::Caret, r) }
+                else if let Some(r) = part.strip_prefix('~') { (Op::Tilde, r) }
+                else { (Op::Wildcard, part) }; // rozstrzygane niżej
+            let rest = rest.trim().strip_prefix('v').unwrap_or(rest.trim());
+            let (core, pre) = match rest.split_once('-') {
+                Some((c, p)) => (c, p.split('+').next().unwrap_or("").to_string()),
+                None => (rest.split('+').next().unwrap_or(rest), String::new()),
+            };
+            let mut parts: Vec<Option<u64>> = Vec::new();
+            for seg in core.split('.') {
+                if matches!(seg, "x" | "X" | "*") { parts.push(None); }
+                else { parts.push(Some(seg.parse().map_err(|_| format!("cola: złe wymaganie wersji {raw:?}"))?)); }
+            }
+            if parts.is_empty() || parts.len() > 3 || parts[0].is_none() && op != Op::Wildcard {
+                return Err(format!("cola: złe wymaganie wersji {raw:?}"));
+            }
+            let op = if op == Op::Wildcard {
+                if parts.iter().any(|p| p.is_none()) { Op::Wildcard }
+                else if parts.len() == 3 { Op::Exact }
+                else { Op::Caret }
+            } else { op };
+            clauses.push(Clause { op, parts, pre });
+        }
+        Ok(VersionReq { raw: raw.to_string(), clauses })
+    }
+
+    pub fn matches(&self, v: &SemVer) -> bool {
+        // Prerelease tylko gdy wymaganie samo go wymienia (jak cargo).
+        if !v.pre.is_empty()
+            && !self.clauses.iter().any(|c| !c.pre.is_empty()
+                && c.parts.first().copied().flatten() == Some(v.major)
+                && c.parts.get(1).copied().flatten().unwrap_or(v.minor) == v.minor
+                && c.parts.get(2).copied().flatten().unwrap_or(v.patch) == v.patch) {
+            return false;
+        }
+        self.clauses.iter().all(|c| clause_matches(c, v))
+    }
+}
+
+fn clause_base(c: &Clause) -> SemVer {
+    SemVer {
+        major: c.parts.first().copied().flatten().unwrap_or(0),
+        minor: c.parts.get(1).copied().flatten().unwrap_or(0),
+        patch: c.parts.get(2).copied().flatten().unwrap_or(0),
+        pre: c.pre.clone(),
+    }
+}
+fn bump(c: &Clause, level: usize) -> SemVer {
+    let b = clause_base(c);
+    match level {
+        0 => SemVer { major: b.major + 1, minor: 0, patch: 0, pre: String::new() },
+        1 => SemVer { major: b.major, minor: b.minor + 1, patch: 0, pre: String::new() },
+        _ => SemVer { major: b.major, minor: b.minor, patch: b.patch + 1, pre: String::new() },
+    }
+}
+fn clause_matches(c: &Clause, v: &SemVer) -> bool {
+    let base = clause_base(c);
+    let specified = c.parts.iter().take_while(|p| p.is_some()).count();
+    match c.op {
+        Op::Exact => {
+            if specified == 3 { v == &base } else { v >= &base && v < &bump(c, specified - 1) }
+        }
+        Op::Wildcard => {
+            if specified == 0 { true } else { v >= &base && v < &bump(c, specified - 1) }
+        }
+        Op::Caret => {
+            if v < &base { return false; }
+            let upper = if base.major > 0 || specified == 1 { bump(c, 0) }
+                else if base.minor > 0 || specified == 2 { bump(c, 1) }
+                else { bump(c, 2) };
+            v < &upper
+        }
+        Op::Tilde => v >= &base && v < &bump(c, if specified >= 2 { 1 } else { 0 }),
+        Op::Ge => v >= &base,
+        Op::Lt => v < &base,
+        Op::Gt => if specified == 3 { v > &base } else { v >= &bump(c, specified - 1) },
+        Op::Le => if specified == 3 { v <= &base } else { v < &bump(c, specified - 1) },
+    }
+}
+
+/// Najwyższa wersja z listy spełniająca wymaganie (`latest`/`*`:
+/// najwyższa stabilna, prerelease tylko gdy nie ma stabilnej).
+pub fn resolve_version(req: &str, available: &[String]) -> Result<Option<String>, String> {
+    let parsed: Vec<(SemVer, String)> = available.iter()
+        .filter_map(|s| SemVer::parse(s).map(|v| (v, s.clone()))).collect();
+    if req.trim().eq_ignore_ascii_case("latest") || req.trim() == "*" || req.trim().is_empty() {
+        let stable = parsed.iter().filter(|(v, _)| v.pre.is_empty()).max();
+        return Ok(stable.or_else(|| parsed.iter().max()).map(|(_, s)| s.clone()));
+    }
+    let req = VersionReq::parse(req)?;
+    Ok(parsed.iter().filter(|(v, _)| req.matches(v)).max().map(|(_, s)| s.clone()))
+}
+
+/// Wersje modułu z odpowiedzi `GET /module/<nazwa>` (JSON SWAPSRV).
+pub fn parse_swapsrv_versions(json: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = json;
+    while let Some(i) = rest.find("\"version\"") {
+        rest = &rest[i + 9..];
+        let Some(colon) = rest.find(':') else { break };
+        rest = rest[colon + 1..].trim_start();
+        let Some(stripped) = rest.strip_prefix('"') else { continue };
+        let Some(end) = stripped.find('"') else { break };
+        let v = &stripped[..end];
+        if SemVer::parse(v).is_some() && !out.iter().any(|x: &String| x == v) {
+            out.push(v.to_string());
+        }
+        rest = &stripped[end..];
+    }
+    out
+}
+
+fn valid_dep_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 128
+        && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !n.starts_with('.') && !n.contains("..")
+}
+
 /// Pobranie artefaktu zależności ze SWAPSRV (GET /module/<n>/<v>).
 /// query np. "?kind=rlib" dla gotowej biblioteki. Zwraca nagłówki.
+fn swapsrv_get(path: &str) -> Result<(Vec<(String, String)>, Vec<u8>), String> {
+    let base = std::env::var("SWAPSRV_URL").unwrap_or_else(|_| "http://127.0.0.1:7421".into());
+    let hostport = base
+        .strip_prefix("http://")
+        .ok_or("cola: SWAPSRV_URL musi być http://host:port (https przez tor/proxy)")?;
+    let hostport = hostport.trim_end_matches('/');
+    let mut stream = TcpStream::connect(hostport)
+        .map_err(|e| format!("cola: SWAPSRV {hostport}: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let token = std::env::var("SWAPSRV_TOKEN").unwrap_or_default();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).map_err(|e| e.to_string())?;
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n")
+        .ok_or("cola: SWAPSRV: zła odpowiedź HTTP")?;
+    let head = String::from_utf8_lossy(&resp[..split]).to_string();
+    if !head.contains(" 200") {
+        return Err(format!("cola: SWAPSRV GET {path}: {}", head.lines().next().unwrap_or("")));
+    }
+    let headers: Vec<(String, String)> = head.lines().skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    Ok((headers, resp[split + 4..].to_vec()))
+}
+
 fn fetch_swapsrv(name: &str, version: &str, dest: &Path) -> Result<(), String> {
     fetch_swapsrv_kind(name, version, dest, None).map(|_| ())
 }
 fn fetch_swapsrv_kind(name: &str, version: &str, dest: &Path, kind: Option<&str>)
     -> Result<Vec<(String, String)>, String> {
-    let base = std::env::var("SWAPSRV_URL").unwrap_or_else(|_| "http://127.0.0.1:7421".into());
-    let hostport = base
-        .strip_prefix("http://")
-        .ok_or("cola: SWAPSRV_URL musi być http://host:port (https przez tor/proxy)")?;
-    let mut stream = TcpStream::connect(hostport)
-        .map_err(|e| format!("cola: SWAPSRV {hostport}: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
-    let token = std::env::var("SWAPSRV_TOKEN").unwrap_or_default();
     let q = kind.map(|k| format!("?kind={k}")).unwrap_or_default();
-    let req = format!(
-        "GET /module/{name}/{version}{q} HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).map_err(|e| e.to_string())?;
-    let split = resp
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("cola: SWAPSRV: zła odpowiedź HTTP")?;
-    let head = String::from_utf8_lossy(&resp[..split]).to_string();
-    if !head.contains(" 200") {
-        return Err(format!("cola: SWAPSRV {name}@{version}: {}", head.lines().next().unwrap_or("")));
-    }
-    let headers: Vec<(String, String)> = head.lines().skip(1)
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    let (headers, body) = swapsrv_get(&format!("/module/{name}/{version}{q}"))?;
     fs::create_dir_all(dest.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-    fs::write(dest, &resp[split + 4..]).map_err(|e| e.to_string())?;
+    fs::write(dest, &body).map_err(|e| e.to_string())?;
     Ok(headers)
+}
+
+/// Wersje dostępne w SWAPSRV dla modułu (GET /module/<nazwa>).
+pub fn fetch_swapsrv_versions(name: &str) -> Result<Vec<String>, String> {
+    let (_, body) = swapsrv_get(&format!("/module/{name}"))?;
+    let versions = parse_swapsrv_versions(&String::from_utf8_lossy(&body));
+    if versions.is_empty() {
+        return Err(format!("cola: SWAPSRV nie zna modułu {name} (brak wersji w metadata)"));
+    }
+    Ok(versions)
+}
+
+/// Wersje w lokalnym cache `target/cola/deps/<nazwa>-<wersja>/`.
+fn cached_swapsrv_versions(manifest: &Manifest, name: &str) -> Vec<String> {
+    let dir = manifest.root.join("target/cola/deps");
+    let prefix = format!("{name}-");
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if let Some(v) = fname.strip_prefix(&prefix) {
+                if SemVer::parse(v).is_some() { out.push(v.to_string()); }
+            }
+        }
+    }
+    out
+}
+
+/// Rozwiązuje wymaganie swapsrv na konkretną wersję: online z listy
+/// SWAPSRV (fallback: cache z ostrzeżeniem), `--offline` tylko cache.
+/// Dokładna wersja x.y.z nie wymaga zapytania o listę.
+fn resolve_swapsrv(manifest: &Manifest, opts: &BuildOptions, name: &str, req: &str)
+    -> Result<String, String> {
+    if !valid_dep_name(name) {
+        return Err(format!("cola: niedozwolona nazwa zależności swapsrv {name:?}"));
+    }
+    let exact = SemVer::parse(req).is_some()
+        && req.trim().trim_start_matches('v').split('-').next()
+            .map(|c| c.split('.').count() == 3).unwrap_or(false);
+    if exact && !opts.offline { return Ok(req.trim().trim_start_matches('v').to_string()); }
+    let cached = cached_swapsrv_versions(manifest, name);
+    if opts.offline {
+        return resolve_version(req, &cached)?.ok_or_else(|| format!(
+            "cola: --offline: brak w cache wersji {name} spełniającej {req:?} (jest: {})",
+            if cached.is_empty() { "brak".into() } else { cached.join(", ") }));
+    }
+    match fetch_swapsrv_versions(name) {
+        Ok(available) => resolve_version(req, &available)?.ok_or_else(|| format!(
+            "cola: SWAPSRV: żadna wersja {name} nie spełnia {req:?} (dostępne: {})",
+            available.join(", "))),
+        Err(e) => match resolve_version(req, &cached)? {
+            Some(v) => {
+                eprintln!("[cola:native] SWAPSRV niedostępny ({e}); używam cache {name}@{v}");
+                Ok(v)
+            }
+            None => Err(e),
+        },
+    }
 }
 
 struct Built {
@@ -329,17 +728,31 @@ fn build_deps(
         if !seen.insert(dep.name.clone()) {
             return Err(format!("cola: cykl zależności przy {}", dep.name));
         }
-        if let Some(rel) = dep.spec.strip_prefix("path:") {
-            let dep_root = manifest.root.join(rel);
+        // path:<ścieżka>[@wymaganie] | workspace:<nazwa>[@wymaganie]
+        let local: Option<(PathBuf, Option<String>)> =
+            if let Some(rel) = dep.spec.strip_prefix("path:") {
+                let (rel, req) = split_req(rel);
+                Some((manifest.root.join(rel), req))
+            } else if let Some(rest) = dep.spec.strip_prefix("workspace:") {
+                let (name, req) = split_req(rest);
+                Some((find_workspace_member(&manifest.root, name)?.root, req))
+            } else { None };
+        if let Some((dep_root, req)) = local {
             let dep_manifest = load_manifest(&dep_root)?;
+            if let Some(req) = &req {
+                let v = SemVer::parse(&dep_manifest.version)
+                    .ok_or_else(|| format!("cola: {} ma niesemverową wersję {:?}", dep.name, dep_manifest.version))?;
+                if !VersionReq::parse(req)?.matches(&v) {
+                    return Err(format!(
+                        "cola: zależność {} {} nie spełnia wymagania {req:?} (spec {})",
+                        dep.name, dep_manifest.version, dep.spec));
+                }
+            }
             let sub = build_project(&dep_manifest, opts, seen, false)?;
             built.externs.extend(sub.externs);
             built.lock.extend(sub.lock);
-            let lib = dep_manifest
-                .lib_path
-                .clone()
+            dep_manifest.lib_path.clone()
                 .ok_or_else(|| format!("cola: zależność {} bez lib", dep.name))?;
-            let _ = lib;
             let rlib = dep_root
                 .join("target/cola")
                 .join(if opts.release { "release" } else { "debug" })
@@ -347,22 +760,30 @@ fn build_deps(
             built.externs.insert(dep.name.replace('-', "_"), rlib);
             built.lock.push((dep.name.clone(), dep_manifest.version.clone(), dep.spec.clone()));
         } else if let Some(rest) = dep.spec.strip_prefix("swapsrv:") {
-            let (n, v) = rest.split_once('@').unwrap_or((rest, "latest"));
+            // swapsrv:<nazwa>@<wymaganie semver|latest>; bez @ = latest.
+            let (n, req) = match rest.split_once('@') {
+                Some((n, r)) if !r.is_empty() => (n, r),
+                _ => (rest, "latest"),
+            };
+            let v = resolve_swapsrv(manifest, opts, n, req)?;
             let dir = manifest.root.join("target/cola/deps").join(format!("{n}-{v}"));
             // Gotowa biblioteka .rlib ze SWAPSRV ma pierwszeństwo:
             // używana wprost jako --extern, bez kompilacji źródła.
             // ABI .rlib zależy od wersji rustc — ostrzegamy przy różnicy.
             let ready_rlib = dir.join(format!("lib{}.rlib", n.replace('-', "_")));
             if ready_rlib.is_file()
-                || fetch_swapsrv_kind(n, v, &ready_rlib, Some("rlib")).is_ok() {
+                || (!opts.offline && fetch_swapsrv_kind(n, &v, &ready_rlib, Some("rlib")).is_ok()) {
                 built.externs.insert(n.replace('-', "_"), ready_rlib);
-                built.lock.push((dep.name.clone(), v.to_string(), dep.spec.clone()));
+                built.lock.push((dep.name.clone(), v.clone(), dep.spec.clone()));
                 seen.remove(&dep.name);
                 continue;
             }
             let artifact = dir.join(format!("{n}.rdza"));
             if !artifact.is_file() {
-                fetch_swapsrv(n, v, &artifact)?;
+                if opts.offline {
+                    return Err(format!("cola: --offline: brak artefaktu {n}@{v} w cache"));
+                }
+                fetch_swapsrv(n, &v, &artifact)?;
             }
             // Artefakt źródłowy .rs/.rdza kompilowany jako rlib.
             let rlib = dir.join(format!("lib{}.rlib", n.replace('-', "_")));
@@ -378,10 +799,10 @@ fn build_deps(
                 &manifest.root,
             )?;
             if code != 0 {
-                return Err(format!("cola: zależność swapsrv {n} nie kompiluje się"));
+                return Err(format!("cola: zależność swapsrv {n}@{v} nie kompiluje się"));
             }
             built.externs.insert(n.replace('-', "_"), rlib);
-            built.lock.push((dep.name.clone(), v.to_string(), dep.spec.clone()));
+            built.lock.push((dep.name.clone(), v.clone(), dep.spec.clone()));
         } else if dep.spec.starts_with("rdza:") {
             return Err(format!(
                 "cola: zależność {} z repozytorium rdza: najpierw `rdza install {}` albo opublikuj do SWAPSRV (swapsrv:)",
@@ -389,13 +810,25 @@ fn build_deps(
             ));
         } else {
             return Err(format!(
-                "cola: nieznana specyfikacja zależności {} = {:?} (path:..., swapsrv:nazwa@wersja)",
+                "cola: nieznana specyfikacja zależności {} = {:?} (path:..., workspace:nazwa[@req], swapsrv:nazwa@wymaganie)",
                 dep.name, dep.spec
             ));
         }
         seen.remove(&dep.name);
     }
     Ok(built)
+}
+
+/// Dzieli `cel@wymaganie`; `@` liczy się tylko gdy reszta parsuje
+/// się jako wymaganie semver (ścieżki z @ zostają w całości).
+fn split_req(spec: &str) -> (&str, Option<String>) {
+    if let Some((head, tail)) = spec.rsplit_once('@') {
+        if !head.is_empty() && VersionReq::parse(tail).is_ok()
+            && tail.chars().next().is_some_and(|c| c.is_ascii_digit() || "^~<>=*".contains(c)) {
+            return (head, Some(tail.to_string()));
+        }
+    }
+    (spec, None)
 }
 
 fn profile_dir(manifest: &Manifest, opts: &BuildOptions) -> PathBuf {
@@ -536,10 +969,353 @@ pub fn generate_cargo_toml(manifest: &Manifest) -> String {
     t
 }
 
-/// Główne wejście natywnego buildera: build|check|test|run|clean|doc|fmt|clippy.
-pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, String> {
-    let manifest = load_manifest(root)?;
+
+/// Komenda na workspace: członkowie w kolejności zależności,
+/// wspólny indeks dokumentacji i cola.lock.rdza korzenia.
+fn workspace_command(root: &Path, root_manifest: &Manifest, cmd: &str,
+                     args: &[String], opts: &BuildOptions) -> Result<i32, String> {
+    let members = load_workspace(root)?;
+    let order = workspace_build_order(&members)?;
+    let mut selected: Vec<&Manifest> = order.iter().map(|&i| &members[i])
+        .filter(|m| !opts.exclude.contains(&m.name))
+        .filter(|m| opts.package.as_deref().map(|p| p == m.name).unwrap_or(true))
+        .collect();
+    if let Some(p) = &opts.package {
+        if selected.is_empty() && p != &root_manifest.name {
+            return Err(format!("cola workspace: brak członka {p} (są: {})",
+                members.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    let root_is_package = root_manifest.lib_path.is_some() || !root_manifest.bins.is_empty();
+    if cmd == "doc" {
+        let out = root.join("target/cola/doc");
+        let mut entries = Vec::new();
+        for m in &selected { entries.push(doc_one(m, opts, &out)?); }
+        if root_is_package && opts.package.is_none() {
+            entries.push(doc_one(root_manifest, opts, &out)?);
+        }
+        fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        fs::write(out.join("index.html"), doc_index_html(&entries)).map_err(|e| e.to_string())?;
+        let index = out.join("index.html");
+        println!("cola doc (workspace): {}", index.display());
+        if opts.doc_open { open_in_browser(&index); }
+        return Ok(0);
+    }
+    let mut lock: Vec<(String, String, String)> = Vec::new();
+    for m in &selected {
+        println!("[cola:workspace] {} {} ({})", cmd, m.name, m.root.display());
+        // Członek budowany własnym native_command (bez -p/--exclude,
+        // żeby nie filtrował samego siebie); reszta flag bez zmian.
+        let member_args: Vec<String> = args.iter().enumerate()
+            .filter(|(i, a)| {
+                !(matches!(a.as_str(), "-p" | "--package" | "--exclude")
+                    || a.starts_with("--package=") || a.starts_with("--exclude=")
+                    || (i > &0 && matches!(args[i - 1].as_str(), "-p" | "--package" | "--exclude")))
+            })
+            .map(|(_, a)| a.clone()).collect();
+        let code = native_command(&m.root, cmd, &member_args)?;
+        if code != 0 { return Ok(code); }
+        lock.push((m.name.clone(), m.version.clone(),
+            format!("workspace:{}", m.root.strip_prefix(root.canonicalize().unwrap_or_else(|_| root.to_path_buf())).unwrap_or(&m.root).display())));
+    }
+    if root_is_package && opts.package.as_deref()
+        .map(|p| p == root_manifest.name).unwrap_or(true) {
+        // Pakiet główny: buduj bez rekurencji w workspace (członkowie
+        // już zbudowani; zależności path/workspace znajdą ich rlib).
+        let mut bare = root_manifest.clone();
+        bare.workspace_members.clear();
+        let code = match cmd {
+            "build" => {
+                let built = build_project(&bare, opts, &mut BTreeSet::new(), true)?;
+                lock.extend(built.lock);
+                0
+            }
+            "clean" => {
+                let dir = root.join("target/cola");
+                if dir.is_dir() { fs::remove_dir_all(&dir).map_err(|e| e.to_string())?; }
+                0
+            }
+            _ => {
+                // check/test/fmt/clippy pakietu głównego przez tę samą
+                // ścieżkę co pojedynczy projekt, na kopii bez workspace
+                // nie da się (manifest z dysku) — wykonaj wprost:
+                match cmd {
+                    "check" => {
+                        let deps = build_deps(&bare, opts, &mut BTreeSet::new())?;
+                        let out = profile_dir(&bare, opts);
+                        fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+                        let mut a = base_args(&bare, opts, &deps.externs);
+                        let src = bare.lib_path.clone()
+                            .or_else(|| bare.bins.first().map(|(_, p)| p.clone()))
+                            .ok_or("cola check: brak lib/bin")?;
+                        a.extend(["--emit=metadata".into(), "--crate-name".into(),
+                            bare.name.replace('-', "_"), src.to_string_lossy().into_owned(),
+                            "-o".into(), out.join("check.rmeta").to_string_lossy().into_owned()]);
+                        run_cmd(&rustc(), &a, root)?
+                    }
+                    _ => return Err(format!(
+                        "cola workspace: {cmd} pakietu głównego nieobsługiwane; użyj -p {} w jego katalogu albo osobno",
+                        bare.name)),
+                }
+            }
+        };
+        if code != 0 { return Ok(code); }
+    }
+    if cmd == "build" {
+        write_lock(root_manifest, &lock)?;
+        println!("cola workspace build: {} członków -> cola.lock.rdza", selected.len());
+    }
+    let _ = &mut selected;
+    Ok(0)
+}
+
+// --- cola doctor: toolchain i projekt ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckLevel { Ok, Warn, Fail }
+#[derive(Debug, Clone)]
+pub struct DoctorCheck { pub level: CheckLevel, pub label: String, pub detail: String }
+
+/// Raport doctor: (tekst, kod wyjścia) — kod 1 tylko przy Fail.
+pub fn format_doctor(checks: &[DoctorCheck]) -> (String, i32) {
+    let mut out = String::from("cola doctor\n");
+    let (mut ok, mut warn, mut fail) = (0, 0, 0);
+    for c in checks {
+        let tag = match c.level {
+            CheckLevel::Ok => { ok += 1; "[ok]  " }
+            CheckLevel::Warn => { warn += 1; "[warn]" }
+            CheckLevel::Fail => { fail += 1; "[FAIL]" }
+        };
+        out.push_str(&format!("{tag} {}: {}\n", c.label, c.detail));
+    }
+    out.push_str(&format!("cola doctor: {ok} ok, {warn} warn, {fail} fail\n"));
+    (out, if fail > 0 { 1 } else { 0 })
+}
+
+fn probe_tool(program: &Path, arg: &str) -> Option<String> {
+    let out = Command::new(program).arg(arg).output().ok()?;
+    if !out.status.success() { return None; }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or("").trim().to_string();
+    (!line.is_empty()).then_some(line)
+}
+
+fn tool_check(label: &str, program: &Path, required: bool, hint: &str) -> DoctorCheck {
+    match probe_tool(program, "--version") {
+        Some(v) => DoctorCheck { level: CheckLevel::Ok, label: label.into(), detail: v },
+        None => DoctorCheck {
+            level: if required { CheckLevel::Fail } else { CheckLevel::Warn },
+            label: label.into(),
+            detail: format!("brak {} w PATH; {hint}", program.display()),
+        },
+    }
+}
+
+/// `cola doctor [--offline]`: rustc (wymagany), cargo/rustfmt/clippy/
+/// rustdoc/make/cc (ostrzeżenia), zainstalowane targety rustc,
+/// manifest/workspace projektu, osiągalność SWAPSRV (pomijana offline).
+pub fn doctor_checks(root: &Path, offline: bool) -> Vec<DoctorCheck> {
+    let mut checks = Vec::new();
+    let rustc_path = rustc();
+    let rustc_check = tool_check("rustc", &rustc_path, true,
+        "COLA native kompiluje przez rustc (COLA_RUSTC ustawia ścieżkę)");
+    // Edition 2024 wymaga rustc >= 1.85; starszy = ostrzeżenie, nie fail.
+    if rustc_check.level == CheckLevel::Ok {
+        if let Some(v) = rustc_check.detail.split_whitespace().nth(1)
+            .and_then(|s| SemVer::parse(s)) {
+            if (v.major, v.minor) < (1, 85) {
+                checks.push(DoctorCheck { level: CheckLevel::Warn, label: "rustc edition".into(),
+                    detail: format!("rustc {}.{} < 1.85: edition2024 i nowsze zależności mogą się nie zbudować", v.major, v.minor) });
+            }
+        }
+    }
+    checks.push(rustc_check);
+    checks.push(tool_check("cargo", Path::new("cargo"), false,
+        "potrzebny tylko do delegacji cargo/--compat-cargo, nie do COLA native"));
+    checks.push(tool_check("rustfmt", Path::new("rustfmt"), false, "cola fmt deleguje do rustfmt"));
+    checks.push(tool_check("clippy-driver", Path::new("clippy-driver"), false, "cola clippy deleguje do clippy-driver"));
+    checks.push(tool_check("rustdoc", Path::new("rustdoc"), false, "cola doc deleguje do rustdoc"));
+    checks.push(tool_check("make", Path::new("make"), false, "cele Makefile delegowane do make"));
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    checks.push(tool_check("cc (linker)", Path::new(&cc), false,
+        "linkowanie binarek/cdylib może wymagać linkera systemowego"));
+    // Zainstalowane targety: <sysroot>/lib/rustlib/<triple>
+    if let Ok(out) = Command::new(&rustc_path).args(["--print", "sysroot"]).output() {
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let rustlib = Path::new(&sysroot).join("lib/rustlib");
+        let mut targets: Vec<String> = fs::read_dir(&rustlib).map(|rd| rd.flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains('-')).collect()).unwrap_or_default();
+        targets.sort();
+        checks.push(DoctorCheck {
+            level: if targets.is_empty() { CheckLevel::Warn } else { CheckLevel::Ok },
+            label: "rustc targets".into(),
+            detail: if targets.is_empty() { format!("brak targetów w {}", rustlib.display()) }
+                else { targets.join(", ") },
+        });
+    }
+    // Projekt
+    if is_native_project(root) {
+        match load_manifest(root) {
+            Ok(m) => {
+                let mut detail = format!("{} {} (edition {})", m.name, m.version, m.edition);
+                if !m.workspace_members.is_empty() {
+                    match load_workspace(root) {
+                        Ok(members) => detail.push_str(&format!(
+                            "; workspace: {}", members.iter().map(|x| x.name.as_str())
+                                .collect::<Vec<_>>().join(", "))),
+                        Err(e) => checks.push(DoctorCheck { level: CheckLevel::Fail,
+                            label: "workspace".into(), detail: e }),
+                    }
+                }
+                for dep in &m.deps {
+                    if let Some(rest) = dep.spec.strip_prefix("swapsrv:") {
+                        if let Some((_, req)) = rest.split_once('@') {
+                            if VersionReq::parse(req).is_err() && req != "latest" {
+                                checks.push(DoctorCheck { level: CheckLevel::Fail,
+                                    label: format!("zależność {}", dep.name),
+                                    detail: format!("złe wymaganie semver w {:?}", dep.spec) });
+                            }
+                        }
+                    }
+                }
+                checks.push(DoctorCheck { level: CheckLevel::Ok, label: "manifest".into(), detail });
+            }
+            Err(e) => checks.push(DoctorCheck { level: CheckLevel::Fail,
+                label: "manifest".into(), detail: e }),
+        }
+    } else if root.join("Cargo.toml").is_file() {
+        checks.push(DoctorCheck { level: CheckLevel::Warn, label: "manifest".into(),
+            detail: "tylko Cargo.toml: cola deleguje do cargo (natywny jest Cola.rdza z blokiem package/workspace)".into() });
+    } else {
+        checks.push(DoctorCheck { level: CheckLevel::Warn, label: "manifest".into(),
+            detail: format!("brak Cola.rdza/Cargo.toml w {}", root.display()) });
+    }
+    // SWAPSRV
+    if offline {
+        checks.push(DoctorCheck { level: CheckLevel::Warn, label: "SWAPSRV".into(),
+            detail: "pominięto (--offline)".into() });
+    } else {
+        let base = std::env::var("SWAPSRV_URL").unwrap_or_else(|_| "http://127.0.0.1:7421".into());
+        let hostport = base.strip_prefix("http://").unwrap_or(&base).trim_end_matches('/');
+        let reachable = hostport.parse::<std::net::SocketAddr>().ok()
+            .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok())
+            .is_some()
+            || TcpStream::connect(hostport).is_ok();
+        checks.push(DoctorCheck {
+            level: if reachable { CheckLevel::Ok } else { CheckLevel::Warn },
+            label: "SWAPSRV".into(),
+            detail: format!("{base} {}", if reachable { "osiągalny" } else {
+                "nieosiągalny (zależności swapsrv: pójdą z cache albo --offline)" }),
+        });
+    }
+    checks
+}
+
+pub fn doctor_command(root: &Path, args: &[String]) -> Result<i32, String> {
     let opts = parse_options(args);
+    let (text, code) = format_doctor(&doctor_checks(root, opts.offline));
+    print!("{text}");
+    Ok(code)
+}
+
+// --- cola doc ---
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Strona startowa dokumentacji workspace/projektu (target/cola/doc).
+pub fn doc_index_html(entries: &[(String, String, Vec<String>)]) -> String {
+    let mut items = String::new();
+    for (name, version, deps) in entries {
+        let crate_name = name.replace('-', "_");
+        items.push_str(&format!(
+            "<li><a href=\"{}/index.html\">{}</a> {}",
+            html_escape(&crate_name), html_escape(name), html_escape(version)));
+        if !deps.is_empty() {
+            items.push_str(&format!(" — zależności: {}", html_escape(&deps.join(", "))));
+        }
+        items.push_str("</li>\n");
+    }
+    format!("<!DOCTYPE html>\n<html lang=\"pl\"><head><meta charset=\"utf-8\">\
+             <title>cola doc</title></head><body><h1>Dokumentacja (cola doc)</h1>\
+             <ul>\n{items}</ul></body></html>\n")
+}
+
+/// Dokumentacja jednego manifestu: rustdoc na lib i binarkach,
+/// z --extern zależności (chyba że --no-deps), wersją crate'a,
+/// opcjonalnie --document-private-items. Zwraca (nazwa, wersja, deps).
+fn doc_one(manifest: &Manifest, opts: &BuildOptions, out: &Path)
+    -> Result<(String, String, Vec<String>), String> {
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    // rustdoc działa w cwd członka: ścieżka wyjścia musi być absolutna.
+    let out_buf = out.canonicalize().unwrap_or_else(|_| out.to_path_buf());
+    let out = out_buf.as_path();
+    let externs = if opts.doc_no_deps { BTreeMap::new() }
+        else { build_deps(manifest, opts, &mut BTreeSet::new())?.externs };
+    let mut sources: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(lib) = &manifest.lib_path {
+        sources.push((manifest.name.clone(), lib.clone()));
+    }
+    for (n, p) in &manifest.bins {
+        if !sources.iter().any(|(x, _)| x == n) { sources.push((n.clone(), p.clone())); }
+    }
+    if sources.is_empty() {
+        return Err(format!("cola doc: {} bez lib/bin", manifest.name));
+    }
+    for (name, src) in &sources {
+        let mut a: Vec<String> = vec![
+            "--edition".into(), manifest.edition.clone(),
+            "--crate-name".into(), name.replace('-', "_"),
+            "--crate-version".into(), manifest.version.clone(),
+        ];
+        if opts.doc_private { a.push("--document-private-items".into()); }
+        for (dep, rlib) in &externs {
+            a.push("--extern".into());
+            a.push(format!("{dep}={}", rlib.display()));
+            if let Some(dir) = rlib.parent() {
+                a.push("-L".into());
+                a.push(format!("dependency={}", dir.display()));
+            }
+        }
+        a.push(src.to_string_lossy().into_owned());
+        a.push("-o".into());
+        a.push(out.to_string_lossy().into_owned());
+        let code = run_cmd(Path::new("rustdoc"), &a, &manifest.root)
+            .map_err(|_| "cola doc: brak rustdoc w PATH (cola doctor pokaże toolchain)".to_string())?;
+        if code != 0 {
+            return Err(format!("cola doc: rustdoc dla {name} zakończył się kodem {code}"));
+        }
+    }
+    Ok((manifest.name.clone(), manifest.version.clone(),
+        manifest.deps.iter().map(|d| d.name.clone()).collect()))
+}
+
+fn open_in_browser(path: &Path) {
+    let opener = if cfg!(target_os = "macos") { "open" }
+        else if cfg!(target_os = "windows") { "cmd" } else { "xdg-open" };
+    let mut cmd = Command::new(opener);
+    if cfg!(target_os = "windows") { cmd.args(["/C", "start", ""]); }
+    let _ = cmd.arg(path).spawn();
+}
+
+/// Główne wejście natywnego buildera: build|check|test|run|clean|doc|fmt|clippy|doctor.
+pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, String> {
+    let opts = parse_options(args);
+    if cmd == "doctor" {
+        return doctor_command(root, args);
+    }
+    let manifest = load_manifest(root)?;
+    // Workspace: build/check/test/clean/doc/fmt/clippy na członkach
+    // (w kolejności zależności); -p wybiera jednego, --exclude pomija.
+    // Pakiet główny (jeśli ma lib/bin) idzie na końcu jak członek.
+    if !manifest.workspace_members.is_empty()
+        && matches!(cmd, "build" | "check" | "test" | "clean" | "doc" | "fmt" | "clippy") {
+        return workspace_command(root, &manifest, cmd, args, &opts);
+    }
     if opts.compat_cargo {
         fs::write(root.join("Cargo.toml"), generate_cargo_toml(&manifest))
             .map_err(|e| e.to_string())?;
@@ -590,22 +1366,13 @@ pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, St
         }
         "doc" => {
             let out = root.join("target/cola/doc");
-            fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-            let src = manifest
-                .lib_path
-                .clone()
-                .or_else(|| manifest.bins.first().map(|(_, p)| p.clone()))
-                .ok_or("cola doc: brak lib/bin")?;
-            run_cmd(
-                Path::new("rustdoc"),
-                &[
-                    "--edition".into(), manifest.edition.clone(),
-                    "--crate-name".into(), manifest.name.replace('-', "_"),
-                    src.to_string_lossy().into_owned(),
-                    "-o".into(), out.to_string_lossy().into_owned(),
-                ],
-                root,
-            )
+            let entry = doc_one(&manifest, &opts, &out)?;
+            fs::write(out.join("index.html"), doc_index_html(&[entry]))
+                .map_err(|e| e.to_string())?;
+            let index = out.join("index.html");
+            println!("cola doc: {}", index.display());
+            if opts.doc_open { open_in_browser(&index); }
+            Ok(0)
         }
         "check" => {
             // rustc --emit=metadata na lib/bin, bez linkowania.
@@ -765,5 +1532,108 @@ mod tests {
         let code = native_command(&dir, "build", &["--compat-cargo".into()]).unwrap();
         assert_eq!(code, -1);
         assert!(dir.join("Cargo.toml").is_file());
+    }
+    #[test]
+    fn semver_req_caret_tilde_ranges_wildcard() {
+        let avail: Vec<String> = ["0.1.0", "0.2.0", "1.2.0", "1.2.9", "1.3.0", "2.0.0", "2.1.0-beta.1"]
+            .iter().map(|s| s.to_string()).collect();
+        let r = |req: &str| resolve_version(req, &avail).unwrap();
+        assert_eq!(r("1.2.0").as_deref(), Some("1.2.0")); // gołe x.y.z = dokładna
+        assert_eq!(r("^1.2").as_deref(), Some("1.3.0"));
+        assert_eq!(r("1.2").as_deref(), Some("1.3.0")); // gołe częściowe = caret
+        assert_eq!(r("~1.2.0").as_deref(), Some("1.2.9"));
+        assert_eq!(r(">=1.2,<1.3").as_deref(), Some("1.2.9"));
+        assert_eq!(r("1.x").as_deref(), Some("1.3.0"));
+        assert_eq!(r("^0.1").as_deref(), Some("0.1.0")); // caret 0.x trzyma minor
+        assert_eq!(r("*").as_deref(), Some("2.0.0")); // bez prerelease
+        assert_eq!(r("latest").as_deref(), Some("2.0.0"));
+        assert_eq!(r(">=2.1.0-beta.1").as_deref(), Some("2.1.0-beta.1"));
+        assert_eq!(r("^3"), None);
+        assert!(VersionReq::parse("^^1").is_err());
+        assert!(SemVer::parse("1.0.0").unwrap() > SemVer::parse("1.0.0-rc.1").unwrap());
+    }
+
+    #[test]
+    fn swapsrv_versions_parse_metadata_json() {
+        let json = r#"{"name":"modul","versions":[{"version":"0.1.0","file":"a.rlib"},{"version":"1.2.0","file":"b.rlib"}]}"#;
+        assert_eq!(parse_swapsrv_versions(json), ["0.1.0", "1.2.0"]);
+        assert!(parse_swapsrv_versions("{}").is_empty());
+    }
+
+    #[test]
+    fn workspace_build_order_package_and_doc() {
+        let base = tempdir("workspace");
+        for (dir, name, extra) in [
+            ("pomoc", "pomoc", ""),
+            ("app", "app", "dependencies { pomoc = \"workspace:pomoc@^0.1\" }\n"),
+        ] {
+            fs::create_dir_all(base.join(dir).join("src")).unwrap();
+            fs::write(base.join(dir).join("Cola.rdza"), format!(
+                "package {{\n name = \"{name}\"\n version = \"0.1.0\"\n edition = \"2021\"\n}}\n{extra}")).unwrap();
+        }
+        fs::write(base.join("pomoc/src/lib.rs"), "/// Pomoc.\npub fn odpowiedz() -> i32 { 42 }\n").unwrap();
+        fs::write(base.join("app/src/main.rs"),
+            "fn main() { println!(\"{}\", pomoc::odpowiedz()); }\n").unwrap();
+        fs::write(base.join("Cola.rdza"),
+            "workspace {\n members = [\"app\", \"pomoc\"]\n}\n").unwrap();
+        assert!(is_workspace(&base) && is_native_project(&base));
+        let members = load_workspace(&base).unwrap();
+        let order = workspace_build_order(&members).unwrap();
+        assert_eq!(members[order[0]].name, "pomoc"); // zależność pierwsza
+        assert_eq!(native_command(&base, "build", &[]).unwrap(), 0);
+        assert!(base.join("app/target/cola/debug/app").is_file());
+        assert!(base.join("cola.lock.rdza").is_file());
+        // -p wybiera jednego członka; zły członek = błąd z listą.
+        assert_eq!(native_command(&base, "build", &["-p".into(), "pomoc".into()]).unwrap(), 0);
+        assert!(native_command(&base, "build", &["-p".into(), "nie-ma".into()]).is_err());
+        // doc workspace: indeks + strony członków (gdy rustdoc jest).
+        if probe_tool(Path::new("rustdoc"), "--version").is_some() {
+            assert_eq!(native_command(&base, "doc", &["--no-deps".into()]).unwrap(), 0);
+            let index = fs::read_to_string(base.join("target/cola/doc/index.html")).unwrap();
+            assert!(index.contains("pomoc") && index.contains("app"));
+            assert!(base.join("target/cola/doc/pomoc/index.html").is_file());
+        }
+        assert_eq!(native_command(&base, "clean", &[]).unwrap(), 0);
+        assert!(!base.join("app/target/cola").exists());
+    }
+
+    #[test]
+    fn doctor_format_and_checks() {
+        let (text, code) = format_doctor(&[
+            DoctorCheck { level: CheckLevel::Ok, label: "rustc".into(), detail: "rustc 1.85".into() },
+            DoctorCheck { level: CheckLevel::Warn, label: "make".into(), detail: "brak".into() },
+        ]);
+        assert_eq!(code, 0);
+        assert!(text.contains("[ok]") && text.contains("1 ok, 1 warn, 0 fail"));
+        let (_, code) = format_doctor(&[DoctorCheck {
+            level: CheckLevel::Fail, label: "rustc".into(), detail: "brak".into() }]);
+        assert_eq!(code, 1);
+        // Prawdziwe sprawdzenie: rustc jest (testy nim kompilują).
+        let checks = doctor_checks(&tempdir("doctor"), true);
+        assert!(checks.iter().any(|c| c.label == "rustc" && c.level == CheckLevel::Ok));
+        assert!(checks.iter().any(|c| c.label == "SWAPSRV"));
+    }
+
+    #[test]
+    fn doc_index_escapes_and_links() {
+        let html = doc_index_html(&[("a<b".into(), "0.1.0".into(), vec!["pomoc".into()])]);
+        assert!(html.contains("a&lt;b") && html.contains("a<b/index.html") == false);
+        assert!(html.contains("pomoc"));
+    }
+
+    #[test]
+    fn offline_swapsrv_resolves_from_cache() {
+        let base = tempdir("offline");
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("target/cola/deps/modul-1.2.0")).unwrap();
+        fs::create_dir_all(base.join("target/cola/deps/modul-1.5.0")).unwrap();
+        fs::write(base.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(base.join("Cola.rdza"),
+            "package {\n name = \"app\"\n version = \"0.1.0\"\n edition = \"2021\"\n}\n").unwrap();
+        let m = load_manifest(&base).unwrap();
+        let opts = BuildOptions { offline: true, ..Default::default() };
+        assert_eq!(resolve_swapsrv(&m, &opts, "modul", "^1.2").unwrap(), "1.5.0");
+        assert!(resolve_swapsrv(&m, &opts, "modul", "^2").is_err());
+        assert!(resolve_swapsrv(&m, &opts, "../etc", "*").is_err());
     }
 }

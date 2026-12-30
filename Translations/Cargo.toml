@@ -1,6 +1,6 @@
 [package]
 name = "translations"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Translations: bidirectional code translators between Rust, Python, Kotlin, JavaScript, C, C++ and Ruby"
 license = "MIT"

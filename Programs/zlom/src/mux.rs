@@ -10,15 +10,25 @@
 //! attach odtwarza widok z siatek paneli.
 //!
 //! Prefix: Ctrl-B, potem: % podział pionowy, " poziomy, o następny
-//! panel, c nowy panel, x zamknij panel, d detach, Ctrl-B dosłownie.
+//! panel, x zamknij panel, d detach, Ctrl-B dosłownie.
+//! Okna (jak tmux): c nowe okno, n/p następne/poprzednie okno,
+//! 0-9 wybór okna, , zmiana nazwy okna, & zamknij okno.
+//! Scrollback: Ctrl-B [ wchodzi w tryb kopiowania/przewijania
+//! aktywnego panelu (k/j, strzałki, PgUp/PgDn, g/G, q/Esc wyjście;
+//! limit linii: ZLOM_MUX_SCROLLBACK, domyślnie 1000, 0 wyłącza).
+//! Kolory: emulator trzyma atrybuty SGR komórki (fg/bg 16/256/RGB,
+//! bold/dim/italic/underline/reverse) i odtwarza je w klatce.
 //!
 //! Uczciwe limity wobec tmux: emulator terminala jest minimalny
-//! (siatka znaków, kursor, czyszczenie; kolory SGR i ekran
-//! alternatywny są ignorowane, znaki szerokie liczone jako 1),
-//! jeden klient na sesję, brak okien/zakładek i scrollbacku
-//! przewijanego myszą, tylko Linux/Android (PTY /dev/ptmx).
+//! (siatka komórek z SGR, kursor, czyszczenie, scrollback;
+//! ekran alternatywny jest ignorowany, więc programy pełnoekranowe
+//! rysują w głównym buforze i ich wyjście trafia do scrollbacku;
+//! znaki szerokie liczone jako 1, brak myszy i kopiowania zaznaczenia
+//! do schowka — tryb kopiowania tylko przewija), jeden klient
+//! na sesję, okna bez nazw automatycznych z komendy i bez
+//! przesuwania/łączenia okien, tylko Linux/Android (PTY /dev/ptmx).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -30,13 +40,104 @@ use std::time::{Duration, Instant};
 // Siatka terminala (minimalny emulator VT)
 // ---------------------------------------------------------------------------
 
+/// Kolor SGR: indeks palety (0-255, w tym 16 kolorów podstawowych)
+/// albo RGB 24-bit (`38;2;r;g;b`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Color {
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// Atrybuty SGR komórki. `None` = kolor domyślny terminala.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attr {
+    pub fg: Option<Color>,
+    pub bg: Option<Color>,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub reverse: bool,
+}
+
+impl Attr {
+    pub fn is_default(&self) -> bool {
+        *self == Attr::default()
+    }
+
+    /// Sekwencja SGR odtwarzająca atrybuty (od resetu), np. `\x1b[0;1;31m`.
+    pub fn to_sgr(&self) -> String {
+        let mut codes: Vec<String> = vec!["0".to_string()];
+        if self.bold {
+            codes.push("1".into());
+        }
+        if self.dim {
+            codes.push("2".into());
+        }
+        if self.italic {
+            codes.push("3".into());
+        }
+        if self.underline {
+            codes.push("4".into());
+        }
+        if self.reverse {
+            codes.push("7".into());
+        }
+        match self.fg {
+            Some(Color::Indexed(n)) if n < 8 => codes.push(format!("{}", 30 + n)),
+            Some(Color::Indexed(n)) if n < 16 => codes.push(format!("{}", 90 + n - 8)),
+            Some(Color::Indexed(n)) => codes.push(format!("38;5;{n}")),
+            Some(Color::Rgb(r, g, b)) => codes.push(format!("38;2;{r};{g};{b}")),
+            None => {}
+        }
+        match self.bg {
+            Some(Color::Indexed(n)) if n < 8 => codes.push(format!("{}", 40 + n)),
+            Some(Color::Indexed(n)) if n < 16 => codes.push(format!("{}", 100 + n - 8)),
+            Some(Color::Indexed(n)) => codes.push(format!("48;5;{n}")),
+            Some(Color::Rgb(r, g, b)) => codes.push(format!("48;2;{r};{g};{b}")),
+            None => {}
+        }
+        format!("\x1b[{}m", codes.join(";"))
+    }
+}
+
+/// Komórka siatki: znak + atrybuty SGR w chwili zapisu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub attr: Attr,
+}
+
+impl Default for Cell {
+    fn default() -> Cell {
+        Cell { ch: ' ', attr: Attr::default() }
+    }
+}
+
+pub const DEFAULT_SCROLLBACK: usize = 1000;
+pub const MAX_SCROLLBACK: usize = 100_000;
+
+pub fn scrollback_limit() -> usize {
+    std::env::var("ZLOM_MUX_SCROLLBACK")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.min(MAX_SCROLLBACK))
+        .unwrap_or(DEFAULT_SCROLLBACK)
+}
+
 #[derive(Clone)]
 pub struct Grid {
     pub cols: usize,
     pub rows: usize,
-    pub cells: Vec<Vec<char>>,
+    pub cells: Vec<Vec<Cell>>,
     pub cx: usize,
     pub cy: usize,
+    /// Linie, które wyszły górą ekranu (najstarsza pierwsza).
+    pub scrollback: VecDeque<Vec<Cell>>,
+    pub scrollback_cap: usize,
+    /// Ile linii widok jest cofnięty w scrollback (0 = na żywo).
+    pub scroll_offset: usize,
+    cur: Attr,
     pending: Vec<u8>,
     escape: Vec<u8>,
     in_escape: bool,
@@ -44,12 +145,20 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Grid {
+        Grid::with_scrollback(cols, rows, scrollback_limit())
+    }
+
+    pub fn with_scrollback(cols: usize, rows: usize, cap: usize) -> Grid {
         Grid {
             cols: cols.max(1),
             rows: rows.max(1),
-            cells: vec![vec![' '; cols.max(1)]; rows.max(1)],
+            cells: vec![vec![Cell::default(); cols.max(1)]; rows.max(1)],
             cx: 0,
             cy: 0,
+            scrollback: VecDeque::new(),
+            scrollback_cap: cap.min(MAX_SCROLLBACK),
+            scroll_offset: 0,
+            cur: Attr::default(),
             pending: Vec::new(),
             escape: Vec::new(),
             in_escape: false,
@@ -58,8 +167,18 @@ impl Grid {
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.max(1), rows.max(1));
-        let mut cells = vec![vec![' '; cols]; rows];
-        for y in 0..rows.min(self.rows) {
+        // Zwężenie wysokości: nadmiarowe górne linie do scrollbacku,
+        // żeby treść nie znikała przy zmniejszeniu terminala.
+        if rows < self.rows {
+            let excess = self.rows - rows;
+            let drained: Vec<Vec<Cell>> = self.cells.drain(..excess).collect();
+            for row in drained {
+                self.push_scrollback(row);
+            }
+            self.cy = self.cy.saturating_sub(excess);
+        }
+        let mut cells = vec![vec![Cell::default(); cols]; rows];
+        for y in 0..rows.min(self.cells.len()) {
             for x in 0..cols.min(self.cols) {
                 cells[y][x] = self.cells[y][x];
             }
@@ -69,11 +188,29 @@ impl Grid {
         self.rows = rows;
         self.cx = self.cx.min(cols - 1);
         self.cy = self.cy.min(rows - 1);
+        self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
+    }
+
+    fn push_scrollback(&mut self, row: Vec<Cell>) {
+        if self.scrollback_cap == 0 {
+            return;
+        }
+        self.scrollback.push_back(row);
+        while self.scrollback.len() > self.scrollback_cap {
+            self.scrollback.pop_front();
+        }
     }
 
     fn scroll_up(&mut self) {
-        self.cells.remove(0);
-        self.cells.push(vec![' '; self.cols]);
+        let top = self.cells.remove(0);
+        self.push_scrollback(top);
+        // Widok cofnięty w historię trzyma się tej samej treści:
+        // nowe linie przesuwają offset, zamiast zrywać widok na żywo.
+        if self.scroll_offset > 0 {
+            self.scroll_offset = (self.scroll_offset + 1).min(self.scrollback.len());
+        }
+        let blank = Cell { ch: ' ', attr: Attr { bg: self.cur.bg, ..Attr::default() } };
+        self.cells.push(vec![blank; self.cols]);
     }
 
     fn newline(&mut self) {
@@ -89,8 +226,102 @@ impl Grid {
         if self.cx >= self.cols {
             self.newline();
         }
-        self.cells[self.cy][self.cx] = c;
+        self.cells[self.cy][self.cx] = Cell { ch: c, attr: self.cur };
         self.cx += 1;
+    }
+
+    /// Przewija widok o `delta` linii (dodatnie = w historię).
+    /// Zwraca nowy offset.
+    pub fn scroll_view(&mut self, delta: isize) -> usize {
+        let max = self.scrollback.len() as isize;
+        let next = (self.scroll_offset as isize + delta).clamp(0, max);
+        self.scroll_offset = next as usize;
+        self.scroll_offset
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_offset = self.scrollback.len();
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+    }
+
+    /// Wiersze widoczne przy bieżącym offsecie: okno z
+    /// scrollback+ekran, zawsze `rows` wierszy (krótsze wiersze
+    /// scrollbacku z innej szerokości dopełniane przy renderze).
+    pub fn view_rows(&self) -> Vec<&Vec<Cell>> {
+        let total = self.scrollback.len() + self.rows;
+        let start = total - self.rows - self.scroll_offset.min(self.scrollback.len());
+        (start..start + self.rows)
+            .map(|i| {
+                if i < self.scrollback.len() {
+                    &self.scrollback[i]
+                } else {
+                    &self.cells[i - self.scrollback.len()]
+                }
+            })
+            .collect()
+    }
+
+    /// Atrybuty SGR: `ESC[...m`. Puste parametry = 0 (reset).
+    fn apply_sgr(&mut self, nums: &[usize]) {
+        let mut i = 0;
+        let codes: &[usize] = if nums.is_empty() { &[0] } else { nums };
+        while i < codes.len() {
+            match codes[i] {
+                0 => self.cur = Attr::default(),
+                1 => self.cur.bold = true,
+                2 => self.cur.dim = true,
+                3 => self.cur.italic = true,
+                4 => self.cur.underline = true,
+                7 => self.cur.reverse = true,
+                22 => {
+                    self.cur.bold = false;
+                    self.cur.dim = false;
+                }
+                23 => self.cur.italic = false,
+                24 => self.cur.underline = false,
+                27 => self.cur.reverse = false,
+                30..=37 => self.cur.fg = Some(Color::Indexed((codes[i] - 30) as u8)),
+                39 => self.cur.fg = None,
+                40..=47 => self.cur.bg = Some(Color::Indexed((codes[i] - 40) as u8)),
+                49 => self.cur.bg = None,
+                90..=97 => self.cur.fg = Some(Color::Indexed((codes[i] - 90 + 8) as u8)),
+                100..=107 => self.cur.bg = Some(Color::Indexed((codes[i] - 100 + 8) as u8)),
+                38 | 48 => {
+                    let is_fg = codes[i] == 38;
+                    let color = match codes.get(i + 1) {
+                        Some(5) => codes.get(i + 2).map(|n| {
+                            i += 2;
+                            Color::Indexed((*n).min(255) as u8)
+                        }),
+                        Some(2) => match (codes.get(i + 2), codes.get(i + 3), codes.get(i + 4)) {
+                            (Some(r), Some(g), Some(b)) => {
+                                let rgb = Color::Rgb(
+                                    (*r).min(255) as u8,
+                                    (*g).min(255) as u8,
+                                    (*b).min(255) as u8,
+                                );
+                                i += 4;
+                                Some(rgb)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(color) = color {
+                        if is_fg {
+                            self.cur.fg = Some(color);
+                        } else {
+                            self.cur.bg = Some(color);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     /// Karmi emulator bajtami z PTY.
@@ -186,10 +417,11 @@ impl Grid {
             return;
         }
         let final_byte = *escape.last().unwrap();
+        // ':' jak ';' — forma SGR 38:5:n / 38:2:r:g:b też działa.
         let params: String = escape[1..escape.len() - 1]
             .iter()
-            .filter(|b| b.is_ascii_digit() || **b == b';')
-            .map(|b| *b as char)
+            .filter(|b| b.is_ascii_digit() || **b == b';' || **b == b':')
+            .map(|b| if *b == b':' { ';' } else { *b as char })
             .collect();
         let nums: Vec<usize> = params
             .split(';')
@@ -214,28 +446,36 @@ impl Grid {
                 self.cy = nums.first().copied().unwrap_or(1).saturating_sub(1).min(self.rows - 1);
                 self.cx = nums.get(1).copied().unwrap_or(1).saturating_sub(1).min(self.cols - 1);
             }
+            b'm' => self.apply_sgr(&nums),
             b'J' => {
                 let mode = nums.first().copied().unwrap_or(0);
-                if mode == 2 || mode == 3 {
-                    self.cells = vec![vec![' '; self.cols]; self.rows];
+                let blank = Cell { ch: ' ', attr: Attr { bg: self.cur.bg, ..Attr::default() } };
+                if mode == 2 {
+                    self.cells = vec![vec![blank; self.cols]; self.rows];
+                } else if mode == 3 {
+                    // ED 3: czyszczenie też scrollbacku (jak xterm).
+                    self.cells = vec![vec![blank; self.cols]; self.rows];
+                    self.scrollback.clear();
+                    self.scroll_offset = 0;
                 } else if mode == 0 {
                     for x in self.cx..self.cols {
-                        self.cells[self.cy][x] = ' ';
+                        self.cells[self.cy][x] = blank;
                     }
                     for y in self.cy + 1..self.rows {
-                        self.cells[y] = vec![' '; self.cols];
+                        self.cells[y] = vec![blank; self.cols];
                     }
                 }
             }
             b'K' => {
                 let mode = nums.first().copied().unwrap_or(0);
+                let blank = Cell { ch: ' ', attr: Attr { bg: self.cur.bg, ..Attr::default() } };
                 let (from, to) = match mode {
                     1 => (0, self.cx + 1),
                     2 => (0, self.cols),
                     _ => (self.cx, self.cols),
                 };
                 for x in from..to.min(self.cols) {
-                    self.cells[self.cy][x] = ' ';
+                    self.cells[self.cy][x] = blank;
                 }
             }
             _ => {}
@@ -246,9 +486,42 @@ impl Grid {
     pub fn line(&self, y: usize) -> String {
         self.cells
             .get(y)
-            .map(|row| row.iter().collect::<String>().trim_end().to_string())
+            .map(|row| row.iter().map(|c| c.ch).collect::<String>().trim_end().to_string())
             .unwrap_or_default()
     }
+
+    /// Tekst wiersza widoku (z uwzględnieniem scroll_offset).
+    #[allow(dead_code)]
+    pub fn view_line(&self, y: usize) -> String {
+        self.view_rows()
+            .get(y)
+            .map(|row| row.iter().map(|c| c.ch).collect::<String>().trim_end().to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// Renderuje wiersz komórek do tekstu z sekwencjami SGR: sekwencja
+/// tylko przy zmianie atrybutów, reset na końcu, gdy trzeba.
+/// Końcowe puste komórki o domyślnych atrybutach są przycinane
+/// (puste z tłem zostają — kolorowe tło ma być widoczne).
+pub fn render_row(cells: &[Cell]) -> String {
+    let mut end = cells.len();
+    while end > 0 && cells[end - 1].ch == ' ' && cells[end - 1].attr.is_default() {
+        end -= 1;
+    }
+    let mut out = String::new();
+    let mut cur = Attr::default();
+    for cell in &cells[..end] {
+        if cell.attr != cur {
+            out.push_str(&cell.attr.to_sgr());
+            cur = cell.attr;
+        }
+        out.push(cell.ch);
+    }
+    if !cur.is_default() {
+        out.push_str("\x1b[0m");
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -619,7 +892,7 @@ fn attach(name: &str) -> i32 {
             break 0;
         }
     };
-    print!("\x1b[?1049l");
+    print!("\x1b[?25h\x1b[0m\x1b[?1049l");
     let _ = std::io::stdout().flush();
     println!("[mux: odłączono od sesji {name}; mux attach {name} wraca]");
     result
@@ -637,9 +910,24 @@ fn terminal_height() -> Option<usize> {
     }
 }
 
+/// Pyta daemona o listę okien sesji (protokół: WINDOWS -> linie).
+fn query_windows(name: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(socket_path(name)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    stream.write_all(b"WINDOWS\n").map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    stream
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.is_empty() {
+        return Err("daemon nie zwrócił okien".to_string());
+    }
+    Ok(text)
+}
+
 /// CLI `zlom mux ...` i builtin `mux ...`.
 pub fn run_cli(args: &[String]) -> i32 {
-    let usage = "użycie: mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux detach | mux kill <nazwa>\n  w sesji: Ctrl-B % pionowy, Ctrl-B \" poziomy, Ctrl-B o następny, Ctrl-B c nowy, Ctrl-B x zamknij, Ctrl-B d detach";
+    let usage = "użycie: mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux windows <nazwa> | mux detach | mux kill <nazwa>\n  w sesji: Ctrl-B % pionowy, Ctrl-B \" poziomy, Ctrl-B o następny panel, Ctrl-B x zamknij panel, Ctrl-B d detach\n  okna: Ctrl-B c nowe, n/p następne/poprzednie, 0-9 wybór, , nazwa, & zamknij okno, l poprzednie\n  scrollback: Ctrl-B [ tryb kopiowania (k/j, PgUp/PgDn, g/G, q wyjście), limit ZLOM_MUX_SCROLLBACK";
     match args.first().map(|s| s.as_str()) {
         Some("new") => {
             let Some(name) = args.get(1) else {
@@ -693,6 +981,22 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             0
         }
+        Some("windows") | Some("w") => match args.get(1) {
+            Some(name) => match query_windows(name) {
+                Ok(text) => {
+                    print!("{text}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("zlom mux: sesja {name}: {e}");
+                    1
+                }
+            },
+            None => {
+                eprintln!("{usage}");
+                2
+            }
+        },
         Some("detach") | Some("d") => {
             println!("mux: detach działa w sesji: Ctrl-B d");
             0
@@ -728,29 +1032,66 @@ pub fn run_cli(args: &[String]) -> i32 {
 // Daemon sesji
 // ---------------------------------------------------------------------------
 
+/// Okno multipleksera (jak tmux): własny układ paneli i aktywny
+/// panel; panele wszystkich okien żyją w `Session::panes`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Window {
+    pub name: String,
+    pub layout: Option<Layout>,
+    pub active: usize,
+}
+
+impl Window {
+    pub fn leaves(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(layout) = &self.layout {
+            layout.leaves(&mut out);
+        }
+        out
+    }
+}
+
+/// Następny indeks okna przy kroku +/-1 (zawijanie jak tmux n/p).
+pub fn window_step(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (current as isize + delta).rem_euclid(len as isize) as usize
+}
+
 struct Session {
     name: String,
     panes: HashMap<usize, Pane>,
-    layout: Option<Layout>,
-    active: usize,
+    windows: Vec<Window>,
+    active_window: usize,
+    last_window: usize,
     next_id: usize,
     cols: usize,
     rows: usize,
     prefix_pending: bool,
+    /// Tryb kopiowania/przewijania aktywnego panelu (Ctrl-B [).
+    copy_mode: bool,
+    /// Sekwencja ESC zbierana w trybie kopiowania (strzałki/PgUp).
+    copy_esc: Vec<u8>,
+    /// Bufor zmiany nazwy okna (Ctrl-B ,), None = tryb wyłączony.
+    rename: Option<Vec<u8>>,
     dirty: bool,
 }
 
 impl Session {
+    fn window(&self) -> Option<&Window> {
+        self.windows.get(self.active_window)
+    }
+
+    fn active_pane(&self) -> Option<usize> {
+        self.window().map(|w| w.active)
+    }
+
     fn rects(&self) -> HashMap<usize, Rect> {
         let mut out = HashMap::new();
-        if let Some(layout) = &self.layout {
+        if let Some(layout) = self.window().and_then(|w| w.layout.as_ref()) {
             layout.rects(
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: self.cols,
-                    h: self.rows.saturating_sub(1),
-                },
+                Rect { x: 0, y: 0, w: self.cols, h: self.rows.saturating_sub(1) },
                 &mut out,
             );
         }
@@ -758,7 +1099,16 @@ impl Session {
     }
 
     fn resize_panes(&mut self) {
-        for (id, rect) in self.rects() {
+        // Panele wszystkich okien dostają rozmiar swojego układu,
+        // żeby po przełączeniu okna proces miał poprawny winsize.
+        let area = Rect { x: 0, y: 0, w: self.cols, h: self.rows.saturating_sub(1) };
+        let mut all = HashMap::new();
+        for window in &self.windows {
+            if let Some(layout) = &window.layout {
+                layout.rects(area, &mut all);
+            }
+        }
+        for (id, rect) in all {
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.grid.resize(rect.w, rect.h);
                 set_winsize(pane.master.as_raw_fd(), rect.w, rect.h);
@@ -767,27 +1117,68 @@ impl Session {
         self.dirty = true;
     }
 
-    fn add_pane(&mut self, vertical: bool) {
-        let cwd = self
-            .panes
-            .get(&self.active)
-            .map(|p| p.cwd.clone())
-            .unwrap_or_else(|| PathBuf::from("."));
+    fn spawn(&mut self, cwd: &Path) -> Option<usize> {
         let id = self.next_id;
-        self.next_id += 1;
-        match spawn_pane(&cwd, self.cols, self.rows.saturating_sub(1), &self.name) {
+        match spawn_pane(cwd, self.cols, self.rows.saturating_sub(1), &self.name) {
             Ok(pane) => {
+                self.next_id += 1;
                 self.panes.insert(id, pane);
-                match &mut self.layout {
-                    Some(layout) => {
-                        layout.split(self.active, id, vertical);
-                    }
-                    None => self.layout = Some(Layout::Leaf(id)),
-                }
-                self.active = id;
-                self.resize_panes();
+                Some(id)
             }
-            Err(e) => eprintln!("mux daemon: {e}"),
+            Err(e) => {
+                eprintln!("mux daemon: {e}");
+                None
+            }
+        }
+    }
+
+    fn active_cwd(&self) -> PathBuf {
+        self.active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map(|p| p.cwd.clone())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Podział aktywnego panelu bieżącego okna (Ctrl-B % / ").
+    fn add_pane(&mut self, vertical: bool) {
+        if self.windows.is_empty() {
+            self.new_window(None);
+            return;
+        }
+        let cwd = self.active_cwd();
+        let Some(id) = self.spawn(&cwd) else { return };
+        let window = &mut self.windows[self.active_window];
+        match &mut window.layout {
+            Some(layout) => {
+                layout.split(window.active, id, vertical);
+            }
+            None => window.layout = Some(Layout::Leaf(id)),
+        }
+        window.active = id;
+        self.resize_panes();
+    }
+
+    /// Nowe okno z jednym panelem (Ctrl-B c).
+    fn new_window(&mut self, cwd: Option<PathBuf>) {
+        let cwd = cwd.unwrap_or_else(|| self.active_cwd());
+        let Some(id) = self.spawn(&cwd) else { return };
+        self.last_window = self.active_window;
+        self.windows.push(Window {
+            name: "zlom".to_string(),
+            layout: Some(Layout::Leaf(id)),
+            active: id,
+        });
+        self.active_window = self.windows.len() - 1;
+        self.copy_mode = false;
+        self.resize_panes();
+    }
+
+    fn select_window(&mut self, index: usize) {
+        if index < self.windows.len() && index != self.active_window {
+            self.last_window = self.active_window;
+            self.active_window = index;
+            self.copy_mode = false;
+            self.resize_panes();
         }
     }
 
@@ -795,29 +1186,70 @@ impl Session {
         if let Some(pane) = self.panes.remove(&id) {
             crate::sys::kill(pane.child_pid as i32, 1).ok();
         }
-        if let Some(layout) = self.layout.take() {
-            self.layout = layout.remove(id);
-        }
-        if self.active == id {
-            let mut leaves = Vec::new();
-            if let Some(layout) = &self.layout {
-                layout.leaves(&mut leaves);
+        for window in &mut self.windows {
+            if let Some(layout) = window.layout.take() {
+                window.layout = layout.remove(id);
             }
-            self.active = leaves.first().copied().unwrap_or(0);
+            if window.active == id {
+                window.active = window.leaves().first().copied().unwrap_or(0);
+            }
         }
+        // Puste okna znikają; indeksy aktywnego/poprzedniego w zakresie.
+        self.windows.retain(|w| w.layout.is_some());
+        if self.active_window >= self.windows.len() {
+            self.active_window = self.windows.len().saturating_sub(1);
+        }
+        if self.last_window >= self.windows.len() {
+            self.last_window = self.active_window;
+        }
+        self.copy_mode = false;
         self.resize_panes();
+    }
+
+    /// Zamknięcie całego bieżącego okna (Ctrl-B &).
+    fn close_window(&mut self) {
+        let Some(window) = self.window().cloned() else { return };
+        for id in window.leaves() {
+            if let Some(pane) = self.panes.remove(&id) {
+                crate::sys::kill(pane.child_pid as i32, 1).ok();
+            }
+        }
+        self.windows.remove(self.active_window);
+        if self.active_window >= self.windows.len() {
+            self.active_window = self.windows.len().saturating_sub(1);
+        }
+        self.last_window = self.active_window;
+        self.copy_mode = false;
+        self.resize_panes();
+    }
+
+    /// Lista okien do protokołu daemona (`mux windows <sesja>`).
+    fn windows_text(&self) -> String {
+        let mut out = String::new();
+        for (i, window) in self.windows.iter().enumerate() {
+            out.push_str(&format!(
+                "{}: {}{} panele={} aktywny={}\n",
+                i,
+                window.name,
+                if i == self.active_window { "*" } else { "" },
+                window.leaves().len(),
+                window.active
+            ));
+        }
+        out
     }
 
     fn frame(&self) -> String {
         let rects = self.rects();
-        let mut screen = vec![vec![' '; self.cols]; self.rows];
+        let mut screen = vec![vec![Cell::default(); self.cols]; self.rows];
         for (id, rect) in &rects {
             if let Some(pane) = self.panes.get(id) {
-                for y in 0..rect.h {
+                // Widok panelu z uwzględnieniem scrollbacku.
+                for (y, row) in pane.grid.view_rows().iter().enumerate().take(rect.h) {
                     for x in 0..rect.w {
-                        if let Some(c) = pane.grid.cells.get(y).and_then(|row| row.get(x)) {
+                        if let Some(cell) = row.get(x) {
                             if rect.y + y < self.rows && rect.x + x < self.cols {
-                                screen[rect.y + y][rect.x + x] = *c;
+                                screen[rect.y + y][rect.x + x] = *cell;
                             }
                         }
                     }
@@ -826,44 +1258,80 @@ impl Session {
         }
         // Separatory paneli.
         if rects.len() > 1 {
+            let sep = Attr { dim: true, ..Attr::default() };
             for rect in rects.values() {
                 if rect.x > 0 {
                     for y in rect.y..(rect.y + rect.h).min(self.rows) {
-                        screen[y][rect.x - 1] = '│';
+                        screen[y][rect.x - 1] = Cell { ch: '│', attr: sep };
                     }
                 }
                 if rect.y > 0 {
                     for x in rect.x..(rect.x + rect.w).min(self.cols) {
-                        screen[rect.y - 1][x] = '─';
+                        screen[rect.y - 1][x] = Cell { ch: '─', attr: sep };
                     }
                 }
             }
         }
         let mut out = String::from("\x1b[H");
         for y in 0..self.rows.saturating_sub(1) {
-            let line: String = screen[y].iter().collect();
-            out.push_str(&format!("\x1b[{};1H\x1b[K{}", y + 1, line.trim_end()));
+            out.push_str(&format!("\x1b[{};1H{}\x1b[K", y + 1, render_row(&screen[y])));
         }
-        let leaves = {
-            let mut v = Vec::new();
-            if let Some(layout) = &self.layout {
-                layout.leaves(&mut v);
-            }
-            v.len()
+        let windows: Vec<String> = self
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                format!(
+                    "{}:{}{}",
+                    i,
+                    w.name,
+                    if i == self.active_window {
+                        "*"
+                    } else if i == self.last_window && self.windows.len() > 1 {
+                        "-"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect();
+        let active = self.active_pane().unwrap_or(0);
+        let scroll = self
+            .active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map(|p| (p.grid.scroll_offset, p.grid.scrollback.len()))
+            .unwrap_or((0, 0));
+        let status = if let Some(buf) = &self.rename {
+            format!(" nazwa okna: {}_ (Enter=ok, Esc=anuluj) ", String::from_utf8_lossy(buf))
+        } else if self.copy_mode {
+            format!(
+                " mux:{} {} [copy -{}/{}] k/j PgUp/PgDn g/G q=wyjście ",
+                self.name,
+                windows.join(" "),
+                scroll.0,
+                scroll.1
+            )
+        } else {
+            format!(
+                " mux:{} {} panele:{} aktywny:{}  Ctrl-B c okno, n/p, %/\" podział, [ scroll, d detach ",
+                self.name,
+                windows.join(" "),
+                rects.len(),
+                active
+            )
         };
-        let status = format!(
-            " mux:{} panele:{} aktywny:{}  Ctrl-B %/\" podział, o następny, d detach ",
-            self.name, leaves, self.active
-        );
         out.push_str(&format!(
-            "\x1b[{};1H\x1b[7m{}\x1b[0m",
+            "\x1b[{};1H\x1b[7m{}\x1b[0m\x1b[K",
             self.rows,
             status.chars().take(self.cols).collect::<String>()
         ));
-        if let Some(rect) = rects.get(&self.active) {
-            if let Some(pane) = self.panes.get(&self.active) {
+        // Kursor: ukryty w trybie kopiowania / przy cofniętym widoku.
+        if self.copy_mode || scroll.0 > 0 {
+            out.push_str("\x1b[?25l");
+        } else if let Some(id) = self.active_pane() {
+            if let (Some(rect), Some(pane)) = (rects.get(&id), self.panes.get(&id)) {
                 out.push_str(&format!(
-                    "\x1b[{};{}H",
+                    "\x1b[?25h\x1b[{};{}H",
                     rect.y + pane.grid.cy + 1,
                     rect.x + pane.grid.cx + 1
                 ));
@@ -872,42 +1340,218 @@ impl Session {
         out
     }
 
+    fn active_grid(&mut self) -> Option<&mut Grid> {
+        let id = self.active_pane()?;
+        self.panes.get_mut(&id).map(|p| &mut p.grid)
+    }
+
+    /// Bajt w trybie kopiowania: przewijanie, bez wysyłki do panelu.
+    fn copy_byte(&mut self, byte: u8) {
+        let page = self.rows.saturating_sub(2).max(1) as isize;
+        let half = (self.rows.saturating_sub(1) / 2).max(1) as isize;
+        // Sekwencje ESC [ A/B (strzałki) i ESC [ 5~/6~ (PgUp/PgDn).
+        if !self.copy_esc.is_empty() || byte == 0x1b {
+            self.copy_esc.push(byte);
+            let esc = self.copy_esc.clone();
+            let done = match esc.as_slice() {
+                [0x1b] => false,
+                [0x1b, b'['] => false,
+                [0x1b, b'[', b'A'] => {
+                    if let Some(g) = self.active_grid() { g.scroll_view(1); }
+                    true
+                }
+                [0x1b, b'[', b'B'] => {
+                    if let Some(g) = self.active_grid() { g.scroll_view(-1); }
+                    true
+                }
+                [0x1b, b'[', b'5', b'~'] => {
+                    if let Some(g) = self.active_grid() { g.scroll_view(page); }
+                    true
+                }
+                [0x1b, b'[', b'6', b'~'] => {
+                    if let Some(g) = self.active_grid() { g.scroll_view(-page); }
+                    true
+                }
+                [0x1b, b'[', ..] if esc.len() >= 4 => true,
+                [0x1b, _] => {
+                    // Sam Esc (i następny bajt) kończy tryb kopiowania.
+                    self.exit_copy();
+                    true
+                }
+                _ => true,
+            };
+            if done {
+                self.copy_esc.clear();
+            }
+            self.dirty = true;
+            return;
+        }
+        match byte {
+            b'q' => self.exit_copy(),
+            b'k' => {
+                if let Some(g) = self.active_grid() { g.scroll_view(1); }
+            }
+            b'j' => {
+                if let Some(g) = self.active_grid() { g.scroll_view(-1); }
+            }
+            0x15 | b'u' => {
+                if let Some(g) = self.active_grid() { g.scroll_view(half); }
+            }
+            0x04 | b'd' | b' ' => {
+                if let Some(g) = self.active_grid() { g.scroll_view(-half); }
+            }
+            b'b' => {
+                if let Some(g) = self.active_grid() { g.scroll_view(page); }
+            }
+            b'g' => {
+                if let Some(g) = self.active_grid() { g.scroll_to_top(); }
+            }
+            b'G' => {
+                if let Some(g) = self.active_grid() { g.scroll_to_bottom(); }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn exit_copy(&mut self) {
+        self.copy_mode = false;
+        self.copy_esc.clear();
+        if let Some(g) = self.active_grid() {
+            g.scroll_to_bottom();
+        }
+        self.dirty = true;
+    }
+
     /// Bajt od klienta. Zwraca false, gdy klient ma się odłączyć.
     fn client_byte(&mut self, byte: u8) -> bool {
-        if self.prefix_pending {
-            self.prefix_pending = false;
+        if self.rename.is_some() {
             match byte {
-                b'd' => return false,
-                b'%' => self.add_pane(true),
-                b'"' => self.add_pane(false),
-                b'c' => self.add_pane(true),
-                b'x' => self.close_pane(self.active),
-                b'o' => {
-                    let mut leaves = Vec::new();
-                    if let Some(layout) = &self.layout {
-                        layout.leaves(&mut leaves);
-                    }
-                    if let Some(pos) = leaves.iter().position(|id| *id == self.active) {
-                        self.active = leaves[(pos + 1) % leaves.len()];
-                        self.dirty = true;
+                b'\r' | b'\n' => {
+                    let buf = self.rename.take().unwrap_or_default();
+                    let name: String = String::from_utf8_lossy(&buf)
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(32)
+                        .collect();
+                    if !name.is_empty() {
+                        if let Some(window) = self.windows.get_mut(self.active_window) {
+                            window.name = name;
+                        }
                     }
                 }
-                0x02 => self.write_active(&[0x02]),
-                _ => {}
+                0x1b => {
+                    self.rename = None;
+                }
+                0x7f | 0x08 => {
+                    if let Some(buf) = &mut self.rename {
+                        // Usuń ostatni znak UTF-8, nie bajt.
+                        while buf.pop().map(|b| b & 0xc0 == 0x80).unwrap_or(false) {}
+                    }
+                }
+                _ => {
+                    if let Some(buf) = &mut self.rename {
+                        if buf.len() < 96 {
+                            buf.push(byte);
+                        }
+                    }
+                }
             }
+            self.dirty = true;
             return true;
+        }
+        if self.copy_mode {
+            // Prefix w trybie kopiowania też działa (np. Ctrl-B d).
+            if self.prefix_pending {
+                self.prefix_pending = false;
+                if byte == b'd' {
+                    return false;
+                }
+                self.copy_mode = false;
+                return self.prefix_byte(byte);
+            }
+            if byte == 0x02 {
+                self.prefix_pending = true;
+                return true;
+            }
+            self.copy_byte(byte);
+            return true;
+        }
+        if self.prefix_pending {
+            self.prefix_pending = false;
+            return self.prefix_byte(byte);
         }
         if byte == 0x02 {
             self.prefix_pending = true;
             return true;
         }
+        // Pisanie wraca widokiem na żywo (jak tmux po wyjściu z copy).
+        if let Some(g) = self.active_grid() {
+            if g.scroll_offset > 0 {
+                g.scroll_to_bottom();
+                self.dirty = true;
+            }
+        }
         self.write_active(&[byte]);
         true
     }
 
+    fn prefix_byte(&mut self, byte: u8) -> bool {
+        match byte {
+            b'd' => return false,
+            b'%' => self.add_pane(true),
+            b'"' => self.add_pane(false),
+            b'c' => self.new_window(None),
+            b'x' => {
+                if let Some(id) = self.active_pane() {
+                    self.close_pane(id);
+                }
+            }
+            b'&' => self.close_window(),
+            b'n' => {
+                let next = window_step(self.active_window, self.windows.len(), 1);
+                self.select_window(next);
+            }
+            b'p' => {
+                let prev = window_step(self.active_window, self.windows.len(), -1);
+                self.select_window(prev);
+            }
+            b'l' => {
+                let last = self.last_window;
+                self.select_window(last);
+            }
+            b'0'..=b'9' => self.select_window((byte - b'0') as usize),
+            b',' => {
+                let name = self.window().map(|w| w.name.clone()).unwrap_or_default();
+                self.rename = Some(name.into_bytes());
+                self.dirty = true;
+            }
+            b'[' => {
+                self.copy_mode = true;
+                self.copy_esc.clear();
+                self.dirty = true;
+            }
+            b'o' => {
+                if let Some(window) = self.windows.get_mut(self.active_window) {
+                    let leaves = window.leaves();
+                    if let Some(pos) = leaves.iter().position(|id| *id == window.active) {
+                        window.active = leaves[(pos + 1) % leaves.len()];
+                        self.dirty = true;
+                    }
+                }
+            }
+            0x02 => self.write_active(&[0x02]),
+            _ => {}
+        }
+        true
+    }
+
     fn write_active(&mut self, bytes: &[u8]) {
-        if let Some(pane) = self.panes.get_mut(&self.active) {
-            let _ = pane.master.write_all(bytes);
+        if let Some(id) = self.active_pane() {
+            if let Some(pane) = self.panes.get_mut(&id) {
+                let _ = pane.master.write_all(bytes);
+            }
         }
     }
 }
@@ -937,15 +1581,19 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
     let mut session = Session {
         name: name.to_string(),
         panes: HashMap::new(),
-        layout: None,
-        active: 0,
+        windows: Vec::new(),
+        active_window: 0,
+        last_window: 0,
         next_id: 0,
         cols: 80,
         rows: 24,
         prefix_pending: false,
+        copy_mode: false,
+        copy_esc: Vec::new(),
+        rename: None,
         dirty: true,
     };
-    session.add_pane(true);
+    session.new_window(Some(cwd.to_path_buf()));
     let mut client: Option<UnixStream> = None;
     let mut client_buf: Vec<u8> = Vec::new();
     loop {
@@ -990,6 +1638,9 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
                 match parts.first().copied() {
                     Some("PING") => {
                         let _ = stream.write_all(b"PONG\n");
+                    }
+                    Some("WINDOWS") => {
+                        let _ = stream.write_all(session.windows_text().as_bytes());
                     }
                     Some("KILL") => {
                         let _ = stream.write_all(b"BYE\n");
@@ -1119,6 +1770,146 @@ mod tests {
         layout.leaves(&mut leaves);
         assert_eq!(leaves, vec![0, 2]);
         assert!(Layout::Leaf(0).remove(0).is_none());
+    }
+
+    #[test]
+    fn sgr_colors_and_attrs() {
+        let mut grid = Grid::new(20, 2);
+        grid.feed(b"\x1b[1;31mR\x1b[0mN\x1b[38;5;196mX\x1b[48;2;1;2;3mY\x1b[39;49mZ");
+        assert_eq!(grid.line(0), "RNXYZ");
+        assert!(grid.cells[0][0].attr.bold);
+        assert_eq!(grid.cells[0][0].attr.fg, Some(Color::Indexed(1)));
+        assert_eq!(grid.cells[0][1].attr, Attr::default());
+        assert_eq!(grid.cells[0][2].attr.fg, Some(Color::Indexed(196)));
+        assert_eq!(grid.cells[0][3].attr.bg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(grid.cells[0][4].attr.fg, None);
+        assert_eq!(grid.cells[0][4].attr.bg, None);
+        // Jasne kolory, podkreślenie i jego wyłączenie, forma z ':'.
+        grid.feed(b"\r\n\x1b[4;92;103mA\x1b[24mB\x1b[38:5:200mC");
+        assert!(grid.cells[1][0].attr.underline);
+        assert_eq!(grid.cells[1][0].attr.fg, Some(Color::Indexed(10)));
+        assert_eq!(grid.cells[1][0].attr.bg, Some(Color::Indexed(11)));
+        assert!(!grid.cells[1][1].attr.underline);
+        assert_eq!(grid.cells[1][2].attr.fg, Some(Color::Indexed(200)));
+        // Render odtwarza SGR i resetuje na końcu wiersza.
+        let rendered = render_row(&grid.cells[0]);
+        assert!(rendered.contains("\x1b[0;1;31mR"), "{rendered:?}");
+        assert!(rendered.contains("38;5;196"), "{rendered:?}");
+        assert!(rendered.contains("48;2;1;2;3"), "{rendered:?}");
+    }
+
+    #[test]
+    fn scrollback_cap_view_and_clear() {
+        let mut grid = Grid::with_scrollback(5, 2, 3);
+        grid.feed(b"a\nb\nc\nd\ne");
+        // Ekran: d,e; scrollback trzyma ostatnie 3 (a,b,c).
+        assert_eq!(grid.line(0), "d");
+        assert_eq!(grid.scrollback.len(), 3);
+        assert_eq!(grid.view_line(0), "d");
+        assert_eq!(grid.scroll_view(2), 2);
+        assert_eq!(grid.view_line(0), "b");
+        assert_eq!(grid.view_line(1), "c");
+        assert_eq!(grid.scroll_view(99), 3);
+        assert_eq!(grid.view_line(0), "a");
+        // Nowe wyjście przy cofniętym widoku nie zrywa widoku.
+        grid.feed(b"\nf");
+        assert_eq!(grid.view_line(0), "b");
+        grid.scroll_to_bottom();
+        assert_eq!(grid.view_line(0), "e");
+        assert_eq!(grid.view_line(1), "f");
+        // ED 3 czyści też scrollback.
+        grid.feed(b"\x1b[3J");
+        assert!(grid.scrollback.is_empty());
+        assert_eq!(grid.scroll_offset, 0);
+        // Cap 0 = scrollback wyłączony.
+        let mut grid = Grid::with_scrollback(5, 1, 0);
+        grid.feed(b"a\nb\nc");
+        assert!(grid.scrollback.is_empty());
+        assert_eq!(grid.line(0), "c");
+    }
+
+    fn test_session() -> Session {
+        let mut panes = HashMap::new();
+        for id in 0..2 {
+            let mut grid = Grid::with_scrollback(10, 3, 100);
+            grid.feed(b"l1\nl2\nl3\nl4\nl5");
+            panes.insert(
+                id,
+                Pane {
+                    master: std::fs::File::open("/dev/null").unwrap(),
+                    child_pid: 0,
+                    grid,
+                    cwd: PathBuf::from("."),
+                },
+            );
+        }
+        Session {
+            name: "test".into(),
+            panes,
+            windows: vec![
+                Window { name: "jeden".into(), layout: Some(Layout::Leaf(0)), active: 0 },
+                Window { name: "dwa".into(), layout: Some(Layout::Leaf(1)), active: 1 },
+            ],
+            active_window: 0,
+            last_window: 0,
+            next_id: 2,
+            cols: 40,
+            rows: 10,
+            prefix_pending: false,
+            copy_mode: false,
+            copy_esc: Vec::new(),
+            rename: None,
+            dirty: false,
+        }
+    }
+
+    #[test]
+    fn windows_switch_rename_copy_mode() {
+        assert_eq!(window_step(0, 3, -1), 2);
+        assert_eq!(window_step(2, 3, 1), 0);
+        assert_eq!(window_step(0, 0, 1), 0);
+        let mut session = test_session();
+        let feed = |s: &mut Session, bytes: &[u8]| {
+            for b in bytes {
+                assert!(s.client_byte(*b));
+            }
+        };
+        feed(&mut session, b"\x02n");
+        assert_eq!(session.active_window, 1);
+        feed(&mut session, b"\x02n");
+        assert_eq!(session.active_window, 0);
+        feed(&mut session, b"\x02p");
+        assert_eq!(session.active_window, 1);
+        feed(&mut session, b"\x020");
+        assert_eq!(session.active_window, 0);
+        feed(&mut session, b"\x02l");
+        assert_eq!(session.active_window, 1);
+        // Zmiana nazwy okna: Ctrl-B , kasuj, wpisz, Enter.
+        feed(&mut session, b"\x02,");
+        feed(&mut session, &[0x7f, 0x7f, 0x7f]);
+        feed(&mut session, b"logi\r");
+        assert_eq!(session.windows[1].name, "logi");
+        assert!(session.windows_text().contains("1: logi*"));
+        // Tryb kopiowania: przewijanie bez wysyłki do panelu.
+        feed(&mut session, b"\x02[");
+        assert!(session.copy_mode);
+        feed(&mut session, b"kk");
+        assert_eq!(session.panes[&1].grid.scroll_offset, 2);
+        feed(&mut session, b"\x1b[A");
+        // Offset ograniczony długością scrollbacku (2 linie).
+        assert_eq!(session.panes[&1].grid.scroll_offset, 2);
+        feed(&mut session, b"g");
+        assert_eq!(
+            session.panes[&1].grid.scroll_offset,
+            session.panes[&1].grid.scrollback.len()
+        );
+        feed(&mut session, b"q");
+        assert!(!session.copy_mode);
+        assert_eq!(session.panes[&1].grid.scroll_offset, 0);
+        // Klatka pokazuje okna i kolory statusu.
+        let frame = session.frame();
+        assert!(frame.contains("0:jeden"), "{frame:?}");
+        assert!(frame.contains("1:logi*"), "{frame:?}");
     }
 
     #[test]
