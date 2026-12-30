@@ -122,7 +122,7 @@ on its own. Full isolation requires `sandbox = "full"`.
 
 ## Native plugins (.so)
 
-`kind = "native"` loads a library with dlopen into the shell process.
+`kind = "native"` loads a library with dlopen in a separate helper process (`zlom plugin-native-helper`), with CPU/RAM/time limits and, under `sandbox = "full"`, bubblewrap (network only with `network = true`).
 Symbols:
 
     const char *zlom_plugin_api(void);            // e.g. "2.0"
@@ -130,10 +130,17 @@ Symbols:
                         char *out, size_t cap);   // status, text in out
 
 This is code inside the host process: **no isolation and no permission
-enforcement**. Explicit trust is required: `native_trust = true` in the
-manifest AND the `--trust-native` flag on `plugin run`, plus
-`sandbox = "off"` in the manifest. Example:
-`examples/plugins/witaj-native/`.
+enforcement**. Explicit trust is required: `native_trust = true` in the manifest AND the `--trust-native` flag on `plugin run`. In-process loading only via `--trust-native-inprocess` with `sandbox = "off"` (no isolation or permission enforcement). Example: `examples/plugins/witaj-native/`.
+
+## Package signing and integrity
+
+    plugin sign <dir> [--key key-file]
+    plugin verify <dir|name> [--key key-file]
+    plugin install <dir> [--key key-file] [--require-signature]
+
+`plugin sign` writes `plugin.integrity.rdza`: SHA-256 of every package file and, with a key (`--key` or `ZLOM_PLUGIN_SIGN_KEY`), an HMAC-SHA256 signature. Install verifies integrity before copying: a changed, missing or extra file, a symlink or a bad signature rejects the package; a signed package without a key is rejected too. The same applies to SWAPSRV registry installs.
+
+Per-plugin limits: a `limits { cpu_secs, memory_mb, max_output_kb }` manifest block (setrlimit CPU/RAM, timeout, output cap). Network: `permissions.network_hosts` allowlist (e.g. `["example.com", "*.example.org"]`) checked by `host.net.check`; raw sockets are blocked only by `sandbox = "full"`.
 
 ## Registry via SWAPSRV
 

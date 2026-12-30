@@ -2,6 +2,64 @@
 
 ## Unreleased
 
+- ZLOM: dokładniejsze parsowanie i zgodność z bash. `trap` dla
+  wszystkich łapalnych sygnałów + EXIT/ERR (nazwy, SIG-prefiks,
+  numery; `trap ''` ignoruje, `trap -` zdejmuje, `trap -p/-l`),
+  reset trapów w podpowłokach jak w bashu (ignorowane zostają,
+  `kill $$` z podpowłoki trafia do rodzica, `kill $BASHPID` tylko
+  do podpowłoki), `wait` przerywany trapem (kod 128+sygnał).
+  Błędy składni z linią i kolumną (tokeny niosą pozycje, segmenty
+  źródła znają swój początek). Deskryptory: `exec {fd}>plik`
+  (przydział fd >= 10), `exec {fd}>&-`, naprawione `exec N<plik` /
+  `read -u N` / `<&N` (plik lądujący na docelowym fd był zamykany),
+  dup z zamkniętego fd to błąd, fd > 255. Do tego `PIPESTATUS`,
+  `$BASHPID`, cichy `shift` za duży (kod 1 bez komunikatu),
+  powiadomienia `[1] pid` tylko interaktywnie, `printf %q` jak bash
+  i korpus zgodności z bash (tests/conformance.rs, 48 skryptów:
+  stdout + kod wyjścia pod obiema powłokami).
+
+- Cross-platform: warstwa abstrakcji `src/os.rs` (home/config:
+  $HOME/~/.zlom unix/Termux/macOS, %USERPROFILE%/%APPDATA%\zlom
+  Windows, ZLOM_HOME nadpisuje; separatory PATH `:`/`;`, sufiks
+  .exe, PATHEXT, flagi możliwości), platformy windows-x86_64,
+  macos-aarch64 i macos-x86_64 w platform.rs (parse/triple/
+  detect; kopia zsynchronizowana z Programs/common, pozostałe
+  kopie rdza/swapsrv/Translations do aktualizacji). Testowane
+  nadal Linux x86_64 i Termux aarch64 (G54); Windows/macOS
+  przygotowane compile-only (cargo check na targety gnu/darwin):
+  macOS ma stałe BSD (sygnały, termios, errno __error, RLIMIT,
+  TIOCGWINSZ, O_NOFOLLOW), Windows degraduje job control/bg,
+  mux, TUI i sandbox limits/full do jasnych błędów, kill działa
+  dla TERM/KILL (TerminateProcess), zadania w tle przez rejestr
+  uchwytów dzieci + WinAPI, edytor czyta linie z promptem.
+  `zlom --platform` pokazuje możliwości i katalogi. Macierz CI
+  windows/macos w .gitlab-ci.yml (workflow nadal when: never).
+  Szczegóły: docs/platforms.md.
+
+- Motyw Atom One Dark: `ZLOM_THEME=atom` / `theme = "atom"` —
+  kolorowy prompt, podświetlanie składni, duch podpowiedzi,
+  pasek statusu mux i zakładki TUI w palecie One Dark;
+  truecolor przy COLORTERM=truecolor, fallback 256 kolorów,
+  NO_COLOR/ZLOM_NO_COLOR wyłącza (src/theme.rs).
+- Bezpieczny system wtyczek: limity per plugin (`limits {
+  cpu_secs, memory_mb, max_output_kb }`, setrlimit też przy
+  sandbox=full, cap wyjścia), allowlista sieci
+  `permissions.network_hosts` + `host.net.check` i shim
+  `host.net_check`, podpisywanie paczek (`plugin sign|verify`,
+  plugin.integrity.rdza SHA-256 + HMAC-SHA256, weryfikacja przed
+  instalacją lokalną i z rejestru, `--require-signature`),
+  izolacja native .so w procesie pomocniczym
+  `plugin-native-helper` z limitami i bubblewrap przy full;
+  w proces powłoki tylko `--trust-native-inprocess`.
+- Mux 2: wielu klientów na sesję, udostępnianie tokenem
+  (`mux share [--rw]`, gość read-only, właściciel po UID,
+  `mux unshare`, `mux clients`), trwałe sesje daemona, zapis
+  i odtwarzanie układu paneli (autosave, `mux new --restore`,
+  `save-layout`/`layout`), schowek i zaznaczanie (v/y, mysz,
+  OSC 52, Ctrl-B ] wklej), Unicode szerokie znaki, ekran
+  alternatywny i sekwencje IL/DL/DCH/ICH/region, mysz SGR
+  (fokus/scroll/zaznaczanie, przekazywanie do aplikacji),
+  przesuwanie okien Ctrl-B </>, `mux new-window`.
 - Multiplekser mux: kolory SGR per komórka (fg/bg 16/256/RGB,
   bold/dim/italic/underline/reverse, forma 38:5:n też), scrollback
   panelu (domyślnie 1000 linii, ZLOM_MUX_SCROLLBACK) z trybem

@@ -100,6 +100,24 @@ pub enum Flow {
     Return(i32),
 }
 
+/// Akcja trapa dla sygnału (klucz w `Shell::traps`: numer sygnału,
+/// 0 = EXIT, -1 = ERR).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrapAction {
+    /// `trap 'komenda' SYGNAŁ` — wykonać komendę po sygnale.
+    Command(String),
+    /// `trap '' SYGNAŁ` — sygnał ignorowany (też w podpowłokach
+    /// i procesach potomnych, jak w bashu).
+    Ignore,
+    /// Trap odziedziczony po wejściu do podpowłoki: bash resetuje go
+    /// do zachowania domyślnego (sygnał działa domyślnie, EXIT nie
+    /// wykonuje się), ale `trap` nadal go pokazuje na liście.
+    Inherited(String),
+}
+
+pub const TRAP_EXIT: i32 = 0;
+pub const TRAP_ERR: i32 = -1;
+
 pub struct Shell {
     pub vars: BTreeMap<String, String>,
     pub arrays: BTreeMap<String, Array>,
@@ -150,10 +168,22 @@ pub struct Shell {
     pub unsafe_mode: bool,
     /// ZLOM_STRICT=1: strażnik odmawia też w trybie nieinteraktywnym.
     pub strict_mode: bool,
-    pub trap_exit: Option<String>,
-    pub trap_int: Option<String>,
+    /// Trapy: numer sygnału -> akcja (0 = EXIT, -1 = ERR).
+    pub traps: BTreeMap<i32, TrapAction>,
     /// Strażnik rekurencji: treść trapa nie wywołuje kolejnego trapa.
     pub in_trap: bool,
+    /// Głębokość podpowłok w tym samym procesie (`(...)`, `$(...)`,
+    /// element potoku). Sygnał z trapem zresetowanym w podpowłoce
+    /// kończy tylko ją (status 128+sygnał), nie całą powłokę.
+    pub subshell_depth: usize,
+    /// Pid powłoki głównej (`$$` — w podpowłokach i zadaniach w tle
+    /// bash pokazuje pid rodzica, nie podpowłoki).
+    pub pid: i32,
+    /// Sygnał wysłany przez `kill $BASHPID` do bieżącej podpowłoki
+    /// (emulacja w tym samym procesie): tylko taki sygnał z trapem
+    /// zresetowanym kończy podpowłokę; sygnał do procesu głównego
+    /// czeka na trap rodzica.
+    pub subshell_signal: Option<i32>,
     /// Bieżąca grupa procesów potoku pierwszoplanowego/tła (0 = brak).
     pub pipeline_pgid: i32,
     pub pipeline_depth: usize,
@@ -203,9 +233,11 @@ impl Shell {
             shell_pgid: sys::getpgrp(),
             unsafe_mode: false,
             strict_mode: false,
-            trap_exit: None,
-            trap_int: None,
+            traps: BTreeMap::new(),
             in_trap: false,
+            subshell_depth: 0,
+            pid: sys::getpid(),
+            subshell_signal: None,
             pipeline_pgid: 0,
             pipeline_depth: 0,
             pipeline_background: false,
@@ -222,6 +254,16 @@ impl Shell {
         if let Ok(cwd) = std::env::current_dir() {
             shell.set_var("PWD", &cwd.to_string_lossy(), true);
         }
+        // Windows nie ustawia HOME (jest USERPROFILE): uzupełnij
+        // HOME z warstwy os, żeby ~/.zlomrc, historia, config
+        // i ekspansja ~ działały tak samo jak na unixie.
+        if shell.get_var("HOME").is_none() {
+            if let Some(home) = crate::os::home_dir() {
+                shell.set_var("HOME", &home.to_string_lossy(), true);
+            }
+        }
+        let bashpid = shell.pid.to_string();
+        shell.set_var("BASHPID", &bashpid, false);
         shell.unsafe_mode = shell.get_var("ZLOM_UNSAFE") == Some("1");
         shell.strict_mode = shell.get_var("ZLOM_STRICT") == Some("1");
         shell
@@ -601,6 +643,11 @@ impl Shell {
                         }
                         still.push(pid);
                     }
+                    Some(WaitEvent::Interrupted(_)) => {
+                        // WNOHANG nie zwraca Interrupted; na wszelki wypadek
+                        // zadanie nadal działa.
+                        still.push(pid);
+                    }
                     None => {
                         // Brak zdarzenia albo ECHILD (już odebrane):
                         // sprawdź, czy proces jeszcze istnieje.
@@ -687,9 +734,51 @@ impl Shell {
             errexit: self.errexit,
             nounset: self.nounset,
             pipefail: self.pipefail,
-            trap_exit: self.trap_exit.clone(),
-            trap_int: self.trap_int.clone(),
+            traps: self.traps.clone(),
+            subshell_depth: self.subshell_depth,
+            subshell_signal: self.subshell_signal,
         }
+    }
+
+    /// Wejście do podpowłoki wykonywanej w tym samym procesie
+    /// (`(...)`, `$(...)`, element potoku) albo w dziecku po fork
+    /// (zadanie w tle): trapy komend resetują się do zachowania
+    /// domyślnego jak w bashu, ale zostają na liście `trap`
+    /// (wariant Inherited); ignorowane (`trap ''`) zostają ignorowane.
+    /// Dyspozycji systemowych nie ruszamy — handler dalej ustawia bit,
+    /// a wykonawca emuluje zachowanie domyślne w obrębie podpowłoki.
+    /// Dyspozycje sygnałów dla procesu potomnego (fork/pre_exec):
+    /// sygnały z trapem wracają do zachowania domyślnego, ignorowane
+    /// (`trap ''`) zostają ignorowane — jak w bashu. Wołać w dziecku.
+    pub fn apply_child_signal_dispositions(&self) {
+        sys::reset_child_signals();
+        for (sig, action) in &self.traps {
+            if *sig <= 0 {
+                continue;
+            }
+            match action {
+                TrapAction::Ignore => sys::ignore_signal(*sig),
+                TrapAction::Command(_) | TrapAction::Inherited(_) => sys::default_signal(*sig),
+            }
+        }
+    }
+
+    pub fn begin_subshell(&mut self) {
+        for action in self.traps.values_mut() {
+            if let TrapAction::Command(command) = action {
+                *action = TrapAction::Inherited(std::mem::take(command));
+            }
+        }
+        self.subshell_depth += 1;
+        self.subshell_signal = None;
+        // $BASHPID podpowłoki w tym samym procesie: unikalny numer
+        // spoza zakresu pidów procesu głównego; `kill $BASHPID`
+        // rozpoznaje go builtin kill i emuluje sygnał do podpowłoki.
+        // W dziecku po fork wołający nadpisuje go prawdziwym pidem.
+        static NEXT_BASHPID: std::sync::atomic::AtomicI32 =
+            std::sync::atomic::AtomicI32::new(1_000_000);
+        let fake = NEXT_BASHPID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.set_var("BASHPID", &fake.to_string(), false);
     }
 
     pub fn restore(&mut self, snap: Snapshot) {
@@ -725,8 +814,30 @@ impl Shell {
         self.errexit = snap.errexit;
         self.nounset = snap.nounset;
         self.pipefail = snap.pipefail;
-        self.trap_exit = snap.trap_exit;
-        self.trap_int = snap.trap_int;
+        // Dyspozycje sygnałów wracają do stanu sprzed podpowłoki:
+        // trap ustawiony/zdjęty w środku nie może wyciec do rodzica.
+        let old_traps = std::mem::replace(&mut self.traps, snap.traps);
+        for sig in old_traps.keys().chain(self.traps.keys()) {
+            if *sig <= 0 {
+                continue;
+            }
+            match self.traps.get(sig) {
+                Some(TrapAction::Command(_)) | Some(TrapAction::Inherited(_)) => {
+                    sys::install_trap_handler(*sig);
+                }
+                Some(TrapAction::Ignore) => sys::ignore_signal(*sig),
+                None => {
+                    sys::clear_trap_pending(*sig);
+                    if self.interactive && sys::JOB_SIGNALS.contains(sig) {
+                        sys::ignore_signal(*sig);
+                    } else {
+                        sys::default_signal(*sig);
+                    }
+                }
+            }
+        }
+        self.subshell_depth = snap.subshell_depth;
+        self.subshell_signal = snap.subshell_signal;
         self.should_exit = None;
         if let Some(cwd) = snap.cwd {
             let _ = std::env::set_current_dir(cwd);
@@ -756,8 +867,9 @@ pub struct Snapshot {
     errexit: bool,
     nounset: bool,
     pipefail: bool,
-    trap_exit: Option<String>,
-    trap_int: Option<String>,
+    traps: BTreeMap<i32, TrapAction>,
+    subshell_depth: usize,
+    subshell_signal: Option<i32>,
 }
 
 /// Cel namerefa: `nazwa` albo `nazwa[indeks/klucz]`.

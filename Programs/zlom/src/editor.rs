@@ -18,13 +18,16 @@
 //! przyjmowany strzałką w prawo / End na końcu linii
 //! (`ZLOM_NO_SUGGEST=1` wyłącza). Podświetlanie składni przy rysowaniu:
 //! komenda zielona (istnieje) albo czerwona, napisy żółte, `$zmienne`
-//! cyjan, operatory magenta (`ZLOM_NO_COLOR` albo `NO_COLOR` wyłącza).
+//! cyjan, operatory magenta; `ZLOM_THEME=atom` daje paletę Atom One Dark
+//! (truecolor albo 256 kolorów; `ZLOM_NO_COLOR`/`NO_COLOR` wyłącza).
 //! Szerokość znaków liczymy jako 1 na znak (znaki szerokie/łączące
 //! mogą rozjechać kursor — uczciwy limit); sekwencje ANSI nie liczą się
 //! do szerokości (patrz [`visible_width`]).
 
+use crate::prompt::Theme;
 use crate::shell::Shell;
 use crate::sys;
+use crate::theme::{atom, color_mode, fg, ColorMode};
 use std::io::Write;
 
 // ---------------------------------------------------------------------------
@@ -511,11 +514,9 @@ impl CompletionContext {
         commands.extend(shell.aliases.keys().cloned());
         commands.sort();
         commands.dedup();
-        let path_dirs = shell
-            .get_var("PATH")
-            .unwrap_or("")
-            .split(':')
-            .filter(|entry| entry.starts_with('/'))
+        let path_dirs = crate::os::split_path_list(shell.get_var("PATH").unwrap_or(""))
+            .iter()
+            .filter(|entry| crate::os::path_entry_is_absolute(entry))
             .map(|entry| entry.to_string())
             .collect();
         let mut variables: Vec<String> = shell.vars.keys().cloned().collect();
@@ -764,6 +765,49 @@ const ANSI_CYAN: &str = "\x1b[36m";
 const ANSI_MAGENTA: &str = "\x1b[35m";
 const ANSI_DIM: &str = "\x1b[2;90m";
 
+/// Paleta podświetlania: legacy (16 kolorów) albo Atom One Dark.
+struct Palette {
+    command: String,
+    unknown: String,
+    string: String,
+    variable: String,
+    operator: String,
+    comment: String,
+    keyword: String,
+    number: String,
+}
+
+impl Palette {
+    fn legacy() -> Palette {
+        Palette {
+            command: ANSI_GREEN.into(),
+            unknown: ANSI_RED.into(),
+            string: ANSI_YELLOW.into(),
+            variable: ANSI_CYAN.into(),
+            operator: ANSI_MAGENTA.into(),
+            comment: ANSI_DIM.into(),
+            keyword: ANSI_MAGENTA.into(),
+            number: ANSI_YELLOW.into(),
+        }
+    }
+    /// One Dark: komenda niebieska, słowo kluczowe fioletowe, napis
+    /// zielony, zmienna czerwona, operator cyjan, komentarz szary
+    /// kursywą, liczba pomarańczowa, nieznana komenda czerwona
+    /// z podkreśleniem.
+    fn atom(mode: ColorMode) -> Palette {
+        Palette {
+            command: fg(mode, atom::BLUE, ""),
+            unknown: fg(mode, atom::RED, "4"),
+            string: fg(mode, atom::GREEN, ""),
+            variable: fg(mode, atom::RED, ""),
+            operator: fg(mode, atom::CYAN, ""),
+            comment: fg(mode, atom::COMMENT, "3"),
+            keyword: fg(mode, atom::PURPLE, ""),
+            number: fg(mode, atom::ORANGE, ""),
+        }
+    }
+}
+
 /// Czy podświetlanie włączone: `ZLOM_NO_COLOR` albo `NO_COLOR`
 /// (sama obecność zmiennej, zgodnie z konwencją NO_COLOR) wyłącza.
 pub fn colors_enabled(zlom_no_color: Option<&str>, no_color: Option<&str>) -> bool {
@@ -840,6 +884,25 @@ fn is_assignment(word: &str) -> bool {
 /// Funkcja jest czysta poza sprawdzaniem plików wykonywalnych w PATH
 /// (jak dopełnianie). `strip_ansi(highlight(line)) == line` zawsze.
 pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
+    highlight_palette(line, ctx, &Palette::legacy())
+}
+
+/// Podświetlanie w motywie: atom = paleta One Dark (truecolor albo
+/// 256), pozostałe motywy = dotychczasowe 16 kolorów.
+pub fn highlight_themed(
+    line: &str,
+    ctx: &CompletionContext,
+    theme: Theme,
+    mode: ColorMode,
+) -> String {
+    if theme == Theme::Atom && mode != ColorMode::None {
+        highlight_palette(line, ctx, &Palette::atom(mode))
+    } else {
+        highlight(line, ctx)
+    }
+}
+
+fn highlight_palette(line: &str, ctx: &CompletionContext, pal: &Palette) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -855,7 +918,7 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
         }
         // Komentarz do końca linii.
         if c == '#' && at_word_start {
-            out.push_str(ANSI_DIM);
+            out.push_str(&pal.comment);
             while i < chars.len() {
                 out.push(chars[i]);
                 i += 1;
@@ -866,7 +929,7 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
         // Napisy.
         if c == '\'' || c == '"' {
             let quote = c;
-            out.push_str(ANSI_YELLOW);
+            out.push_str(&pal.string);
             out.push(c);
             i += 1;
             while i < chars.len() && chars[i] != quote {
@@ -874,9 +937,9 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
                     // $zmienna w napisie: cyjan, potem z powrotem żółty.
                     let (var, consumed) = scan_variable(&chars, i);
                     if consumed > 1 {
-                        out.push_str(ANSI_CYAN);
+                        out.push_str(&pal.variable);
                         out.push_str(&var);
-                        out.push_str(ANSI_YELLOW);
+                        out.push_str(&pal.string);
                         i += consumed;
                         continue;
                     }
@@ -903,7 +966,7 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
         if c == '$' {
             let (var, consumed) = scan_variable(&chars, i);
             if consumed > 1 {
-                out.push_str(ANSI_CYAN);
+                out.push_str(&pal.variable);
                 out.push_str(&var);
                 out.push_str(ANSI_RESET);
                 i += consumed;
@@ -922,7 +985,7 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
                 op.push(c);
                 i += 1;
             }
-            out.push_str(ANSI_MAGENTA);
+            out.push_str(&pal.operator);
             out.push_str(&op);
             out.push_str(ANSI_RESET);
             expect_command = op != ")";
@@ -956,7 +1019,7 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
             && i < chars.len()
             && matches!(chars[i], '<' | '>')
         {
-            out.push_str(ANSI_MAGENTA);
+            out.push_str(&pal.operator);
             out.push_str(&word);
             out.push_str(ANSI_RESET);
             at_word_start = false;
@@ -966,7 +1029,7 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
             if is_assignment(&word) {
                 // NAZWA=wartość przed komendą: nazwa cyjan, dalej komenda.
                 let eq = word.find('=').unwrap();
-                out.push_str(ANSI_CYAN);
+                out.push_str(&pal.variable);
                 out.push_str(&word[..eq]);
                 out.push_str(ANSI_RESET);
                 out.push_str(&word[eq..]);
@@ -974,15 +1037,15 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
                 word.as_str(),
                 "then" | "do" | "else" | "elif" | "!" | "{" | "}"
             ) {
-                out.push_str(ANSI_MAGENTA);
+                out.push_str(&pal.keyword);
                 out.push_str(&word);
                 out.push_str(ANSI_RESET);
                 expect_command = word != "}";
             } else {
                 let color = if command_exists(&word, ctx) {
-                    ANSI_GREEN
+                    &pal.command
                 } else {
-                    ANSI_RED
+                    &pal.unknown
                 };
                 out.push_str(color);
                 out.push_str(&word);
@@ -993,6 +1056,14 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
                     "time" | "command" | "builtin" | "exec" | "sudo" | "if" | "while" | "until"
                 );
             }
+        } else if word.chars().all(|c| c.is_ascii_digit())
+            || word.starts_with('-')
+                && word.len() > 1
+                && word[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            out.push_str(&pal.number);
+            out.push_str(&word);
+            out.push_str(ANSI_RESET);
         } else {
             out.push_str(&word);
         }
@@ -1083,15 +1154,31 @@ fn redraw(
     // Znaki sterujące z linii/historii nie mogą wstrzykiwać sekwencji
     // terminala przy rysowaniu (wklejona historia, nazwa pliku).
     let line = sanitize_display(&editor.line());
+    let theme = Theme::from_shell(shell);
+    let mode = color_mode(
+        shell.get_var("COLORTERM"),
+        shell.get_var("TERM"),
+        shell.get_var("NO_COLOR"),
+        shell.get_var("ZLOM_NO_COLOR"),
+    );
     let rendered = if color {
-        highlight(&line, ctx)
+        highlight_themed(&line, ctx, theme, mode)
     } else {
         line.clone()
     };
     let ghost = sanitize_display(&editor.suggestion(&shell.history).unwrap_or_default());
     let _ = write!(stdout, "\r\x1b[K{prompt}{rendered}");
     if !ghost.is_empty() {
-        let _ = write!(stdout, "{ANSI_DIM}{ghost}{ANSI_RESET}");
+        // Duch: atom = komentarzowy szary kursywą, inaczej dim.
+        if theme == Theme::Atom && mode != ColorMode::None {
+            let _ = write!(
+                stdout,
+                "{}{ghost}{ANSI_RESET}",
+                fg(mode, atom::COMMENT, "3")
+            );
+        } else {
+            let _ = write!(stdout, "{ANSI_DIM}{ghost}{ANSI_RESET}");
+        }
     }
     let prompt_width = visible_width(prompt);
     let line_width = editor.buf.len();
@@ -1134,7 +1221,10 @@ pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
 /// ZLOM_NO_COLOR / NO_COLOR (obecność wyłącza podświetlanie).
 pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell) -> ReadResult {
     let Some(_guard) = sys::TermiosGuard::raw(0) else {
-        // Nie udało się ustawić raw: zwykłe czytanie linii.
+        // Brak trybu raw (Windows albo nie-tty): zwykłe czytanie
+        // linii z promptem — REPL działa, edytor jest uproszczony.
+        print!("{prompt}");
+        let _ = std::io::stdout().flush();
         return match crate::exec::read_stdin_line() {
             Some(line) => ReadResult::Line(line),
             None => ReadResult::Eof,
@@ -1455,6 +1545,30 @@ mod tests {
         assert_eq!(ed.suggestion(&history), None);
         ed.handle(Key::Right, &history);
         assert_eq!(ed.line(), "git st");
+    }
+
+    #[test]
+    fn highlight_atom_palette() {
+        let mut ctx = test_ctx(std::path::Path::new("/nonexistent"));
+        ctx.commands = vec!["echo".to_string()];
+        let out = highlight_themed(
+            "echo 'x' $HOME 42 # komentarz",
+            &ctx,
+            Theme::Atom,
+            ColorMode::TrueColor,
+        );
+        assert!(out.contains("38;2;97;175;239"), "komenda blue: {out:?}");
+        assert!(out.contains("38;2;152;195;121"), "napis green: {out:?}");
+        assert!(out.contains("38;2;224;108;117"), "zmienna red: {out:?}");
+        assert!(out.contains("38;2;209;154;102"), "liczba orange: {out:?}");
+        assert!(out.contains("3;38;2;92;99;112"), "komentarz: {out:?}");
+        assert_eq!(strip_ansi(&out), "echo 'x' $HOME 42 # komentarz");
+        let out256 = highlight_themed("echo x", &ctx, Theme::Atom, ColorMode::Ansi256);
+        assert!(out256.contains("38;5;"), "{out256:?}");
+        // NO_COLOR: atom bez kolorów = legacy ścieżka wyłączona przez
+        // colors_enabled; highlight_themed z None daje legacy, więc
+        // redraw przy color=false nie woła highlight wcale.
+        assert!(!colors_enabled(None, Some("")));
     }
 
     #[test]

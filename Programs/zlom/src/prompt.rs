@@ -1,6 +1,6 @@
 //! Motywy promptu i prawy prompt (RPROMPT).
 //!
-//! - `ZLOM_THEME=plain|color|minimal` (domyślnie `plain` — dotychczasowy
+//! - `ZLOM_THEME=plain|color|minimal|atom` (domyślnie `plain` — dotychczasowy
 //!   wygląd `zlom:~/katalog$ `; nieznana wartość = plain),
 //! - prawy prompt: godzina `HH:MM` (czas lokalny) i gałąź gita,
 //!   wyłączany przez `ZLOM_NO_RPROMPT=1`,
@@ -13,6 +13,7 @@
 //! po odrzuceniu sekwencji ANSI (editor::visible_width).
 
 use crate::shell::Shell;
+use crate::theme::{atom, color_mode, paint, ColorMode};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -20,6 +21,8 @@ pub enum Theme {
     Plain,
     Color,
     Minimal,
+    /// Atom One Dark: prompt, składnia, mux i TUI (theme.rs).
+    Atom,
 }
 
 impl Theme {
@@ -27,6 +30,7 @@ impl Theme {
         match name.map(|n| n.trim().to_ascii_lowercase()).as_deref() {
             Some("color") => Theme::Color,
             Some("minimal") => Theme::Minimal,
+            Some("atom") | Some("one-dark") | Some("onedark") => Theme::Atom,
             _ => Theme::Plain,
         }
     }
@@ -69,7 +73,19 @@ pub fn basename(path: &str) -> &str {
 
 /// Lewy prompt dla motywu. `cwd_shown` już po skróceniu `~`.
 /// Status != 0 pokazujemy we wszystkich motywach (`[kod]`).
+#[allow(dead_code)]
 pub fn format_prompt(theme: Theme, cwd_shown: &str, last_status: i32) -> String {
+    format_prompt_mode(theme, cwd_shown, last_status, ColorMode::Ansi256)
+}
+
+/// Jak format_prompt, z głębią koloru (atom: truecolor albo 256;
+/// ColorMode::None = bez kolorów mimo motywu atom).
+pub fn format_prompt_mode(
+    theme: Theme,
+    cwd_shown: &str,
+    last_status: i32,
+    mode: ColorMode,
+) -> String {
     match theme {
         Theme::Plain => {
             if last_status != 0 {
@@ -94,8 +110,25 @@ pub fn format_prompt(theme: Theme, cwd_shown: &str, last_status: i32) -> String 
             } else {
                 String::new()
             };
+            format!("\x1b[1;36mzlom\x1b[0m:\x1b[34m{cwd_shown}\x1b[0m{status} \x1b[32m$\x1b[0m ")
+        }
+        Theme::Atom => {
+            // One Dark: fioletowe zlom, niebieski katalog, czerwony
+            // status, zielony $; NO_COLOR daje czysty tekst.
+            let status = if last_status != 0 {
+                format!(
+                    " {}",
+                    paint(mode, atom::RED, "1", &format!("[{last_status}]"))
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "\x1b[1;36mzlom\x1b[0m:\x1b[34m{cwd_shown}\x1b[0m{status} \x1b[32m$\x1b[0m "
+                "{}:{}{} {} ",
+                paint(mode, atom::PURPLE, "1", "zlom"),
+                paint(mode, atom::BLUE, "", cwd_shown),
+                status,
+                paint(mode, atom::GREEN, "1", "$")
             )
         }
     }
@@ -165,10 +198,11 @@ pub fn format_rprompt(
         Some(branch) => format!("{hhmm} ({branch})"),
         None => hhmm.to_string(),
     };
-    if theme == Theme::Color {
-        Some(format!("\x1b[2;35m{text}\x1b[0m"))
-    } else {
-        Some(text)
+    match theme {
+        Theme::Color => Some(format!("\x1b[2;35m{text}\x1b[0m")),
+        // Atom: komentarzowy szary kursywą, jak komentarze One Dark.
+        Theme::Atom => Some(paint(ColorMode::Ansi256, atom::COMMENT, "3", &text)),
+        _ => Some(text),
     }
 }
 
@@ -191,7 +225,13 @@ pub fn left_prompt(shell: &Shell) -> String {
                 .replace("\\\\", "\\");
         }
     }
-    format_prompt(Theme::from_shell(shell), &shown, shell.last_status)
+    let mode = color_mode(
+        shell.get_var("COLORTERM"),
+        shell.get_var("TERM"),
+        shell.get_var("NO_COLOR"),
+        shell.get_var("ZLOM_NO_COLOR"),
+    );
+    format_prompt_mode(Theme::from_shell(shell), &shown, shell.last_status, mode)
 }
 
 /// Prawy prompt REPL-a albo None, gdy wyłączony ZLOM_NO_RPROMPT=1.
@@ -223,13 +263,18 @@ mod tests {
         assert_eq!(Theme::from_name(Some(" COLOR ")), Theme::Color);
         assert_eq!(Theme::from_name(Some("minimal")), Theme::Minimal);
         assert_eq!(Theme::from_name(Some("nieznany")), Theme::Plain);
+        assert_eq!(Theme::from_name(Some("atom")), Theme::Atom);
+        assert_eq!(Theme::from_name(Some(" One-Dark ")), Theme::Atom);
     }
 
     #[test]
     fn prompt_formats() {
         assert_eq!(format_prompt(Theme::Plain, "~/x", 0), "zlom:~/x$ ");
         assert_eq!(format_prompt(Theme::Plain, "~/x", 3), "zlom:~/x [3]$ ");
-        assert_eq!(format_prompt(Theme::Minimal, "~/projekty/zlom", 0), "zlom $ ");
+        assert_eq!(
+            format_prompt(Theme::Minimal, "~/projekty/zlom", 0),
+            "zlom $ "
+        );
         assert_eq!(format_prompt(Theme::Minimal, "~", 1), "[1] ~ $ ");
         assert_eq!(format_prompt(Theme::Minimal, "/", 0), "/ $ ");
         let color = format_prompt(Theme::Color, "~/x", 2);
@@ -303,7 +348,20 @@ mod tests {
             format_rprompt(Theme::Plain, "09:41", None, false).as_deref(),
             Some("09:41")
         );
-        assert_eq!(format_rprompt(Theme::Plain, "09:41", Some("main"), true), None);
+        assert_eq!(
+            format_rprompt(Theme::Plain, "09:41", Some("main"), true),
+            None
+        );
+        let atom_prompt = format_prompt_mode(Theme::Atom, "~/x", 2, ColorMode::TrueColor);
+        assert!(atom_prompt.contains("38;2;198;120;221"), "{atom_prompt:?}");
+        assert!(atom_prompt.contains("38;2;97;175;239"), "{atom_prompt:?}");
+        assert!(atom_prompt.contains("[2]"), "{atom_prompt:?}");
+        let atom_256 = format_prompt_mode(Theme::Atom, "~/x", 0, ColorMode::Ansi256);
+        assert!(atom_256.contains("38;5;"), "{atom_256:?}");
+        assert_eq!(
+            format_prompt_mode(Theme::Atom, "~/x", 0, ColorMode::None),
+            "zlom:~/x $ "
+        );
         let color = format_rprompt(Theme::Color, "09:41", Some("main"), false).unwrap();
         assert!(color.contains("09:41 (main)"), "{color:?}");
         assert!(color.starts_with("\x1b["));

@@ -184,9 +184,8 @@ fn functions_local_return_shift() {
     );
     assert_eq!(stdout(&out), "f:a 3 a b c\npo-shift:b\nrc=3 x=outer\n");
     // Forma z `function`, zakres dynamiczny local.
-    let out = zlom(
-        "function g { echo \"g:$x\"; }; f() { local x=inner; g; }; x=outer; f; echo \"x=$x\"",
-    );
+    let out =
+        zlom("function g { echo \"g:$x\"; }; f() { local x=inner; g; }; x=outer; f; echo \"x=$x\"");
     assert_eq!(stdout(&out), "g:inner\nx=outer\n");
 }
 
@@ -215,9 +214,7 @@ fn loops_break_continue_levels() {
            echo inner; done; echo outer",
     );
     assert_eq!(stdout(&out), "1a\nouter\n");
-    let out = zlom(
-        "for i in 1 2 3 4; do if ((i % 2 == 0)); then continue; fi; echo $i; done",
-    );
+    let out = zlom("for i in 1 2 3 4; do if ((i % 2 == 0)); then continue; fi; echo $i; done");
     assert_eq!(stdout(&out), "1\n3\n");
 }
 
@@ -466,7 +463,9 @@ fn cond_bracket_and_brace_and_params() {
          [[ 3 -gt 2 && -n x ]] && echo cond; [[ ! -e /nie-ma-takiego ]] && echo not-exists",
     );
     assert_eq!(stdout(&out), "glob\nregex:abc\ncond\nnot-exists\n");
-    let out = zlom("echo {a,b}{1,2} {1..3}; x=hello.txt; echo ${x#*.} ${x%.*} ${x:1:3} ${BRAK:-domyslna}");
+    let out = zlom(
+        "echo {a,b}{1,2} {1..3}; x=hello.txt; echo ${x#*.} ${x%.*} ${x:1:3} ${BRAK:-domyslna}",
+    );
     assert_eq!(stdout(&out), "a1 a2 b1 b2 1 2 3\ntxt hello ell domyslna\n");
 }
 
@@ -474,10 +473,7 @@ fn cond_bracket_and_brace_and_params() {
 fn printf_and_test_combinators() {
     let out = zlom("printf '%s-%03d-%.1f\\n' x 7 3.14159; printf '%s\\n' a b");
     assert_eq!(stdout(&out), "x-007-3.1\na\nb\n");
-    assert_eq!(
-        zlom("test 1 -eq 1 -a 2 -gt 1").status.code(),
-        Some(0)
-    );
+    assert_eq!(zlom("test 1 -eq 1 -a 2 -gt 1").status.code(), Some(0));
     assert_eq!(zlom("[ ! -e /nie-ma-takiego ]").status.code(), Some(0));
     assert_eq!(zlom("test -d / -o -f /").status.code(), Some(0));
 }
@@ -636,7 +632,8 @@ fn repl_stdin(input: &str, home: &std::path::Path) -> Output {
 #[test]
 fn job_control_stop_bg_fg() {
     // SIGSTOP na zadanie -> jobs pokazuje Stopped, bg wznawia, wait zbiera.
-    let out = zlom("sleep 2 & kill -STOP %1; sleep 0.2; jobs; bg; jobs; kill -TERM %1; wait; echo rc=$?");
+    let out =
+        zlom("sleep 2 & kill -STOP %1; sleep 0.2; jobs; bg; jobs; kill -TERM %1; wait; echo rc=$?");
     let text = stdout(&out);
     assert!(text.contains("Stopped"), "wynik: {text}");
     assert!(text.contains("Running"), "wynik: {text}");
@@ -689,7 +686,11 @@ fn translate_builtin() {
     assert!(text.contains("println!"), "wynik: {text}");
     // Jawny język docelowy.
     let rs = dir.join("program.rs");
-    std::fs::write(&rs, "fn main() {\n    let x = 40 + 2;\n    println!(\"{}\", x);\n}\n").unwrap();
+    std::fs::write(
+        &rs,
+        "fn main() {\n    let x = 40 + 2;\n    println!(\"{}\", x);\n}\n",
+    )
+    .unwrap();
     let out = zlom(&format!("translate --to python {}", rs.display()));
     assert!(stdout(&out).contains("print(x)"), "wynik: {}", stdout(&out));
     // stdin z --from.
@@ -699,13 +700,19 @@ fn translate_builtin() {
     let dest = dir.join("wynik.rs");
     let out = zlom(&format!("translate -o {} {}", dest.display(), py.display()));
     assert_eq!(out.status.code(), Some(0));
-    assert!(std::fs::read_to_string(&dest).unwrap().contains("fn main()"));
+    assert!(std::fs::read_to_string(&dest)
+        .unwrap()
+        .contains("fn main()"));
     // Błąd tłumaczenia: jasny komunikat i status 1.
     let bad = dir.join("zly.py");
     std::fs::write(&bad, "class Foo(Bar):\n    pass\n").unwrap();
     let out = zlom(&format!("translate {}", bad.display()));
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("błąd tłumaczenia"), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("błąd tłumaczenia"),
+        "stderr: {}",
+        stderr(&out)
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -745,7 +752,11 @@ fn guard_warns_and_strict_refuses() {
     // Nieinteraktywnie: ostrzeżenie na stderr, komenda się wykonuje
     // (dd count=0 na nieistniejące urządzenie niczego nie zapisuje).
     let out = zlom("dd if=/dev/zero of=/dev/sdz bs=1 count=0; echo po-dd");
-    assert!(stderr(&out).contains("strażnik"), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("strażnik"),
+        "stderr: {}",
+        stderr(&out)
+    );
     assert!(stdout(&out).contains("po-dd"));
     // ZLOM_STRICT=1: odmowa, rm się nie wykonuje.
     let out = zlom_env("rm -rf /; echo rc=$?", &[("ZLOM_STRICT", "1")]);
@@ -755,7 +766,11 @@ fn guard_warns_and_strict_refuses() {
     let dir = temp_dir("guard-rm");
     std::fs::create_dir_all(dir.join("build")).unwrap();
     let out = zlom(&format!("cd {}; rm -rf ./build; echo rc=$?", dir.display()));
-    assert!(!stderr(&out).contains("strażnik"), "stderr: {}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("strażnik"),
+        "stderr: {}",
+        stderr(&out)
+    );
     assert!(stdout(&out).contains("rc=0"));
     assert!(!dir.join("build").exists());
     // ZLOM_UNSAFE=1 wyłącza ostrzeżenia.
@@ -763,7 +778,11 @@ fn guard_warns_and_strict_refuses() {
         "dd if=/dev/zero of=/dev/sdz bs=1 count=0; echo ok",
         &[("ZLOM_UNSAFE", "1")],
     );
-    assert!(!stderr(&out).contains("strażnik"), "stderr: {}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("strażnik"),
+        "stderr: {}",
+        stderr(&out)
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -809,7 +828,12 @@ fn auto_translate_python_file_direct() {
     let dir = auto_dir("py");
     std::fs::write(dir.join("skrypt.py"), "print(40 + 2)\n").unwrap();
     let out = zlom_in(&dir, "./skrypt.py", &[]);
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(stdout(&out), "42\n");
     // Sama nazwa pliku też działa.
     let out = zlom_in(&dir, "skrypt.py", &[]);
@@ -843,7 +867,12 @@ fn auto_translate_ruby_and_js_files() {
     std::fs::write(dir.join("a.rb"), "puts 40 + 2\n").unwrap();
     std::fs::write(dir.join("b.js"), "console.log(40 + 2);\n").unwrap();
     let out = zlom_in(&dir, "./a.rb; ./b.js", &[]);
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(stdout(&out), "42\n42\n");
 }
 
@@ -880,9 +909,8 @@ fn associative_arrays() {
         stdout(&out),
         "12 2\ndeclare -A m=([a]='1' [b]='2')\n1 3 brak\n3\n4\n"
     );
-    let out = zlom(
-        "declare -A m; k=klucz; m[$k]=v; m[\"a b\"]=1; echo \"${m[klucz]} ${m[\"a b\"]}\"",
-    );
+    let out =
+        zlom("declare -A m; k=klucz; m[$k]=v; m[\"a b\"]=1; echo \"${m[klucz]} ${m[\"a b\"]}\"");
     assert_eq!(stdout(&out), "v 1\n");
     // local -A i migawka podpowłoki nie psują mapy globalnej.
     let out = zlom(
@@ -899,7 +927,10 @@ fn nameref_read_write_unset() {
         "x=stara; declare -n ref=x; echo $ref; ref=nowa; echo $x; \
          declare -n ref; unset -n ref; echo \"ref=[$ref] x=$x\"",
     );
-    assert_eq!(stdout(&out), "stara\nnowa\ndeclare -n ref='x'\nref=[] x=nowa\n");
+    assert_eq!(
+        stdout(&out),
+        "stara\nnowa\ndeclare -n ref='x'\nref=[] x=nowa\n"
+    );
     // unset ref bez -n usuwa cel, nameref zostaje.
     let out = zlom("y=1; declare -n r=y; unset r; echo \"y=[$y]\"; r=2; echo \"y=$y\"");
     assert_eq!(stdout(&out), "y=[]\ny=2\n");
@@ -1058,7 +1089,11 @@ fn tor_builtin_sets_and_clears_proxy_env() {
     );
     assert!(text.contains("osiągalny: nie"), "wynik: {text}");
     assert!(text.contains("[][]"), "wynik: {text}");
-    assert!(stderr(&out).contains("pkg install tor"), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("pkg install tor"),
+        "stderr: {}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -1151,7 +1186,11 @@ fn config_rdza_alias_and_env_in_repl() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(cfg_dir.join("config.rdza"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            cfg_dir.join("config.rdza"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         // Config jest zaufany tylko przy ~/.zlom bez zapisu grupy/innych.
         std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -1162,10 +1201,19 @@ fn config_rdza_alias_and_env_in_repl() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(b"witaj\necho $ZLOM_TEST_ENV $ZLOM_THEME\nconfig path\n").unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"witaj\necho $ZLOM_TEST_ENV $ZLOM_THEME\nconfig path\n")
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     let text = stdout(&out);
-    assert!(text.contains("czesc-z-configu"), "{text} stderr: {}", stderr(&out));
+    assert!(
+        text.contains("czesc-z-configu"),
+        "{text} stderr: {}",
+        stderr(&out)
+    );
     assert!(text.contains("z-pliku color"), "{text}");
     assert!(text.contains("config.rdza"), "{text}");
     std::fs::remove_dir_all(&home).ok();
@@ -1180,14 +1228,22 @@ fn i18n_english_command_not_found() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(127));
-    assert!(stderr(&out).contains("command not found"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("command not found"),
+        "{}",
+        stderr(&out)
+    );
     let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
         .arg("-c")
         .arg("nie-ma-takiej-komendy-zlom")
         .env("ZLOM_LANG", "pl")
         .output()
         .unwrap();
-    assert!(stderr(&out).contains("nie znaleziono komendy"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("nie znaleziono komendy"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -1234,7 +1290,11 @@ fn sandbox_modes_off_limits_and_errors() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert!(stdout(&out).contains("tryb=off sekret=[widoczny]"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("tryb=off sekret=[widoczny]"),
+        "{}",
+        stdout(&out)
+    );
 
     // limits + clean-env: sekret ukryty.
     let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
@@ -1245,7 +1305,11 @@ fn sandbox_modes_off_limits_and_errors() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert!(stdout(&out).contains("tryb=limits sekret=[]"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("tryb=limits sekret=[]"),
+        "{}",
+        stdout(&out)
+    );
 
     // off + timeout = jawny błąd, skrypt nie startuje.
     let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
@@ -1299,7 +1363,10 @@ fn sandbox_full_isolates_or_errors_never_downgrades() {
         assert_eq!(out.status.code(), Some(126), "stderr: {stderr}");
         assert!(!text.contains("w-srodku"), "{text}");
         assert!(stderr.contains("full"), "{stderr}");
-        assert!(stderr.contains("nie obniżam") || stderr.contains("NIE został"), "{stderr}");
+        assert!(
+            stderr.contains("nie obniżam") || stderr.contains("NIE został"),
+            "{stderr}"
+        );
     }
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1333,8 +1400,17 @@ fn sandbox_config_mode_applies_to_plain_script() {
         .env_remove("ZLOM_SANDBOX_MODE")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout(&out).contains("tryb=limits sekret=[]"), "{}", stdout(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("tryb=limits sekret=[]"),
+        "{}",
+        stdout(&out)
+    );
 
     // CLI wygrywa z configiem.
     let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
@@ -1345,7 +1421,11 @@ fn sandbox_config_mode_applies_to_plain_script() {
         .env_remove("ZLOM_SANDBOX_MODE")
         .output()
         .unwrap();
-    assert!(stdout(&out).contains("tryb=off sekret=[widoczny]"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("tryb=off sekret=[widoczny]"),
+        "{}",
+        stdout(&out)
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1419,9 +1499,18 @@ fn plugin_api_install_run_and_command() {
             .unwrap()
     };
     let out = run(&format!("plugin install {example}"));
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = run("plugin list");
-    assert!(stdout(&out).contains("witaj 0.1.0 [python]"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("witaj 0.1.0 [python]"),
+        "{}",
+        stdout(&out)
+    );
     let out = run("plugin run witaj Armani");
     assert_eq!(stdout(&out), "witaj, Armani!\n");
     // Komenda zadeklarowana przez plugin, ładowana dynamicznie.
@@ -1437,9 +1526,16 @@ fn backup_snapshot_cli_and_builtin() {
     let home = std::env::temp_dir().join(format!("zlom-it-backup-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(home.join(".zlom/sessions")).unwrap();
-    std::fs::write(home.join(".zlom/config.rdza"), "zlom {\n  theme = \"color\"\n}\n").unwrap();
-    std::fs::write(home.join(".zlom/sessions/dom.rdza"), "session {\n  name = \"dom\"\n}\n")
-        .unwrap();
+    std::fs::write(
+        home.join(".zlom/config.rdza"),
+        "zlom {\n  theme = \"color\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".zlom/sessions/dom.rdza"),
+        "session {\n  name = \"dom\"\n}\n",
+    )
+    .unwrap();
     let cli = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_zlom"))
             .args(args)
@@ -1448,7 +1544,12 @@ fn backup_snapshot_cli_and_builtin() {
             .unwrap()
     };
     let out = cli(&["backup", "create", "przed"]);
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(stdout(&out).contains("backup przed:"), "{}", stdout(&out));
     let out = cli(&["backup", "list"]);
     assert!(stdout(&out).contains("przed"), "{}", stdout(&out));
@@ -1464,7 +1565,12 @@ fn backup_snapshot_cli_and_builtin() {
         .env("HOME", &home)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(std::fs::read_to_string(home.join(".zlom/config.rdza"))
         .unwrap()
         .contains("color"));
@@ -1525,17 +1631,41 @@ fn plugin_registry_search_install_publish_via_swapsrv() {
             .unwrap()
     };
     let out = run(&format!("plugin install {example}"));
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = run("plugin publish witaj");
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(stdout(&out).contains("opublikowano plugin witaj"), "{}", stdout(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("opublikowano plugin witaj"),
+        "{}",
+        stdout(&out)
+    );
     // Usuń lokalną kopię: instalacja ma przyjść z rejestru.
     std::fs::remove_dir_all(home.join(".zlom/plugins/witaj")).unwrap();
     let out = run("plugin search witaj");
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(stdout(&out).contains("witaj 0.1.0"), "{}", stdout(&out));
     let out = run("plugin install witaj");
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         stdout(&out).contains("z rejestru SWAPSRV"),
         "{}",
@@ -1569,4 +1699,115 @@ fn mux_windows_cli() {
     assert_eq!(windows.status.code(), Some(0), "{windows_text}");
     assert!(windows_text.contains("0: zlom*"), "{windows_text}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn help_and_man_builtin() {
+    for flag in ["-h", "--help"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{flag}");
+        assert!(stdout(&out).contains("Użycie"), "{flag}: {}", stdout(&out));
+    }
+    let out = zlom("man zlom");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("Powłoka"), "{}", stdout(&out));
+    let out = zlom("man py2rust");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("py -> rust"), "{}", stdout(&out));
+    let out = zlom("man --list");
+    let text = stdout(&out);
+    assert_eq!(text.lines().count(), 62, "{text}");
+    assert!(text.contains("mouldc") && text.contains("mould2rust"));
+    let out = zlom("man nie-ma-takiego");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
+fn trap_all_signals() {
+    // Dowolny łapalny sygnał, nazwa z SIG i numer.
+    let out = zlom("trap 'echo usr1' USR1; kill -USR1 $$; echo done");
+    assert_eq!(stdout(&out), "usr1\ndone\n");
+    let out = zlom("trap 'echo term' SIGTERM; kill -TERM $$; echo done");
+    assert_eq!(stdout(&out), "term\ndone\n");
+    let out = zlom("trap 'echo u2' 12; kill -USR2 $$; echo done");
+    assert_eq!(stdout(&out), "u2\ndone\n");
+    // Ignorowanie i zdejmowanie trapa.
+    let out = zlom("trap '' USR1; kill -USR1 $$; echo alive; trap");
+    assert_eq!(stdout(&out), "alive\ntrap -- '' USR1\n");
+    let out = zlom("trap 'echo T' HUP WINCH; trap -p WINCH; trap - HUP; trap");
+    assert_eq!(
+        stdout(&out),
+        "trap -- 'echo T' WINCH\ntrap -- 'echo T' WINCH\n"
+    );
+    // Zły sygnał to błąd, nie cisza.
+    let out = zlom("trap 'echo x' BOGUS; echo rc=$?");
+    assert_eq!(stdout(&out), "rc=1\n");
+    // ERR trap.
+    let out = zlom("trap 'echo err' ERR; false; echo after");
+    assert_eq!(stdout(&out), "err\nafter\n");
+}
+
+#[test]
+fn trap_subshell_reset() {
+    // Trap rodzica jest zresetowany w podpowłoce (sygnał do $BASHPID
+    // kończy tylko ją), ale listing nadal go pokazuje jak w bashu.
+    let out = zlom("trap 'echo T' USR1; (trap; kill -USR1 $BASHPID; echo sub-alive); echo main");
+    assert_eq!(stdout(&out), "trap -- 'echo T' USR1\nmain\n");
+    // Sygnał do $$ z podpowłoki trafia do trapa rodzica.
+    let out = zlom("trap 'echo T' USR1; (kill -USR1 $$; echo sub-alive); echo main");
+    assert_eq!(stdout(&out), "sub-alive\nT\nmain\n");
+    // Ignorowany sygnał zostaje ignorowany w podpowłoce.
+    let out = zlom("trap '' USR1; (kill -USR1 $BASHPID; echo sub-alive); echo main");
+    assert_eq!(stdout(&out), "sub-alive\nmain\n");
+    // EXIT trap nie wykonuje się w podpowłoce.
+    let out = zlom("trap 'echo bye' EXIT; (echo in-sub); echo main");
+    assert_eq!(stdout(&out), "in-sub\nmain\nbye\n");
+}
+
+#[test]
+fn syntax_errors_have_position() {
+    let out = zlom("echo b | | echo c");
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("linia 1, kolumna 10"), "stderr: {err}");
+    let out = zlom("echo \"unclosed");
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("linia 1, kolumna 6"), "stderr: {err}");
+    let out = zlom("if true; then echo x");
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(err.contains("linia 1"), "stderr: {err}");
+    assert!(err.contains("brak `fi`"), "stderr: {err}");
+}
+
+#[test]
+fn fd_allocation_and_dup() {
+    let dir = std::env::temp_dir().join(format!("zlom-fd-it-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("alloc.txt");
+    let f = file.display();
+    let out = zlom(&format!(
+        "exec {{fd}}>{f}; echo via >&$fd; exec {{fd}}>&-; cat {f}; echo fd=$fd"
+    ));
+    assert_eq!(stdout(&out), "via\nfd=10\n");
+    // exec N<plik + read -u N + <&N (plik lądujący na fd N).
+    let out = zlom(&format!(
+        "printf 'l1\\nl2\\n' > {f}; exec 3<{f}; read -u 3 a; read b <&3; echo \"$a $b\""
+    ));
+    assert_eq!(stdout(&out), "l1 l2\n");
+    // Dup z zamkniętego fd to błąd i komenda się nie wykonuje.
+    let out = zlom("echo hi >&10; echo rc=$?");
+    assert_eq!(stdout(&out), "rc=1\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shift_too_much_is_silent() {
+    let out = zlom("shift; echo rc=$?");
+    assert_eq!(stdout(&out), "rc=1\n");
+    assert!(out.stderr.is_empty(), "stderr: {:?}", out.stderr);
+    let out = zlom("set -- a; shift 2; echo rc=$?; echo $1");
+    assert_eq!(stdout(&out), "rc=1\na\n");
 }

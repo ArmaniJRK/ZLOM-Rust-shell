@@ -2,7 +2,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 fn usage() -> ExitCode {
-    eprintln!(
+    usage_to(true);
+    ExitCode::from(2)
+}
+
+fn usage_to(err: bool) {
+    let text = format!(
         "mouldc — kompilator języka MOULD do Rusta\n\
         mouldc build plik.mould [-o binarka] [--release]\n\
         mouldc run plik.mould [argumenty...]\n\
@@ -10,9 +15,14 @@ fn usage() -> ExitCode {
         mouldc emit plik.mould [-o plik.rs]\n\
         mouldc fmt plik.mould [--check] [-o plik.mould]\n\
         mouldc suggest [prefiks] [--file plik.mould] [--json]\n\
-        mouldc --version"
+        mouldc -h | --help\n\
+        mouldc --version\n"
     );
-    ExitCode::from(2)
+    if err {
+        eprint!("{text}");
+    } else {
+        print!("{text}");
+    }
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -49,8 +59,14 @@ fn main() -> ExitCode {
         println!("mouldc {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    if cmd == "--help" || cmd == "help" {
-        let _ = usage();
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        usage_to(false);
+        return ExitCode::SUCCESS;
+    }
+    if matches!(cmd, "build" | "run" | "check" | "emit" | "fmt" | "suggest")
+        && matches!(args.get(1).map(|s| s.as_str()), Some("-h" | "--help"))
+    {
+        usage_to(false);
         return ExitCode::SUCCESS;
     }
     if cmd == "fmt" {

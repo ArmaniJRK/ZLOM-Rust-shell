@@ -42,14 +42,20 @@ testy-swapsrv:
   script:
     - cd Programs/swapsrv && cargo test
 
-# Macierz platform (deklarowana): android-arm, android-arm64/aarch64,
-# termux-aarch64/arm, linux-x86_64/amd64, linux-i386/i686.
+# Macierz platform: android-arm, android-arm64/aarch64,
+# termux-aarch64/arm (ten sam triple co android), linux-x86_64/amd64,
+# linux-i386/i686 oraz przygotowane windows-x86_64 i
+# macos-aarch64/macos-x86_64. Windows/macOS to na razie tylko
+# cargo check (compile-only, bez uruchamiania na tych systemach);
+# workflow wyżej jest wyłączony (when: never, brak minut), więc
+# macierz niczego nie kosztuje do czasu włączenia CI.
 testy-platformy:
   extends: .zlom-test
   parallel:
     matrix:
-      - PLATFORMA: ["linux-x86_64", "linux-i386", "android-arm64", "android-arm"]
+      - PLATFORMA: ["linux-x86_64", "linux-i386", "android-arm64", "android-arm", "windows-x86_64", "macos-aarch64", "macos-x86_64"]
   script:
     - echo "platforma $PLATFORMA"
-    - rustup target add $(case $PLATFORMA in linux-x86_64) echo x86_64-unknown-linux-gnu;; linux-i386) echo i686-unknown-linux-gnu;; android-arm64) echo aarch64-linux-android;; android-arm) echo armv7-linux-androideabi;; esac)
-    - cd Programs/zlom && cargo check --target $(case $PLATFORMA in linux-x86_64) echo x86_64-unknown-linux-gnu;; linux-i386) echo i686-unknown-linux-gnu;; android-arm64) echo aarch64-linux-android;; android-arm) echo armv7-linux-androideabi;; esac)
+    - TRIPLE=$(case $PLATFORMA in linux-x86_64) echo x86_64-unknown-linux-gnu;; linux-i386) echo i686-unknown-linux-gnu;; android-arm64) echo aarch64-linux-android;; android-arm) echo armv7-linux-androideabi;; windows-x86_64) echo x86_64-pc-windows-gnu;; macos-aarch64) echo aarch64-apple-darwin;; macos-x86_64) echo x86_64-apple-darwin;; esac)
+    - rustup target add $TRIPLE
+    - cd Programs/zlom && cargo check --target $TRIPLE

@@ -1,0 +1,29 @@
+.TH TRANSLATE 1 "2026-12-30" "translate 0.4.0" "ZLOM"
+.SH NAZWA
+translate \- tłumacz kodu między językami przez wspólny IR
+.SH SKŁADNIA
+.B translate --from \fIjęzyk\fR --to \fIjęzyk\fR [plik] [-o wyjście]
+.br
+.B translate --run \fIplik\fR [-- argumenty]
+.br
+.SH OPIS
+Translations tłumaczy podzbiór kodu między Rust, Python, Kotlin, JavaScript/Node, C, C++, Ruby i MOULD przez wspólny IR z analizą typów. To nie pełna kompatybilność języków; macierz konstrukcji jest w README Translations. Programy język2język (py2rust itd.) mają ustaloną parę.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-\-version
+wersja
+.TP
+.B \-\-run
+przetłumacz i uruchom wynik
+.TP
+.B \-o PLIK
+plik wyjściowy zamiast stdout
+.SH ŚRODOWISKO
+brak
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), swapsrv(1), mouldc(1)

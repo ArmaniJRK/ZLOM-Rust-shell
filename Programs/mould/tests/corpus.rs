@@ -309,3 +309,23 @@ fn corpus_square_bracket_syntax() {
         "fn main[] {\n    print[42];\n}\n"
     );
 }
+
+#[test]
+fn help_flags_exit_zero_on_stdout() {
+    for args in [
+        &["-h"][..],
+        &["--help"][..],
+        &["help"][..],
+        &["build", "-h"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mouldc"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("mouldc build"),
+            "{args:?}"
+        );
+    }
+}

@@ -541,8 +541,11 @@ pub fn is_fork_bomb(text: &str) -> bool {
 /// wyszukiwania komend (klasyczne ryzyko: cudzy ./ls w katalogu).
 pub fn path_has_unsafe_entry(path: &str) -> bool {
     // Pusty wpis, `.` i każdy wpis względny zależą od bieżącego katalogu.
-    path.split(':')
-        .any(|entry| entry.is_empty() || !entry.starts_with('/'))
+    // Separator i bezwzględność zależą od platformy (os.rs):
+    // unix `:` + `/...`, Windows `;` + `C:\...`.
+    crate::os::split_path_list(path)
+        .iter()
+        .any(|entry| entry.is_empty() || !crate::os::path_entry_is_absolute(entry))
 }
 
 /// Czy ~/.zlomrc wolno wykonać: właściciel = bieżący uid i brak

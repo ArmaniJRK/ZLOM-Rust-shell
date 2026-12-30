@@ -107,8 +107,23 @@ linią JSON (przykład: `examples/plugins/witaj-rust/`).
 ## Uprawnienia
 
 `permissions` deklaruje: `fs_read`, `fs_write` (prefiksy ścieżek dla
-host.fs.*), `network`, `exec`, `env` (dodatkowe zmienne poza białą
+host.fs.*), `network`, `network_hosts` (allowlista hostów, np.
+`["example.com", "*.example.org"]`, dla `host.net.check`),
+`exec` + `exec_allow`, `env` (dodatkowe zmienne poza białą
 listą PATH/HOME/TERM/LANG; środowisko procesu jest czyszczone).
+Każda wtyczka ma własne uprawnienia z własnego manifestu.
+
+Limity per plugin — blok `limits` w manifeście:
+
+    limits {
+        cpu_secs = 3        # 0 = timeout + 5 s
+        memory_mb = 128     # domyślnie 512
+        max_output_kb = 64  # przycięcie wyjścia pluginu
+    }
+
+CPU/RAM egzekwuje setrlimit w procesie pluginu (też przy
+sandbox=full), czas — timeout manifestu (grupa procesów ginie),
+wyjście — cap z komunikatem na stderr.
 
 Uczciwy limit: uprawnienia egzekwuje host API i czyszczenie
 środowiska. W trybie `limits`/`off` plugin to osobny proces tego
@@ -130,17 +145,34 @@ API. Pełną izolację daje `sandbox = "full"`.
 
 ## Plugin native (.so)
 
-`kind = "native"` ładuje bibliotekę dlopen w proces powłoki. Symbole:
+`kind = "native"` ładuje bibliotekę dlopen w osobnym procesie
+pomocniczym (`zlom plugin-native-helper`), z limitami CPU/RAM/czasu
+i — przy `sandbox = "full"` — bubblewrap (sieć tylko przy
+`network = true`). Symbole:
 
     const char *zlom_plugin_api(void);            // np. "2.0"
     int zlom_plugin_run(const char *request_json,
                         char *out, size_t cap);   // status, tekst w out
 
-To kod w procesie hosta: **nie ma izolacji ani egzekwowania
-uprawnień**. Wymagane jest jawne zaufanie: `native_trust = true`
-w manifeście ORAZ flaga `--trust-native` przy `plugin run`, oraz
-`sandbox = "off"` w manifeście. Przykład:
+Wymagane jest jawne zaufanie: `native_trust = true` w manifeście
+ORAZ flaga `--trust-native` przy `plugin run`. Ładowanie w proces
+powłoki tylko za `--trust-native-inprocess` i `sandbox = "off"`
+(bez izolacji i egzekwowania uprawnień). Przykład:
 `examples/plugins/witaj-native/`.
+
+## Podpis i integralność paczki
+
+    plugin sign <katalog> [--key plik-klucza]
+    plugin verify <katalog|nazwa> [--key plik-klucza]
+    plugin install <katalog> [--key plik-klucza] [--require-signature]
+
+`plugin sign` pisze `plugin.integrity.rdza`: SHA-256 każdego pliku
+paczki i — z kluczem (`--key` albo `ZLOM_PLUGIN_SIGN_KEY`) —
+podpis HMAC-SHA256. Instalacja weryfikuje integralność przed
+kopiowaniem: zmieniony, brakujący albo dodatkowy plik, symlink
+i zły podpis odrzucają paczkę; podpisana paczka bez klucza też.
+To samo przy instalacji z rejestru SWAPSRV (przed zerowaniem
+`native_trust`).
 
 ## Rejestr przez SWAPSRV
 

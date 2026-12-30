@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- ZLOM: more precise parsing and bash conformance. `trap` for
+  every catchable signal plus EXIT/ERR (names, SIG prefix, numbers;
+  `trap ''` ignores, `trap -` removes, `trap -p/-l`), bash-style
+  trap reset in subshells (ignored signals stay ignored, `kill $$`
+  from a subshell reaches the parent, `kill $BASHPID` only the
+  subshell), `wait` interrupted by a trap (exit code 128+signal).
+  Syntax errors carry line and column (tokens carry positions,
+  source segments know their origin). File descriptors:
+  `exec {fd}>file` (allocates fd >= 10), `exec {fd}>&-`, fixed
+  `exec N<file` / `read -u N` / `<&N` (a file landing on the target
+  fd was being closed), dup from a closed fd is an error, fd > 255.
+  Plus `PIPESTATUS`, `$BASHPID`, silent oversized `shift` (code 1,
+  no message), `[1] pid` job notices only when interactive,
+  bash-style `printf %q`, and a bash conformance corpus
+  (tests/conformance.rs, 48 scripts: stdout + exit code under both
+  shells).
+
+- Help and man: `-h`/`--help` in every program (zlom, rdza,
+  cola, swapsrv, translate, mouldc, 56 language2language
+  programs), 62 man pages in man/*.1 (scripts/gen-man.py),
+  scripts/install-man.sh installer, `man` builtin in ZLOM.
+
+- MOULD 0.1.1: square brackets instead of parentheses (fn main[],
+  print[x]), mouldc fmt and mouldc suggest (ZLOM-style suggestions,
+  mouldc/MOULD word tables in ZLOM suggest), clean
+  permissions = fs_read, parser hardening and fuzz tests.
+
+- MOULD 0.1.0: new programming language (Programs/mould, .mould
+  files, mouldc to Rust via Translations IR), mould shapes checked
+  at compile time, in-code capabilities, .rdza manifest in source,
+  COLA/RDZA/ZLOM integration.
+
 - COLA native: SWAPSRV dependencies with semver requirements
   (`swapsrv:name@^1.2`, `~`, ranges, `1.x`, `latest`; bare x.y.z
   still exact), resolved from `GET /module/<name>`, `--offline`

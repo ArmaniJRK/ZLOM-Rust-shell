@@ -424,10 +424,8 @@ impl TuiState {
                 } else if entry.is_dir {
                     KeyOutcome::Quit(TuiAction::Cd(entry.path.to_string_lossy().to_string()))
                 } else {
-                    self.status = format!(
-                        "Plik: {} (Enter na katalogu = cd)",
-                        entry.path.display()
-                    );
+                    self.status =
+                        format!("Plik: {} (Enter na katalogu = cd)", entry.path.display());
                     KeyOutcome::None
                 }
             }
@@ -607,7 +605,43 @@ fn truncate_pad(text: &str, width: usize) -> String {
 }
 
 fn styled_line(text: &str, width: usize, style: LineStyle) -> String {
+    styled_line_themed(
+        text,
+        width,
+        style,
+        crate::theme::env_atom(),
+        crate::theme::env_color_mode(),
+    )
+}
+
+/// Zakładki/lista TUI: atom = nagłówek fioletowy, zaznaczenie na
+/// tle selection One Dark, dim komentarzowy, status żółty;
+/// bez atomu dotychczasowe style. NO_COLOR = czysty tekst.
+fn styled_line_themed(
+    text: &str,
+    width: usize,
+    style: LineStyle,
+    atom_theme: bool,
+    mode: crate::theme::ColorMode,
+) -> String {
+    use crate::theme::{atom, bg, fg, ColorMode, RESET};
     let plain = truncate_pad(&sanitize(text), width);
+    if mode == ColorMode::None {
+        return plain;
+    }
+    if atom_theme {
+        return match style {
+            LineStyle::Normal => format!("{}{plain}{RESET}", fg(mode, atom::FG, "")),
+            LineStyle::Header => format!("{}{plain}{RESET}", fg(mode, atom::PURPLE, "1")),
+            LineStyle::Selected => format!(
+                "{}{}{plain}{RESET}",
+                bg(mode, atom::SELECTION),
+                fg(mode, atom::FG, "1")
+            ),
+            LineStyle::Dim => format!("{}{plain}{RESET}", fg(mode, atom::COMMENT, "3")),
+            LineStyle::Status => format!("{}{plain}{RESET}", fg(mode, atom::YELLOW, "")),
+        };
+    }
     match style {
         LineStyle::Normal => plain,
         LineStyle::Header => format!("\x1b[1;36m{plain}\x1b[0m"),
@@ -659,7 +693,10 @@ fn list_rows(state: &TuiState) -> (Vec<String>, Option<usize>) {
                         .jobs
                         .iter()
                         .map(|job| {
-                            format!("[{}] {} (pid {}) {}", job.id, job.state, job.pid, job.command)
+                            format!(
+                                "[{}] {} (pid {}) {}",
+                                job.id, job.state, job.pid, job.command
+                            )
                         })
                         .collect(),
                     Some(selected),
@@ -709,9 +746,7 @@ fn help_line(state: &TuiState) -> &'static str {
         " Szukanie: pisz, strzałki wybierają, Enter wykonuje, Esc kończy szukanie"
     } else {
         match state.tab {
-            Tab::History => {
-                " Tab/1/2/3 widoki  / szukaj  ↑↓/j/k wybór  Enter wykonaj  q wyjście"
-            }
+            Tab::History => " Tab/1/2/3 widoki  / szukaj  ↑↓/j/k wybór  Enter wykonaj  q wyjście",
             Tab::Files => {
                 " Tab/1/2/3 widoki  ↑↓/j/k wybór  Enter cd  Backspace wyżej  r odśwież  q wyjście"
             }
@@ -832,7 +867,10 @@ fn terminal_size() -> (usize, usize) {
     {
         // struct winsize: ws_row, ws_col, ws_xpixel, ws_ypixel (u16).
         let mut winsize = [0u16; 4];
+        #[cfg(not(target_os = "macos"))]
         const TIOCGWINSZ: usize = 0x5413;
+        #[cfg(target_os = "macos")]
+        const TIOCGWINSZ: usize = 0x4008_7468;
         extern "C" {
             fn ioctl(fd: i32, request: usize, arg: *mut std::os::raw::c_void) -> i32;
         }
@@ -1012,10 +1050,11 @@ fn wait_key(last_size: &mut (usize, usize)) -> Option<Key> {
 /// wołającego (komenda z historii / zmiana katalogu / nic).
 /// Wymaga tty na stdin i stdout; inaczej błąd po polsku.
 pub fn run(shell: &mut Shell) -> Result<TuiAction, String> {
+    if !crate::os::capabilities().raw_terminal {
+        return Err(crate::os::unsupported_message("tui (tryb raw terminala)"));
+    }
     if !sys::isatty(0) || !sys::isatty(1) {
-        return Err(
-            "tui: wymaga terminala (stdin i stdout muszą być tty)".to_string(),
-        );
+        return Err("tui: wymaga terminala (stdin i stdout muszą być tty)".to_string());
     }
     let mut state = TuiState::from_shell(shell);
     let _guard = TerminalGuard::enter()?;
@@ -1243,9 +1282,7 @@ mod tests {
         state.handle_key(Key::Down);
         assert_eq!(
             state.handle_key(Key::Enter),
-            KeyOutcome::Quit(TuiAction::Cd(
-                dir.join("pod").to_string_lossy().to_string()
-            ))
+            KeyOutcome::Quit(TuiAction::Cd(dir.join("pod").to_string_lossy().to_string()))
         );
         // Enter na pliku: brak akcji, ścieżka w statusie.
         state.handle_key(Key::Down);
@@ -1315,16 +1352,29 @@ mod tests {
     #[test]
     fn frame_truncates_and_survives_tiny_terminal() {
         let mut state = state_with_history();
-        state.history[0] = "bardzo długa komenda z \x1b[31m wstrzyknięciem\ni nową linią"
-            .to_string();
-        for (width, height) in [(80, 24), (20, 6), (10, 4), (5, 3), (3, 2), (1, 1), (0, 0), (40, 0)] {
+        state.history[0] =
+            "bardzo długa komenda z \x1b[31m wstrzyknięciem\ni nową linią".to_string();
+        for (width, height) in [
+            (80, 24),
+            (20, 6),
+            (10, 4),
+            (5, 3),
+            (3, 2),
+            (1, 1),
+            (0, 0),
+            (40, 0),
+        ] {
             let frame = build_frame(&state, width, height);
             if width == 0 || height == 0 {
                 assert!(frame.is_empty());
                 continue;
             }
             let lines: Vec<&str> = frame.split("\r\n").collect();
-            assert!(lines.len() <= height, "{width}x{height}: {} linii", lines.len());
+            assert!(
+                lines.len() <= height,
+                "{width}x{height}: {} linii",
+                lines.len()
+            );
             for line in lines {
                 let visible = crate::editor::visible_width(line);
                 assert_eq!(visible, width, "{width}x{height}: {line:?}");

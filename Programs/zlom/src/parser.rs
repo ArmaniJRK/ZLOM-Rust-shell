@@ -11,11 +11,16 @@
 //! (brak `fi`, `done`, `}`...) — REPL dokłada wtedy kolejną linię (PS2),
 //! a [`is_complete`] jest do tego helperem.
 
-use crate::lexer::{is_valid_function_name, is_valid_name, tokenize, Part, RedirKind, Token, Word};
+use crate::lexer::{
+    is_valid_function_name, is_valid_name, tokenize, Part, Pos, RedirKind, Token, Word,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Redirect {
-    pub fd: u8, // 0 = stdin, 1 = stdout, 2 = stderr
+    pub fd: i32, // 0 = stdin, 1 = stdout, 2 = stderr; -1 przy {nazwa}>...
+    /// `{nazwa}>plik`: wykonawca przydziela wolny fd i zapisuje go
+    /// do zmiennej `nazwa`.
+    pub fd_var: Option<String>,
     pub kind: RedirKind,
     pub target: Option<Word>,
 }
@@ -151,7 +156,9 @@ impl CommandNode {
             CommandKind::If { .. } => "if ...; fi".to_string(),
             CommandKind::For { name, .. } => format!("for {name} ...; done"),
             CommandKind::Select { name, .. } => format!("select {name} ...; done"),
-            CommandKind::ArithFor { init, cond, step, .. } => {
+            CommandKind::ArithFor {
+                init, cond, step, ..
+            } => {
                 format!("for (({init}; {cond}; {step})); do ...; done")
             }
             CommandKind::While { until, .. } => {
@@ -198,33 +205,62 @@ pub struct CommandList {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParseError {
-    Incomplete(String),
-    Syntax(String),
+    Incomplete(String, Option<Pos>),
+    Syntax(String, Option<Pos>),
 }
 
 impl ParseError {
     pub fn message(&self) -> &str {
         match self {
-            ParseError::Incomplete(m) | ParseError::Syntax(m) => m,
+            ParseError::Incomplete(m, _) | ParseError::Syntax(m, _) => m,
         }
     }
     pub fn is_incomplete(&self) -> bool {
-        matches!(self, ParseError::Incomplete(_))
+        matches!(self, ParseError::Incomplete(_, _))
+    }
+    pub fn pos(&self) -> Option<Pos> {
+        match self {
+            ParseError::Incomplete(_, pos) | ParseError::Syntax(_, pos) => *pos,
+        }
+    }
+    pub fn with_pos(mut self, pos: Pos) -> ParseError {
+        match &mut self {
+            ParseError::Incomplete(_, slot) | ParseError::Syntax(_, slot) => {
+                if slot.is_none() {
+                    *slot = Some(pos);
+                }
+            }
+        }
+        self
+    }
+    /// Ten sam błąd z pozycją przesuniętą o początek segmentu źródła.
+    pub fn shifted(mut self, base_line: usize, base_col: usize) -> ParseError {
+        match &mut self {
+            ParseError::Incomplete(_, slot) | ParseError::Syntax(_, slot) => {
+                if let Some(pos) = slot {
+                    *pos = pos.shifted(base_line, base_col);
+                }
+            }
+        }
+        self
     }
 }
 
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message())
+        match self.pos() {
+            Some(pos) => write!(f, "{pos}: {}", self.message()),
+            None => write!(f, "{}", self.message()),
+        }
     }
 }
 
 fn syntax(msg: impl Into<String>) -> ParseError {
-    ParseError::Syntax(msg.into())
+    ParseError::Syntax(msg.into(), None)
 }
 
 fn incomplete(msg: impl Into<String>) -> ParseError {
-    ParseError::Incomplete(msg.into())
+    ParseError::Incomplete(msg.into(), None)
 }
 
 /// Czy wejście jest kompletną konstrukcją, czy REPL ma dokleić kolejną
@@ -244,21 +280,32 @@ pub fn is_complete(input: &str) -> bool {
 }
 
 pub fn parse(tokens: Vec<Token>) -> Result<CommandList, ParseError> {
+    let positions = vec![Pos { line: 1, col: 1 }; tokens.len()];
+    parse_pos(tokens.into_iter().zip(positions).collect())
+}
+
+/// Jak [`parse`], ale tokeny niosą pozycje ze źródła — błędy składni
+/// wskazują linię i kolumnę tokenu, przy którym parser stanął
+/// (przy urwanej konstrukcji: ostatniego tokenu).
+pub fn parse_pos(tokens: Vec<(Token, Pos)>) -> Result<CommandList, ParseError> {
+    let (tokens, positions): (Vec<Token>, Vec<Pos>) = tokens.into_iter().unzip();
     let mut parser = Parser {
         tokens,
+        positions,
         pos: 0,
         depth: 0,
     };
     let list = parser.parse_list(&[])?;
     parser.skip_separators();
     if let Some(token) = parser.peek() {
-        return Err(syntax(format!("nieoczekiwany token: {}", describe(token))));
+        return Err(parser.err_syntax(format!("nieoczekiwany token: {}", describe(token))));
     }
     Ok(list)
 }
 
 struct Parser {
     tokens: Vec<Token>,
+    positions: Vec<Pos>,
     pos: usize,
     /// Zagnieżdżenie konstrukcji — limit chroni stos przed
     /// złośliwym `((((...` (panic/DoS zamiast błędu składni).
@@ -266,6 +313,23 @@ struct Parser {
 }
 
 impl Parser {
+    /// Pozycja bieżącego tokenu; na końcu wejścia ostatniego tokenu.
+    fn current_pos(&self) -> Pos {
+        self.positions
+            .get(self.pos)
+            .or_else(|| self.positions.last())
+            .copied()
+            .unwrap_or(Pos { line: 1, col: 1 })
+    }
+
+    fn err_syntax(&self, msg: impl Into<String>) -> ParseError {
+        syntax(msg).with_pos(self.current_pos())
+    }
+
+    fn err_incomplete(&self, msg: impl Into<String>) -> ParseError {
+        incomplete(msg).with_pos(self.current_pos())
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -309,8 +373,8 @@ impl Parser {
                 self.next();
                 Ok(())
             }
-            _ if self.peek().is_none() => Err(incomplete(format!("brak `{keyword}`"))),
-            _ => Err(syntax(format!(
+            _ if self.peek().is_none() => Err(self.err_incomplete(format!("brak `{keyword}`"))),
+            _ => Err(self.err_syntax(format!(
                 "oczekiwano `{keyword}`, jest: {}",
                 self.peek().map(describe).unwrap_or("koniec")
             ))),
@@ -322,9 +386,9 @@ impl Parser {
     fn require_nonempty(&self, list: &CommandList, msg: &str) -> Result<(), ParseError> {
         if list.items.is_empty() {
             if self.peek().is_none() {
-                Err(incomplete(msg.to_string()))
+                Err(self.err_incomplete(msg.to_string()))
             } else {
-                Err(syntax(msg.to_string()))
+                Err(self.err_syntax(msg.to_string()))
             }
         } else {
             Ok(())
@@ -379,7 +443,9 @@ impl Parser {
                     | Token::CondEnd,
                 ) => break,
                 Some(other) => {
-                    return Err(syntax(format!("nieoczekiwany token: {}", describe(other))));
+                    return Err(
+                        self.err_syntax(format!("nieoczekiwany token: {}", describe(other)))
+                    );
                 }
             }
         }
@@ -453,9 +519,9 @@ impl Parser {
 
     fn parse_command(&mut self) -> Result<CommandNode, ParseError> {
         if self.depth >= 128 {
-            return Err(syntax(
-                "za głębokie zagnieżdżenie konstrukcji (limit 128)".to_string(),
-            ));
+            return Err(
+                self.err_syntax("za głębokie zagnieżdżenie konstrukcji (limit 128)".to_string())
+            );
         }
         self.depth += 1;
         let result = self.parse_command_inner();
@@ -465,7 +531,7 @@ impl Parser {
 
     fn parse_command_inner(&mut self) -> Result<CommandNode, ParseError> {
         match self.peek().cloned() {
-            None => Err(incomplete("brak komendy")),
+            None => Err(self.err_incomplete("brak komendy")),
             Some(Token::ArithCmd(expr)) => {
                 self.next();
                 let mut node = CommandNode::new(CommandKind::ArithCmd { expr });
@@ -479,12 +545,11 @@ impl Parser {
                 self.require_nonempty(&list, "pusta grupa { }")?;
                 match self.next() {
                     Some(Token::RBrace) => {}
-                    None => return Err(incomplete("brak `}`")),
+                    None => return Err(self.err_incomplete("brak `}`")),
                     Some(other) => {
-                        return Err(syntax(format!(
-                            "oczekiwano `}}`, jest: {}",
-                            describe(&other)
-                        )))
+                        return Err(
+                            self.err_syntax(format!("oczekiwano `}}`, jest: {}", describe(&other)))
+                        )
                     }
                 }
                 let mut node = CommandNode::new(CommandKind::Group {
@@ -499,12 +564,11 @@ impl Parser {
                 let list = self.parse_list(&[])?;
                 match self.next() {
                     Some(Token::RParen) => {}
-                    None => return Err(incomplete("brak `)`")),
+                    None => return Err(self.err_incomplete("brak `)`")),
                     Some(other) => {
-                        return Err(syntax(format!(
-                            "oczekiwano `)`, jest: {}",
-                            describe(&other)
-                        )))
+                        return Err(
+                            self.err_syntax(format!("oczekiwano `)`, jest: {}", describe(&other)))
+                        )
                     }
                 }
                 let mut node = CommandNode::new(CommandKind::Group {
@@ -526,7 +590,7 @@ impl Parser {
                         "coproc" => return self.parse_coproc(),
                         "function" => return self.parse_function_keyword(),
                         "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "in" => {
-                            return Err(syntax(format!("nieoczekiwane `{keyword}`")));
+                            return Err(self.err_syntax(format!("nieoczekiwane `{keyword}`")));
                         }
                         _ => {}
                     }
@@ -549,7 +613,9 @@ impl Parser {
                 self.parse_simple()
             }
             Some(Token::Redirect(_)) => self.parse_simple(),
-            Some(other) => Err(syntax(format!("nieoczekiwany token: {}", describe(&other)))),
+            Some(other) => {
+                Err(self.err_syntax(format!("nieoczekiwany token: {}", describe(&other))))
+            }
         }
     }
 
@@ -599,7 +665,7 @@ impl Parser {
                 let parts = split_arith_for(&expr);
                 let (init, cond, step) = match parts.as_slice() {
                     [a, b, c] => (a.clone(), b.clone(), c.clone()),
-                    _ => return Err(syntax("for ((...)) wymaga init; warunek; krok")),
+                    _ => return Err(self.err_syntax("for ((...)) wymaga init; warunek; krok")),
                 };
                 self.skip_separators();
                 self.expect_keyword("do")?;
@@ -619,11 +685,11 @@ impl Parser {
         let name = match self.next() {
             Some(Token::Word(word)) => match word.as_unquoted_literal() {
                 Some(name) if is_valid_name(&name) => name,
-                _ => return Err(syntax("zła nazwa zmiennej w for")),
+                _ => return Err(self.err_syntax("zła nazwa zmiennej w for")),
             },
-            None => return Err(incomplete("brak zmiennej w for")),
+            None => return Err(self.err_incomplete("brak zmiennej w for")),
             Some(other) => {
-                return Err(syntax(format!(
+                return Err(self.err_syntax(format!(
                     "oczekiwano zmiennej w for, jest: {}",
                     describe(&other)
                 )))
@@ -690,9 +756,9 @@ impl Parser {
         self.skip_newlines();
         let word = match self.next() {
             Some(Token::Word(word)) => word,
-            None => return Err(incomplete("brak słowa w case")),
+            None => return Err(self.err_incomplete("brak słowa w case")),
             Some(other) => {
-                return Err(syntax(format!(
+                return Err(self.err_syntax(format!(
                     "oczekiwano słowa w case, jest: {}",
                     describe(&other)
                 )))
@@ -706,7 +772,7 @@ impl Parser {
         loop {
             self.skip_separators();
             match self.peek() {
-                None => return Err(incomplete("brak `esac`")),
+                None => return Err(self.err_incomplete("brak `esac`")),
                 _ if self.peek_keyword().as_deref() == Some("esac") => {
                     self.next();
                     break;
@@ -723,9 +789,9 @@ impl Parser {
                     Some(Token::Word(pattern)) => patterns.push(pattern),
                     Some(Token::LBrace) => patterns.push(literal_word("{")),
                     Some(Token::RBrace) => patterns.push(literal_word("}")),
-                    None => return Err(incomplete("brak wzorca w case")),
+                    None => return Err(self.err_incomplete("brak wzorca w case")),
                     Some(other) => {
-                        return Err(syntax(format!(
+                        return Err(self.err_syntax(format!(
                             "oczekiwano wzorca w case, jest: {}",
                             describe(&other)
                         )))
@@ -740,9 +806,9 @@ impl Parser {
                         self.next();
                         break;
                     }
-                    None => return Err(incomplete("brak `)` po wzorcu case")),
+                    None => return Err(self.err_incomplete("brak `)` po wzorcu case")),
                     Some(other) => {
-                        return Err(syntax(format!(
+                        return Err(self.err_syntax(format!(
                             "oczekiwano `)` w case, jest: {}",
                             describe(other)
                         )))
@@ -764,12 +830,11 @@ impl Parser {
                     CaseTerm::Resume
                 }
                 _ if self.peek_keyword().as_deref() == Some("esac") => CaseTerm::Break,
-                None => return Err(incomplete("brak `esac`")),
+                None => return Err(self.err_incomplete("brak `esac`")),
                 Some(other) => {
-                    return Err(syntax(format!(
-                        "nieoczekiwany token w case: {}",
-                        describe(other)
-                    )))
+                    return Err(
+                        self.err_syntax(format!("nieoczekiwany token w case: {}", describe(other)))
+                    )
                 }
             };
             arms.push(CaseArm {
@@ -789,11 +854,11 @@ impl Parser {
         let name = match self.next() {
             Some(Token::Word(word)) => match word.as_unquoted_literal() {
                 Some(name) if is_valid_function_name(&name) => name,
-                _ => return Err(syntax("zła nazwa funkcji")),
+                _ => return Err(self.err_syntax("zła nazwa funkcji")),
             },
-            None => return Err(incomplete("brak nazwy funkcji")),
+            None => return Err(self.err_incomplete("brak nazwy funkcji")),
             Some(other) => {
-                return Err(syntax(format!(
+                return Err(self.err_syntax(format!(
                     "oczekiwano nazwy funkcji, jest: {}",
                     describe(&other)
                 )))
@@ -833,10 +898,10 @@ impl Parser {
             }
         }
         match self.peek() {
-            None => Err(incomplete("brak komendy po coproc")),
+            None => Err(self.err_incomplete("brak komendy po coproc")),
             Some(Token::Semi) | Some(Token::Newline) | Some(Token::And) | Some(Token::Or)
             | Some(Token::Pipe) | Some(Token::Amp) => {
-                Err(syntax("brak komendy po coproc"))
+                Err(self.err_syntax("brak komendy po coproc"))
             }
             _ => {
                 let body = self.parse_command()?;
@@ -859,23 +924,19 @@ impl Parser {
                 Some(Token::Or) => parts.push(CondPart::Or),
                 Some(Token::LParen) => parts.push(CondPart::LParen),
                 Some(Token::RParen) => parts.push(CondPart::RParen),
-                Some(Token::Redirect(op)) if op.kind == RedirKind::Read => {
-                    parts.push(CondPart::Lt)
-                }
+                Some(Token::Redirect(op)) if op.kind == RedirKind::Read => parts.push(CondPart::Lt),
                 Some(Token::Redirect(op)) if op.kind == RedirKind::Write => {
                     parts.push(CondPart::Gt)
                 }
-                None => return Err(incomplete("brak `]]`")),
+                None => return Err(self.err_incomplete("brak `]]`")),
                 Some(other) => {
-                    return Err(syntax(format!(
-                        "nieoczekiwany token w [[ ]]: {}",
-                        describe(&other)
-                    )))
+                    return Err(self
+                        .err_syntax(format!("nieoczekiwany token w [[ ]]: {}", describe(&other))))
                 }
             }
         }
         if parts.is_empty() {
-            return Err(syntax("puste [[ ]]"));
+            return Err(self.err_syntax("puste [[ ]]"));
         }
         let mut node = CommandNode::new(CommandKind::Cond { parts });
         node.redirects = self.parse_redirects()?;
@@ -906,9 +967,9 @@ impl Parser {
         let target = if needs_target {
             match self.next() {
                 Some(Token::Word(word)) => Some(word),
-                None => return Err(incomplete("brak pliku po przekierowaniu")),
+                None => return Err(self.err_incomplete("brak pliku po przekierowaniu")),
                 Some(other) => {
-                    return Err(syntax(format!(
+                    return Err(self.err_syntax(format!(
                         "brak pliku po przekierowaniu, jest: {}",
                         describe(&other)
                     )))
@@ -917,13 +978,18 @@ impl Parser {
         } else {
             None
         };
-        let fd = op.fd.unwrap_or(match op.kind {
-            RedirKind::Read | RedirKind::ReadWrite | RedirKind::Herestring => 0,
-            RedirKind::Heredoc { .. } => 0,
-            _ => 1,
+        let fd = op.fd.unwrap_or(if op.fd_var.is_some() {
+            -1 // przydzieli wykonawca ({nazwa}>...)
+        } else {
+            match op.kind {
+                RedirKind::Read | RedirKind::ReadWrite | RedirKind::Herestring => 0,
+                RedirKind::Heredoc { .. } => 0,
+                _ => 1,
+            }
         });
         Ok(Redirect {
             fd,
+            fd_var: op.fd_var,
             kind: op.kind,
             target,
         })
@@ -972,11 +1038,10 @@ impl Parser {
         }
         if cmd.words.is_empty() && cmd.assignments.is_empty() && cmd.redirects.is_empty() {
             return match self.peek() {
-                None => Err(incomplete("brak komendy")),
-                Some(other) => Err(syntax(format!(
-                    "nieoczekiwany token: {}",
-                    describe(other)
-                ))),
+                None => Err(self.err_incomplete("brak komendy")),
+                Some(other) => {
+                    Err(self.err_syntax(format!("nieoczekiwany token: {}", describe(other))))
+                }
             };
         }
         Ok(CommandNode::new(CommandKind::Simple(cmd)))
@@ -1044,7 +1109,10 @@ fn describe(token: &Token) -> &'static str {
 pub fn split_assignment(word: &Word) -> Option<Assignment> {
     let first = word.parts.first()?;
     let text = match first {
-        Part::Lit { text, quoted: false } => text,
+        Part::Lit {
+            text,
+            quoted: false,
+        } => text,
         _ => return None,
     };
     // Indeks z częściami słowa: map[$k]=v, map["a b"]=v, arr[$i]=v —
@@ -1098,7 +1166,11 @@ pub fn split_assignment(word: &Word) -> Option<Assignment> {
 fn split_assignment_subscript(word: &Word, name: &str) -> Option<Assignment> {
     let mut index = String::new();
     for (idx, part) in word.parts.iter().enumerate().skip(1) {
-        if let Part::Lit { text, quoted: false } = part {
+        if let Part::Lit {
+            text,
+            quoted: false,
+        } = part
+        {
             if let Some(close) = text.find("]=") {
                 index.push_str(&text[..close]);
                 let mut value_parts = Vec::new();
@@ -1147,7 +1219,10 @@ fn split_assignment_subscript(word: &Word, name: &str) -> Option<Assignment> {
 fn part_raw_text(part: &Part) -> String {
     match part {
         Part::Lit { text, quoted: true } => format!("\"{text}\""),
-        Part::Lit { text, quoted: false } => text.clone(),
+        Part::Lit {
+            text,
+            quoted: false,
+        } => text.clone(),
         Part::Var { name, .. } => format!("${name}"),
         Part::Param { raw, .. } => format!("${{{raw}}}"),
         Part::Special { kind, .. } => format!("${kind}"),
@@ -1286,7 +1361,10 @@ mod tests {
         ));
         assert!(matches!(
             first_kind("{ echo a; echo b; } >out"),
-            CommandKind::Group { subshell: false, .. }
+            CommandKind::Group {
+                subshell: false,
+                ..
+            }
         ));
         assert!(matches!(
             first_kind("(cd /; pwd)"),
@@ -1346,13 +1424,26 @@ mod tests {
     }
 
     #[test]
+    fn error_positions() {
+        let err = parse_pos(crate::lexer::tokenize_pos("echo b | | echo c").unwrap()).unwrap_err();
+        assert_eq!(
+            err.pos(),
+            Some(crate::lexer::Pos { line: 1, col: 10 }),
+            "błąd: {err}"
+        );
+        // `for i in; do` to poprawna pusta lista słów (jak w bashu).
+        assert!(parse(tokenize("for i in; do echo x; done").unwrap()).is_ok());
+        assert!(parse(tokenize("for i in do echo x; done").unwrap()).is_err());
+    }
+
+    #[test]
     fn incomplete_detection() {
         // Kompletne:
         assert!(is_complete("echo hi"));
         assert!(is_complete("if true; then echo; fi"));
         assert!(is_complete(""));
         assert!(is_complete("fi")); // błąd składni, ale kompletny
-        // Niedokończone (PS2):
+                                    // Niedokończone (PS2):
         assert!(!is_complete("echo 'abc"));
         assert!(!is_complete("echo \"abc"));
         assert!(!is_complete("echo $(echo hi"));

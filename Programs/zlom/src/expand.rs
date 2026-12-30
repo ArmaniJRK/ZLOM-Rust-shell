@@ -352,7 +352,7 @@ fn set_expand_error(shell: &mut Shell, msg: String) {
 fn eval_special(shell: &mut Shell, kind: char) -> Expanded {
     match kind {
         '?' => Expanded::Single(shell.last_status.to_string()),
-        '$' => Expanded::Single(std::process::id().to_string()),
+        '$' => Expanded::Single(shell.pid.to_string()),
         '#' => Expanded::Single(shell.positional().len().to_string()),
         '@' => Expanded::Multi(shell.positional().to_vec()),
         '*' => Expanded::Single(shell.positional().join(&ifs_joiner(shell))),

@@ -1,0 +1,29 @@
+.TH C2RUBY 1 "2026-12-30" "c2ruby 0.4.0" "ZLOM"
+.SH NAZWA
+c2ruby \- tłumacz kodu C \-> Ruby
+.SH SKŁADNIA
+.B c2ruby [plik.c] [-o wyjście.rb]
+.br
+.B c2ruby [plik.c] --run [-- argumenty]
+.br
+.SH OPIS
+Tłumaczy podzbiór kodu C na Ruby przez wspólny IR Translations. Bez pliku wejściowego czyta stdin, bez \-o pisze na stdout. \-\-run tłumaczy i uruchamia wynik. To nie pełna kompatybilność języków.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-\-version
+wersja
+.TP
+.B \-o PLIK
+plik wyjściowy
+.TP
+.B \-\-run
+przetłumacz i uruchom
+.SH ŚRODOWISKO
+brak
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+translate(1), zlom(1)

@@ -1,0 +1,42 @@
+.TH COLA 1 "2026-12-30" "cola 0.7.0" "ZLOM"
+.SH NAZWA
+cola \- natywny builder w miejscu cargo i make
+.SH SKŁADNIA
+.B cola build|check|test|run|clean [--release]
+.br
+.B cola [cel-make] [-j N] [-C katalog]
+.br
+.B cola apk build|check|install|run
+.br
+.B cola chimera
+.br
+.B cola maltego export
+.br
+.B cola doctor
+.br
+.B cola doc
+.br
+.SH OPIS
+COLA buduje projekty z manifestem Cola.rdza/Cargo.rdza bezpośrednio przez rustc, bez cargo i bez TOML. Zależności path: i swapsrv:nazwa@wersja (semver), workspace'y, cache przyrostowy, lockfile cola.lock.rdza. Komendy cargo deleguje do prawdziwego cargo tylko w trybie zgodności.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-V, \-\-version
+wersja COLA i delegowanego cargo
+.TP
+.B \-\-release
+build zoptymalizowany
+.TP
+.B \-\-target PLATFORMA
+platforma docelowa, np. android\-arm64
+.TP
+.B \-\-compat\-cargo
+generuj Cargo.toml (zgodność)
+.SH ŚRODOWISKO
+COLA_REAL_CARGO, SWAPSRV_URL, SWAPSRV_TOKEN
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), swapsrv(1), translate(1), mouldc(1)

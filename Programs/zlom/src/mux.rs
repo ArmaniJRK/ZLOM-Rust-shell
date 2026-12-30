@@ -19,22 +19,115 @@
 //! Kolory: emulator trzyma atrybuty SGR komórki (fg/bg 16/256/RGB,
 //! bold/dim/italic/underline/reverse) i odtwarza je w klatce.
 //!
-//! Uczciwe limity wobec tmux: emulator terminala jest minimalny
-//! (siatka komórek z SGR, kursor, czyszczenie, scrollback;
-//! ekran alternatywny jest ignorowany, więc programy pełnoekranowe
-//! rysują w głównym buforze i ich wyjście trafia do scrollbacku;
-//! znaki szerokie liczone jako 1, brak myszy i kopiowania zaznaczenia
-//! do schowka — tryb kopiowania tylko przewija), jeden klient
-//! na sesję, okna bez nazw automatycznych z komendy i bez
-//! przesuwania/łączenia okien, tylko Linux/Android (PTY /dev/ptmx).
+//! Wielu klientów naraz na sesję; udostępnianie innemu
+//! użytkownikowi: `mux share <nazwa> [--rw]` generuje token,
+//! gość `mux attach <nazwa> --guest --token T` jest read-only
+//! (wejście odrzucane poza Ctrl-B d), właściciel rozpoznawany
+//! po UID socketa (SO_PEERCRED), `mux unshare` cofa. Daemon
+//! przeżywa zamknięcie aplikacji klienta (setsid); układ
+//! paneli autosave do `<nazwa>.layout.rdza`, odtwarzanie
+//! `mux new <nazwa> --restore` (nowe procesy, ten sam układ/cwd).
+//! Schowek: zaznaczanie w trybie kopiowania (v, ruch, y) i myszą
+//! (przeciąganie), kopiowanie OSC 52 + clipboard.txt, wklejanie
+//! Ctrl-B ]. Mysz SGR: klik fokus, kółko scroll; aplikacja
+//! panelu ze zgłoszoną myszą dostaje zdarzenia sama. Ekran
+//! alternatywny (1049/47), region przewijania, IL/DL/DCH/ICH,
+//! znaki szerokie Unicode (CJK/emoji = 2 komórki).
+//!
+//! Uczciwe limity wobec tmux: emulator minimalny (znaki łączące
+//! pomijane, brak grapheme clusters i reflow przy resize,
+//! copy/rename wspólne dla klientów właściciela, rozmiar sesji
+//! pod najmniejszego właściciela, restore nie odtwarza procesów
+//! ani scrollbacku), tylko Linux/Android (PTY /dev/ptmx).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+
+// Windows: brak socketów unix/PTY w tym wydaniu. Stub pozwala
+// skompilować resztę modułu (siatka VT, layout, testy), a run_cli/
+// run_daemon_opts zgłaszają jasny błąd przed użyciem socketa.
+#[cfg(not(unix))]
+mod win_stub {
+    use std::io::{Read, Write};
+    use std::path::Path;
+
+    pub trait AsRawFd {
+        fn as_raw_fd(&self) -> i32;
+    }
+    impl AsRawFd for std::fs::File {
+        fn as_raw_fd(&self) -> i32 {
+            -1
+        }
+    }
+
+    fn unsupported() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "mux: niedostępne na Windows (brak PTY/socketów unix)",
+        )
+    }
+
+    pub struct UnixStream;
+    impl UnixStream {
+        pub fn connect<P: AsRef<Path>>(_path: P) -> std::io::Result<UnixStream> {
+            Err(unsupported())
+        }
+        pub fn set_read_timeout(
+            &self,
+            _timeout: Option<std::time::Duration>,
+        ) -> std::io::Result<()> {
+            Err(unsupported())
+        }
+        pub fn set_nonblocking(&self, _nonblocking: bool) -> std::io::Result<()> {
+            Err(unsupported())
+        }
+    }
+    impl Read for UnixStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(unsupported())
+        }
+    }
+    impl Write for UnixStream {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(unsupported())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(unsupported())
+        }
+    }
+    impl AsRawFd for UnixStream {
+        fn as_raw_fd(&self) -> i32 {
+            -1
+        }
+    }
+
+    pub struct UnixListener;
+    impl UnixListener {
+        pub fn bind<P: AsRef<Path>>(_path: P) -> std::io::Result<UnixListener> {
+            Err(unsupported())
+        }
+        pub fn set_nonblocking(&self, _nonblocking: bool) -> std::io::Result<()> {
+            Err(unsupported())
+        }
+        pub fn accept(&self) -> std::io::Result<(UnixStream, ())> {
+            Err(unsupported())
+        }
+    }
+    impl AsRawFd for UnixListener {
+        fn as_raw_fd(&self) -> i32 {
+            -1
+        }
+    }
+}
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+#[cfg(not(unix))]
+use win_stub::{AsRawFd, UnixListener, UnixStream};
 
 // ---------------------------------------------------------------------------
 // Siatka terminala (minimalny emulator VT)
@@ -141,6 +234,16 @@ pub struct Grid {
     /// Ile linii widok jest cofnięty w scrollback (0 = na żywo).
     pub scroll_offset: usize,
     cur: Attr,
+    /// Bufor alternatywny (programy pełnoekranowe): zapisany ekran
+    /// główny z kursorem, None = ekran główny aktywny.
+    alt_saved: Option<(Vec<Vec<Cell>>, usize, usize)>,
+    /// Tryb myszy zgłoszony przez aplikację: 0, 1000, 1002 albo 1003.
+    pub mouse_mode: u16,
+    pub sgr_mouse: bool,
+    pub bracketed_paste: bool,
+    pub cursor_visible: bool,
+    scroll_top: usize,
+    scroll_bottom: usize,
     pending: Vec<u8>,
     escape: Vec<u8>,
     in_escape: bool,
@@ -162,6 +265,13 @@ impl Grid {
             scrollback_cap: cap.min(MAX_SCROLLBACK),
             scroll_offset: 0,
             cur: Attr::default(),
+            alt_saved: None,
+            mouse_mode: 0,
+            sgr_mouse: false,
+            bracketed_paste: false,
+            cursor_visible: true,
+            scroll_top: 0,
+            scroll_bottom: rows.max(1) - 1,
             pending: Vec::new(),
             escape: Vec::new(),
             in_escape: false,
@@ -191,6 +301,8 @@ impl Grid {
         self.rows = rows;
         self.cx = self.cx.min(cols - 1);
         self.cy = self.cy.min(rows - 1);
+        self.scroll_top = self.scroll_top.min(rows - 1);
+        self.scroll_bottom = rows - 1;
         self.scroll_offset = self.scroll_offset.min(self.scrollback.len());
     }
 
@@ -224,22 +336,114 @@ impl Grid {
 
     fn newline(&mut self) {
         self.cx = 0;
-        if self.cy + 1 >= self.rows {
-            self.scroll_up();
-        } else {
+        if self.cy == self.scroll_bottom {
+            self.scroll_region_up(1);
+        } else if self.cy + 1 < self.rows {
             self.cy += 1;
         }
     }
 
+    fn scroll_region_up(&mut self, n: usize) {
+        for _ in 0..n {
+            if self.scroll_top == 0 && self.scroll_bottom + 1 >= self.rows {
+                self.scroll_up();
+            } else {
+                let top = self.cells.remove(self.scroll_top);
+                let _ = top;
+                let blank = vec![Cell::default(); self.cols];
+                self.cells.insert(self.scroll_bottom, blank);
+            }
+        }
+    }
+
+    fn scroll_region_down(&mut self, n: usize) {
+        for _ in 0..n {
+            self.cells.remove(self.scroll_bottom);
+            let blank = vec![Cell::default(); self.cols];
+            self.cells.insert(self.scroll_top, blank);
+        }
+    }
+
     fn put_char(&mut self, c: char) {
-        if self.cx >= self.cols {
+        let width = char_width(c);
+        if width == 0 {
+            return; // znaki łączące: pomijane (komórka trzyma 1 znak)
+        }
+        if self.cx + width > self.cols {
             self.newline();
         }
         self.cells[self.cy][self.cx] = Cell {
             ch: c,
             attr: self.cur,
         };
-        self.cx += 1;
+        if width == 2 && self.cx + 1 < self.cols {
+            // Komórka kontynuacji szerokiego znaku.
+            self.cells[self.cy][self.cx + 1] = Cell {
+                ch: '\0',
+                attr: self.cur,
+            };
+        }
+        self.cx += width;
+    }
+
+    #[allow(dead_code)]
+    pub fn alt_active(&self) -> bool {
+        self.alt_saved.is_some()
+    }
+
+    fn enter_alt(&mut self) {
+        if self.alt_saved.is_none() {
+            let blank = vec![vec![Cell::default(); self.cols]; self.rows];
+            let saved = std::mem::replace(&mut self.cells, blank);
+            self.alt_saved = Some((saved, self.cx, self.cy));
+            self.cx = 0;
+            self.cy = 0;
+            self.scroll_offset = 0;
+        }
+    }
+
+    fn exit_alt(&mut self) {
+        if let Some((saved, cx, cy)) = self.alt_saved.take() {
+            self.cells = saved;
+            self.cx = cx.min(self.cols - 1);
+            self.cy = cy.min(self.rows - 1);
+            self.resize(self.cols, self.rows);
+        }
+    }
+
+    /// Tekst zaznaczenia w koordynatach widoku (wiersze view_rows),
+    /// końce włącznie, kolejność dowolna.
+    pub fn extract_text(&self, x1: usize, y1: usize, x2: usize, y2: usize) -> String {
+        let (mut ax, mut ay, mut bx, mut by) = (x1, y1, x2, y2);
+        if (ay, ax) > (by, bx) {
+            std::mem::swap(&mut ax, &mut bx);
+            std::mem::swap(&mut ay, &mut by);
+        }
+        let rows = self.view_rows();
+        let mut lines = Vec::new();
+        for (y, row) in rows
+            .iter()
+            .enumerate()
+            .take(by.min(rows.len().saturating_sub(1)) + 1)
+            .skip(ay)
+        {
+            let row = *row;
+            let from = if y == ay { ax } else { 0 };
+            let to = if y == by {
+                bx
+            } else {
+                row.len().saturating_sub(1)
+            };
+            let text: String = row
+                .iter()
+                .skip(from)
+                .take(to.saturating_sub(from) + 1)
+                .map(|c| c.ch)
+                .filter(|c| *c != '\0')
+                .collect();
+            lines.push(text.trim_end().to_string());
+        }
+        lines.join("\n")
     }
 
     /// Przewija widok o `delta` linii (dodatnie = w historię).
@@ -437,6 +641,29 @@ impl Grid {
             .collect();
         let nums: Vec<usize> = params.split(';').map(|p| p.parse().unwrap_or(0)).collect();
         let n = nums.first().copied().unwrap_or(0).max(1);
+        // Tryby prywatne DEC: CSI ? ... h/l (alt screen, mysz, kursor).
+        if escape.get(1) == Some(&b'?') && matches!(final_byte, b'h' | b'l') {
+            let on = final_byte == b'h';
+            for mode in &nums {
+                match mode {
+                    47 | 1047 | 1049 => {
+                        if on {
+                            self.enter_alt();
+                        } else {
+                            self.exit_alt();
+                        }
+                    }
+                    25 => self.cursor_visible = on,
+                    1000 | 1002 | 1003 => {
+                        self.mouse_mode = if on { *mode as u16 } else { 0 };
+                    }
+                    1006 => self.sgr_mouse = on,
+                    2004 => self.bracketed_paste = on,
+                    _ => {}
+                }
+            }
+            return;
+        }
         match final_byte {
             b'A' => self.cy = self.cy.saturating_sub(n),
             b'B' => self.cy = (self.cy + n).min(self.rows - 1),
@@ -509,6 +736,69 @@ impl Grid {
                     self.cells[self.cy][x] = blank;
                 }
             }
+            b'r' => {
+                // Region przewijania DECSTBM.
+                let top = nums.first().copied().unwrap_or(1).saturating_sub(1);
+                let bottom = nums
+                    .get(1)
+                    .copied()
+                    .unwrap_or(self.rows)
+                    .saturating_sub(1)
+                    .min(self.rows - 1);
+                if top < bottom {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bottom;
+                } else {
+                    self.scroll_top = 0;
+                    self.scroll_bottom = self.rows - 1;
+                }
+                self.cx = 0;
+                self.cy = self.scroll_top;
+            }
+            b'L' => {
+                // Wstaw linie w regionie (IL).
+                if self.cy >= self.scroll_top && self.cy <= self.scroll_bottom {
+                    for _ in 0..n.min(self.scroll_bottom - self.cy + 1) {
+                        self.cells.remove(self.scroll_bottom);
+                        self.cells.insert(self.cy, vec![Cell::default(); self.cols]);
+                    }
+                }
+            }
+            b'M' => {
+                if self.cy >= self.scroll_top && self.cy <= self.scroll_bottom {
+                    for _ in 0..n.min(self.scroll_bottom - self.cy + 1) {
+                        self.cells.remove(self.cy);
+                        self.cells
+                            .insert(self.scroll_bottom, vec![Cell::default(); self.cols]);
+                    }
+                }
+            }
+            b'P' => {
+                // Usuń znaki (DCH).
+                let row = &mut self.cells[self.cy];
+                for _ in 0..n.min(self.cols - self.cx) {
+                    row.remove(self.cx);
+                    row.push(Cell::default());
+                }
+            }
+            b'@' => {
+                // Wstaw puste znaki (ICH).
+                let row = &mut self.cells[self.cy];
+                for _ in 0..n.min(self.cols - self.cx) {
+                    row.insert(self.cx, Cell::default());
+                    row.truncate(self.cols);
+                }
+            }
+            b'X' => {
+                for x in self.cx..(self.cx + n).min(self.cols) {
+                    self.cells[self.cy][x] = Cell::default();
+                }
+            }
+            b'S' => self.scroll_region_up(n),
+            b'T' => self.scroll_region_down(n),
+            b'd' => self.cy = n.saturating_sub(1).min(self.rows - 1),
+            b'`' | b'a' => self.cx = (self.cx + n).min(self.cols - 1),
+            b'e' => self.cy = (self.cy + n).min(self.rows - 1),
             _ => {}
         }
     }
@@ -520,6 +810,7 @@ impl Grid {
             .map(|row| {
                 row.iter()
                     .map(|c| c.ch)
+                    .filter(|c| *c != '\0')
                     .collect::<String>()
                     .trim_end()
                     .to_string()
@@ -535,6 +826,7 @@ impl Grid {
             .map(|row| {
                 row.iter()
                     .map(|c| c.ch)
+                    .filter(|c| *c != '\0')
                     .collect::<String>()
                     .trim_end()
                     .to_string()
@@ -555,6 +847,9 @@ pub fn render_row(cells: &[Cell]) -> String {
     let mut out = String::new();
     let mut cur = Attr::default();
     for cell in &cells[..end] {
+        if cell.ch == '\0' {
+            continue;
+        }
         if cell.attr != cur {
             out.push_str(&cell.attr.to_sgr());
             cur = cell.attr;
@@ -565,6 +860,73 @@ pub fn render_row(cells: &[Cell]) -> String {
         out.push_str("\x1b[0m");
     }
     out
+}
+
+/// Szerokość znaku w komórkach terminala: 0 łączące, 2 szerokie
+/// (CJK, emoji), 1 reszta. Zakresy wg Unicode East Asian Width.
+pub fn char_width(c: char) -> usize {
+    let cp = c as u32;
+    if cp < 0x20 || (0x7f..0xa0).contains(&cp) {
+        return 0;
+    }
+    if (0x300..0x370).contains(&cp) // znaki łączące
+        || (0x483..0x48a).contains(&cp)
+        || (0x591..0x5c8).contains(&cp)
+        || (0x610..0x61b).contains(&cp)
+        || (0x64b..0x660).contains(&cp)
+        || (0x20d0..0x2100).contains(&cp)
+        || (0xfe00..0xfe10).contains(&cp)
+        || (0xfe20..0xfe30).contains(&cp)
+        || cp == 0x200b
+        || cp == 0xfeff
+    {
+        return 0;
+    }
+    if (0x1100..0x1160).contains(&cp)
+        || (0x2e80..0xa4cf).contains(&cp)
+        || (0xac00..0xd7a4).contains(&cp)
+        || (0xf900..0xfaff).contains(&cp)
+        || (0xfe10..0xfe19).contains(&cp)
+        || (0xfe30..0xfe6f).contains(&cp)
+        || (0xff00..0xff60).contains(&cp)
+        || (0xffe0..0xffe6).contains(&cp)
+        || (0x1f300..0x1f650).contains(&cp)
+        || (0x1f900..0x1f9ff).contains(&cp)
+        || (0x20000..0x3fffd).contains(&cp)
+    {
+        return 2;
+    }
+    1
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Sekwencja OSC 52: ustaw schowek terminala klienta.
+pub fn osc52_copy(text: &str) -> String {
+    format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
 }
 
 // ---------------------------------------------------------------------------
@@ -644,6 +1006,69 @@ impl Layout {
         }
     }
 
+    /// Kodowanie układu do zapisu: L<n> liść (indeks kolejności),
+    /// V(a,b) podział pionowy, H(a,b) poziomy.
+    pub fn encode(&self, order: &[usize]) -> String {
+        match self {
+            Layout::Leaf(id) => format!("L{}", order.iter().position(|x| x == id).unwrap_or(0)),
+            Layout::Split { vertical, a, b } => format!(
+                "{}({},{})",
+                if *vertical { "V" } else { "H" },
+                a.encode(order),
+                b.encode(order)
+            ),
+        }
+    }
+
+    pub fn decode(text: &str, ids: &[usize]) -> Option<Layout> {
+        fn parse(chars: &[char], pos: &mut usize, ids: &[usize]) -> Option<Layout> {
+            match chars.get(*pos)? {
+                'L' => {
+                    *pos += 1;
+                    let start = *pos;
+                    while chars.get(*pos).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                        *pos += 1;
+                    }
+                    let index: usize =
+                        chars[start..*pos].iter().collect::<String>().parse().ok()?;
+                    Some(Layout::Leaf(*ids.get(index)?))
+                }
+                kind @ ('V' | 'H') => {
+                    let vertical = *kind == 'V';
+                    *pos += 1;
+                    if chars.get(*pos) != Some(&'(') {
+                        return None;
+                    }
+                    *pos += 1;
+                    let a = parse(chars, pos, ids)?;
+                    if chars.get(*pos) != Some(&',') {
+                        return None;
+                    }
+                    *pos += 1;
+                    let b = parse(chars, pos, ids)?;
+                    if chars.get(*pos) != Some(&')') {
+                        return None;
+                    }
+                    *pos += 1;
+                    Some(Layout::Split {
+                        vertical,
+                        a: Box::new(a),
+                        b: Box::new(b),
+                    })
+                }
+                _ => None,
+            }
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut pos = 0;
+        let layout = parse(&chars, &mut pos, ids)?;
+        if pos == chars.len() {
+            Some(layout)
+        } else {
+            None
+        }
+    }
+
     pub fn rects(&self, area: Rect, out: &mut HashMap<usize, Rect>) {
         match self {
             Layout::Leaf(id) => {
@@ -684,11 +1109,26 @@ impl Layout {
 
 mod ffi {
     use std::os::raw::{c_int, c_void};
+    #[cfg(unix)]
     extern "C" {
         pub fn ioctl(fd: c_int, request: usize, arg: *mut c_void) -> c_int;
         pub fn setsid() -> c_int;
         #[link_name = "poll"]
         pub fn poll_ffi(fds: *mut c_void, nfds: u64, timeout: c_int) -> c_int;
+    }
+    // Windows: te same sygnatury jako stuby (mux i tak zgłasza
+    // jasny błąd wcześniej; chodzi o linkowanie bez symboli POSIX).
+    #[cfg(not(unix))]
+    pub unsafe fn ioctl(_fd: c_int, _request: usize, _arg: *mut c_void) -> c_int {
+        -1
+    }
+    #[cfg(not(unix))]
+    pub unsafe fn setsid() -> c_int {
+        -1
+    }
+    #[cfg(not(unix))]
+    pub unsafe fn poll_ffi(_fds: *mut c_void, _nfds: u64, _timeout: c_int) -> c_int {
+        -1
     }
     #[repr(C)]
     pub struct PollFd {
@@ -785,8 +1225,10 @@ pub fn session_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("ZLOM_MUX_DIR") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".zlom").join("mux")
+    match crate::os::zlom_dir() {
+        Some(dir) => dir.join("mux"),
+        None => PathBuf::from(".zlom").join("mux"),
+    }
 }
 
 pub fn valid_session_name(name: &str) -> bool {
@@ -800,6 +1242,114 @@ pub fn valid_session_name(name: &str) -> bool {
 
 fn socket_path(name: &str) -> PathBuf {
     session_dir().join(format!("{name}.sock"))
+}
+
+fn token_path(name: &str) -> PathBuf {
+    session_dir().join(format!("{name}.token"))
+}
+
+fn layout_path(name: &str) -> PathBuf {
+    session_dir().join(format!("{name}.layout.rdza"))
+}
+
+fn clipboard_path() -> PathBuf {
+    session_dir().join("clipboard.txt")
+}
+
+pub fn read_clipboard() -> String {
+    std::fs::read_to_string(clipboard_path()).unwrap_or_default()
+}
+
+pub fn write_clipboard(text: &str) {
+    if ensure_session_dir().is_ok() {
+        let path = clipboard_path();
+        if std::fs::write(&path, text).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
+/// Token udostępnienia: losowy hex z /dev/urandom, plik 0600.
+/// Format pliku: "<token> guest|rw".
+fn generate_token() -> String {
+    let mut buf = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut buf);
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        buf[..16].copy_from_slice(&now.to_le_bytes().repeat(2)[..16]);
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn read_token_file(name: &str) -> Option<(String, bool)> {
+    let text = std::fs::read_to_string(token_path(name)).ok()?;
+    let mut parts = text.split_whitespace();
+    let token = parts.next()?.to_string();
+    let rw = parts.next() == Some("rw");
+    Some((token, rw))
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as usize;
+    }
+    diff == 0
+}
+
+/// UID procesu po drugiej stronie socketa (SO_PEERCRED, Linux/
+/// Android). macOS/Windows: None (mux tam i tak niedostępny).
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_uid(_stream: &UnixStream) -> Option<u32> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    #[repr(C)]
+    struct Ucred {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    extern "C" {
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut std::os::raw::c_void,
+            optlen: *mut u32,
+        ) -> i32;
+    }
+    let mut cred = Ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<Ucred>() as u32;
+    let result = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            1,  // SOL_SOCKET
+            17, // SO_PEERCRED
+            &mut cred as *mut Ucred as *mut std::os::raw::c_void,
+            &mut len,
+        )
+    };
+    if result == 0 {
+        Some(cred.uid)
+    } else {
+        None
+    }
 }
 
 fn ensure_session_dir() -> Result<PathBuf, String> {
@@ -843,15 +1393,17 @@ pub fn list_sessions() -> Vec<String> {
     names
 }
 
-fn start_daemon(name: &str, cwd: &Path) -> Result<(), String> {
+fn start_daemon_opts(name: &str, cwd: &Path, restore: bool) -> Result<(), String> {
     ensure_session_dir()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log_path = session_dir().join(format!("{name}.log"));
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
+    command.args(["mux-daemon", name]).arg(cwd);
+    if restore {
+        command.arg("--restore");
+    }
     command
-        .args(["mux-daemon", name])
-        .arg(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
@@ -878,6 +1430,10 @@ fn start_daemon(name: &str, cwd: &Path) -> Result<(), String> {
 }
 
 fn attach(name: &str) -> i32 {
+    attach_opts(name, None, false)
+}
+
+fn attach_opts(name: &str, token: Option<&str>, guest: bool) -> i32 {
     let mut stream = match UnixStream::connect(socket_path(name)) {
         Ok(stream) => stream,
         Err(e) => {
@@ -887,15 +1443,18 @@ fn attach(name: &str) -> i32 {
     };
     let cols = crate::sys::terminal_width(1).unwrap_or(80);
     let rows = terminal_height().unwrap_or(24);
-    if stream
-        .write_all(format!("ATTACH {cols} {rows}\n").as_bytes())
-        .is_err()
-    {
+    let hello = format!(
+        "ATTACH {cols} {rows} {} {}\n",
+        token.unwrap_or("-"),
+        if guest { "guest" } else { "owner" }
+    );
+    if stream.write_all(hello.as_bytes()).is_err() {
         eprintln!("zlom mux: daemon nie odpowiada");
         return 1;
     }
     let _guard = crate::sys::TermiosGuard::raw(0);
-    print!("\x1b[?1049h\x1b[H\x1b[2J");
+    // Ekran alternatywny klienta + mysz SGR + bracketed paste.
+    print!("\x1b[?1049h\x1b[H\x1b[2J\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h");
     let _ = std::io::stdout().flush();
     let mut last_size = (cols, rows);
     let mut stdin = std::io::stdin();
@@ -951,7 +1510,7 @@ fn attach(name: &str) -> i32 {
             break 0;
         }
     };
-    print!("\x1b[?25h\x1b[0m\x1b[?1049l");
+    print!("\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\x1b[?1049l");
     let _ = std::io::stdout().flush();
     println!("[mux: odłączono od sesji {name}; mux attach {name} wraca]");
     result
@@ -983,9 +1542,29 @@ fn query_windows(name: &str) -> Result<String, String> {
     Ok(text)
 }
 
+fn query_daemon(name: &str, command: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(socket_path(name)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    stream
+        .write_all(format!("{command}\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    stream
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
 /// CLI `zlom mux ...` i builtin `mux ...`.
 pub fn run_cli(args: &[String]) -> i32 {
-    let usage = "użycie: mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux windows <nazwa> | mux detach | mux kill <nazwa>\n  w sesji: Ctrl-B % pionowy, Ctrl-B \" poziomy, Ctrl-B o następny panel, Ctrl-B x zamknij panel, Ctrl-B d detach\n  okna: Ctrl-B c nowe, n/p następne/poprzednie, 0-9 wybór, , nazwa, & zamknij okno, l poprzednie\n  scrollback: Ctrl-B [ tryb kopiowania (k/j, PgUp/PgDn, g/G, q wyjście), limit ZLOM_MUX_SCROLLBACK";
+    if !crate::os::capabilities().mux {
+        eprintln!(
+            "{}",
+            crate::os::unsupported_message("mux (PTY + socket unix)")
+        );
+        return 1;
+    }
+    let usage = "użycie: mux new <nazwa> [katalog] [-d] [--restore] | mux attach <nazwa> [--guest] [--token T] | mux list | mux windows <nazwa> | mux clients <nazwa> | mux share <nazwa> [--rw] | mux unshare <nazwa> | mux save-layout <nazwa> | mux layout <nazwa> | mux clipboard | mux new-window <nazwa> [katalog] | mux detach | mux kill <nazwa>\n  w sesji: Ctrl-B % pionowy, Ctrl-B \" poziomy, Ctrl-B o następny panel, Ctrl-B x zamknij panel, Ctrl-B d detach\n  okna: Ctrl-B c nowe, n/p następne/poprzednie, 0-9 wybór, , nazwa, & zamknij okno, l poprzednie, </> przesuń okno\n  scrollback: Ctrl-B [ tryb kopiowania (k/j/h/l, v zaznacz, y kopiuj OSC52, PgUp/PgDn, g/G, q wyjście), Ctrl-B ] wklej, mysz: klik fokus, kółko scroll, przeciąganie zaznacza";
     match args.first().map(|s| s.as_str()) {
         Some("new") => {
             let Some(name) = args.get(1) else {
@@ -1007,7 +1586,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
-            match start_daemon(name, &cwd) {
+            match start_daemon_opts(name, &cwd, args.iter().any(|a| a == "--restore")) {
                 Ok(()) => {
                     println!("mux: sesja {name} ({})", cwd.display());
                     if detached {
@@ -1023,7 +1602,15 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         }
         Some("attach") | Some("a") => match args.get(1) {
-            Some(name) => attach(name),
+            Some(name) => {
+                let guest = args.iter().any(|a| a == "--guest" || a == "-r");
+                let token = args
+                    .iter()
+                    .position(|a| a == "--token")
+                    .and_then(|i| args.get(i + 1))
+                    .map(|s| s.as_str());
+                attach_opts(name, token, guest)
+            }
             None => {
                 eprintln!("{usage}");
                 2
@@ -1059,6 +1646,154 @@ pub fn run_cli(args: &[String]) -> i32 {
             println!("mux: detach działa w sesji: Ctrl-B d");
             0
         }
+        Some("share") => match args.get(1) {
+            Some(name) if ping(name) => {
+                let rw = args.iter().any(|a| a == "--rw");
+                let token = generate_token();
+                let path = token_path(name);
+                match std::fs::write(
+                    &path,
+                    format!("{token} {}\n", if rw { "rw" } else { "guest" }),
+                ) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o600),
+                            );
+                            // Inny użytkownik musi dojść do socketa:
+                            // katalog 0711, socket 0666, token chroni dostęp.
+                            let _ = std::fs::set_permissions(
+                                session_dir(),
+                                std::fs::Permissions::from_mode(0o711),
+                            );
+                            let _ = std::fs::set_permissions(
+                                socket_path(name),
+                                std::fs::Permissions::from_mode(0o666),
+                            );
+                        }
+                        println!(
+                            "mux: sesja {name} udostępniona ({})",
+                            if rw {
+                                "pełny dostęp"
+                            } else {
+                                "gość read-only"
+                            }
+                        );
+                        println!("mux attach {name} --guest --token {token}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("zlom mux: token: {e}");
+                        1
+                    }
+                }
+            }
+            Some(name) => {
+                eprintln!("zlom mux: brak sesji {name}");
+                1
+            }
+            None => {
+                eprintln!("{usage}");
+                2
+            }
+        },
+        Some("unshare") => match args.get(1) {
+            Some(name) => {
+                let _ = std::fs::remove_file(token_path(name));
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        session_dir(),
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                    let _ = std::fs::set_permissions(
+                        socket_path(name),
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+                println!("mux: sesja {name} nie jest już udostępniona");
+                0
+            }
+            None => {
+                eprintln!("{usage}");
+                2
+            }
+        },
+        Some("clients") => match args.get(1) {
+            Some(name) => match query_daemon(name, "CLIENTS") {
+                Ok(text) => {
+                    print!("{text}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("zlom mux: sesja {name}: {e}");
+                    1
+                }
+            },
+            None => {
+                eprintln!("{usage}");
+                2
+            }
+        },
+        Some("save-layout") => match args.get(1) {
+            Some(name) => match query_daemon(name, "SAVE_LAYOUT") {
+                Ok(text) => {
+                    print!("{text}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("zlom mux: sesja {name}: {e}");
+                    1
+                }
+            },
+            None => {
+                eprintln!("{usage}");
+                2
+            }
+        },
+        Some("layout") => match args.get(1) {
+            Some(name) => match std::fs::read_to_string(layout_path(name)) {
+                Ok(text) => {
+                    print!("{text}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("zlom mux: układ {name}: {e}");
+                    1
+                }
+            },
+            None => {
+                eprintln!("{usage}");
+                2
+            }
+        },
+        Some("clipboard") => {
+            print!("{}", read_clipboard());
+            0
+        }
+        Some("new-window") => match args.get(1) {
+            Some(name) => {
+                let cwd = args.get(2).cloned().unwrap_or_default();
+                match query_daemon(name, &format!("NEW_WINDOW {cwd}")) {
+                    Ok(text) => {
+                        print!("{text}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("zlom mux: sesja {name}: {e}");
+                        1
+                    }
+                }
+            }
+            None => {
+                eprintln!("{usage}");
+                2
+            }
+        },
         Some("kill") => match args.get(1) {
             Some(name) => {
                 if let Ok(mut stream) = UnixStream::connect(socket_path(name)) {
@@ -1134,6 +1869,14 @@ struct Session {
     /// Bufor zmiany nazwy okna (Ctrl-B ,), None = tryb wyłączony.
     rename: Option<Vec<u8>>,
     dirty: bool,
+    /// Kursor trybu kopiowania w koordynatach ekranu (x, y).
+    copy_cursor: (usize, usize),
+    /// Zaznaczenie: (start, koniec) w koordynatach ekranu.
+    selection: Option<((usize, usize), (usize, usize))>,
+    /// Tekst do wysłania klientom jako OSC 52 przy następnej klatce.
+    clipboard_pending: Option<String>,
+    /// Ostatnio zapisany układ (autosave przy zmianie).
+    saved_layout: String,
 }
 
 impl Session {
@@ -1350,7 +2093,26 @@ impl Session {
                 }
             }
         }
-        let mut out = String::from("\x1b[H");
+        // Zaznaczenie: odwrócone wideo na komórkach zakresu.
+        if let Some(((ax, ay), (bx, by))) = self.selection {
+            let (mut sx, mut sy, mut ex, mut ey) = (ax, ay, bx, by);
+            if (sy, sx) > (ey, ex) {
+                std::mem::swap(&mut sx, &mut ex);
+                std::mem::swap(&mut sy, &mut ey);
+            }
+            for y in sy..=ey.min(self.rows.saturating_sub(2)) {
+                let from = if y == sy { sx } else { 0 };
+                let to = if y == ey { ex } else { self.cols - 1 };
+                for x in from..=to.min(self.cols - 1) {
+                    screen[y][x].attr.reverse = !screen[y][x].attr.reverse;
+                }
+            }
+        }
+        let mut out = String::new();
+        if let Some(text) = &self.clipboard_pending {
+            out.push_str(&osc52_copy(text));
+        }
+        out.push_str("\x1b[H");
         for y in 0..self.rows.saturating_sub(1) {
             out.push_str(&format!(
                 "\x1b[{};1H{}\x1b[K",
@@ -1405,13 +2167,24 @@ impl Session {
                 active
             )
         };
+        // Pasek statusu: atom One Dark albo odwrócone wideo.
+        let (status_open, status_close) = crate::theme::mux_status_style(
+            crate::theme::env_atom(),
+            crate::theme::env_color_mode(),
+        );
         out.push_str(&format!(
-            "\x1b[{};1H\x1b[7m{}\x1b[0m\x1b[K",
+            "\x1b[{};1H{status_open}{}{status_close}\x1b[K",
             self.rows,
             status.chars().take(self.cols).collect::<String>()
         ));
         // Kursor: ukryty w trybie kopiowania / przy cofniętym widoku.
-        if self.copy_mode || scroll.0 > 0 {
+        if self.copy_mode {
+            out.push_str(&format!(
+                "\x1b[?25h\x1b[{};{}H",
+                self.copy_cursor.1 + 1,
+                self.copy_cursor.0 + 1
+            ));
+        } else if scroll.0 > 0 {
             out.push_str("\x1b[?25l");
         } else if let Some(id) = self.active_pane() {
             if let (Some(rect), Some(pane)) = (rects.get(&id), self.panes.get(&id)) {
@@ -1481,15 +2254,37 @@ impl Session {
         }
         match byte {
             b'q' => self.exit_copy(),
-            b'k' => {
-                if let Some(g) = self.active_grid() {
-                    g.scroll_view(1);
+            b'h' => {
+                self.copy_cursor.0 = self.copy_cursor.0.saturating_sub(1);
+                self.update_selection();
+            }
+            b'l' => {
+                self.copy_cursor.0 = (self.copy_cursor.0 + 1).min(self.cols - 1);
+                self.update_selection();
+            }
+            b'v' | b'V' => {
+                if self.selection.is_some() {
+                    self.selection = None;
+                } else {
+                    self.selection = Some((self.copy_cursor, self.copy_cursor));
                 }
             }
+            b'y' | b'\r' | b'\n' => self.yank_selection(),
+            b'k' => {
+                if self.copy_cursor.1 > 0 {
+                    self.copy_cursor.1 -= 1;
+                } else if let Some(g) = self.active_grid() {
+                    g.scroll_view(1);
+                }
+                self.update_selection();
+            }
             b'j' => {
-                if let Some(g) = self.active_grid() {
+                if self.copy_cursor.1 + 1 < self.rows.saturating_sub(1) {
+                    self.copy_cursor.1 += 1;
+                } else if let Some(g) = self.active_grid() {
                     g.scroll_view(-1);
                 }
+                self.update_selection();
             }
             0x15 | b'u' => {
                 if let Some(g) = self.active_grid() {
@@ -1521,8 +2316,281 @@ impl Session {
         self.dirty = true;
     }
 
+    fn update_selection(&mut self) {
+        if let Some((start, _)) = self.selection {
+            self.selection = Some((start, self.copy_cursor));
+        }
+    }
+
+    /// Kopiuje zaznaczenie (albo bieżącą linię) do schowka:
+    /// OSC 52 do klientów + plik clipboard.txt.
+    fn yank_selection(&mut self) {
+        let text = self.selection_text();
+        if !text.is_empty() {
+            write_clipboard(&text);
+            self.clipboard_pending = Some(text);
+        }
+        self.selection = None;
+        self.exit_copy();
+    }
+
+    fn selection_text(&self) -> String {
+        let rects = self.rects();
+        let Some(id) = self.active_pane() else {
+            return String::new();
+        };
+        let (Some(rect), Some(pane)) = (rects.get(&id), self.panes.get(&id)) else {
+            return String::new();
+        };
+        let ((ax, ay), (bx, by)) = self
+            .selection
+            .unwrap_or((self.copy_cursor, (self.cols - 1, self.copy_cursor.1)));
+        let clamp = |x: usize, y: usize| {
+            (
+                x.saturating_sub(rect.x).min(rect.w.saturating_sub(1)),
+                y.saturating_sub(rect.y).min(rect.h.saturating_sub(1)),
+            )
+        };
+        let (x1, y1) = clamp(ax, ay);
+        let (x2, y2) = clamp(bx, by);
+        pane.grid.extract_text(x1, y1, x2, y2)
+    }
+
+    /// Wkleja schowek do aktywnego panelu (bracketed paste, gdy
+    /// aplikacja go zgłosiła).
+    fn paste_clipboard(&mut self) {
+        let text = read_clipboard();
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self
+            .active_pane()
+            .and_then(|id| self.panes.get(&id))
+            .map(|p| p.grid.bracketed_paste)
+            .unwrap_or(false);
+        if bracketed {
+            self.write_active(b"\x1b[200~");
+            self.write_active(text.as_bytes());
+            self.write_active(b"\x1b[201~");
+        } else {
+            self.write_active(text.as_bytes());
+        }
+    }
+
+    /// Zdarzenie myszy SGR: button, x, y (1-based), pressed.
+    /// Klik = fokus panelu, kółko = scroll, przeciąganie = zaznaczenie.
+    /// Gdy aplikacja panelu zgłosiła mysz, zdarzenie idzie do niej.
+    fn mouse_event(&mut self, button: u16, x: usize, y: usize, pressed: bool) {
+        let (sx, sy) = (x.saturating_sub(1), y.saturating_sub(1));
+        let rects = self.rects();
+        let hit = rects
+            .iter()
+            .find(|(_, r)| sx >= r.x && sx < r.x + r.w && sy >= r.y && sy < r.y + r.h)
+            .map(|(id, r)| (*id, *r));
+        let Some((id, rect)) = hit else { return };
+        // Aplikacja pełnoekranowa z myszą dostaje zdarzenie sama.
+        let app_mouse = self
+            .panes
+            .get(&id)
+            .map(|p| p.grid.mouse_mode != 0 && p.grid.sgr_mouse)
+            .unwrap_or(false);
+        if app_mouse && !self.copy_mode {
+            let seq = format!(
+                "\x1b[<{};{};{}{}",
+                button,
+                sx - rect.x + 1,
+                sy - rect.y + 1,
+                if pressed { 'M' } else { 'm' }
+            );
+            if let Some(pane) = self.panes.get_mut(&id) {
+                let _ = pane.master.write_all(seq.as_bytes());
+            }
+            return;
+        }
+        match button {
+            64 if pressed => {
+                // Kółko w górę: tryb kopiowania + scroll.
+                if let Some(window) = self.windows.get_mut(self.active_window) {
+                    window.active = id;
+                }
+                self.copy_mode = true;
+                self.copy_cursor = (sx, sy);
+                if let Some(g) = self.active_grid() {
+                    g.scroll_view(3);
+                }
+            }
+            65 if pressed => {
+                if let Some(g) = self.active_grid() {
+                    g.scroll_view(-3);
+                }
+            }
+            0 if pressed => {
+                if let Some(window) = self.windows.get_mut(self.active_window) {
+                    window.active = id;
+                }
+                self.copy_mode = true;
+                self.copy_cursor = (sx, sy);
+                self.selection = Some(((sx, sy), (sx, sy)));
+            }
+            32 => {
+                // Przeciąganie z lewym przyciskiem.
+                self.copy_cursor = (sx, sy);
+                self.update_selection();
+            }
+            0 if !pressed => {
+                if let Some((start, end)) = self.selection {
+                    if start != end {
+                        self.yank_selection();
+                        return;
+                    }
+                    self.selection = None;
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Serializacja układu: okna, panele (cwd), aktywne okno/panel.
+    fn layout_text(&self) -> String {
+        let mut out =
+            String::from("# układ paneli mux; procesy nie są odtwarzane, tylko panele i cwd\n");
+        out.push_str(&format!(
+            "session {{\n    active_window = {}\n}}\n",
+            self.active_window
+        ));
+        for window in &self.windows {
+            let leaves = window.leaves();
+            let layout = window
+                .layout
+                .as_ref()
+                .map(|l| l.encode(&leaves))
+                .unwrap_or_default();
+            let active_index = leaves
+                .iter()
+                .position(|id| *id == window.active)
+                .unwrap_or(0);
+            out.push_str(&format!(
+                "window {{\n    name = {:?}\n    layout = {:?}\n    active = {}\n",
+                window.name, layout, active_index
+            ));
+            for id in &leaves {
+                let cwd = self
+                    .panes
+                    .get(id)
+                    .map(|p| p.cwd.display().to_string())
+                    .unwrap_or_default();
+                out.push_str(&format!("    pane {{ cwd = {cwd:?} }}\n"));
+            }
+            out.push_str("}\n");
+        }
+        out
+    }
+
+    fn save_layout(&mut self) -> String {
+        let text = self.layout_text();
+        self.saved_layout = text.clone();
+        let path = layout_path(&self.name);
+        match std::fs::write(&path, &text) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+                format!("mux: układ zapisany: {}\n", path.display())
+            }
+            Err(e) => format!("mux: zapis układu: {e}\n"),
+        }
+    }
+
+    /// Odtwarza okna/panele z zapisanego układu (nowe procesy).
+    fn restore_layout(&mut self, text: &str) -> bool {
+        #[derive(Default)]
+        struct WinSpec {
+            name: String,
+            layout: String,
+            active: usize,
+            cwds: Vec<PathBuf>,
+        }
+        let mut specs: Vec<WinSpec> = Vec::new();
+        let mut active_window = 0usize;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with("window {") {
+                specs.push(WinSpec::default());
+            } else if let Some(rest) = line.strip_prefix("active_window =") {
+                active_window = rest.trim().parse().unwrap_or(0);
+            } else if let Some(spec) = specs.last_mut() {
+                if let Some(rest) = line.strip_prefix("name =") {
+                    spec.name = rest.trim().trim_matches('"').to_string();
+                } else if let Some(rest) = line.strip_prefix("layout =") {
+                    spec.layout = rest.trim().trim_matches('"').to_string();
+                } else if let Some(rest) = line.strip_prefix("active =") {
+                    spec.active = rest.trim().parse().unwrap_or(0);
+                } else if line.starts_with("pane {") {
+                    if let Some(start) = line.find("cwd =") {
+                        let cwd = line[start + 5..]
+                            .trim()
+                            .trim_end_matches('}')
+                            .trim()
+                            .trim_matches('"')
+                            .to_string();
+                        spec.cwds.push(PathBuf::from(cwd));
+                    }
+                }
+            }
+        }
+        if specs.is_empty() {
+            return false;
+        }
+        // Zamknij dotychczasowe panele.
+        let old: Vec<usize> = self.panes.keys().copied().collect();
+        for id in old {
+            if let Some(pane) = self.panes.remove(&id) {
+                crate::sys::kill(pane.child_pid as i32, 1).ok();
+            }
+        }
+        self.windows.clear();
+        for spec in specs {
+            let mut ids = Vec::new();
+            for cwd in &spec.cwds {
+                let cwd = if cwd.is_dir() {
+                    cwd.clone()
+                } else {
+                    PathBuf::from(".")
+                };
+                if let Some(id) = self.spawn(&cwd) {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
+            let layout = Layout::decode(&spec.layout, &ids).unwrap_or(Layout::Leaf(ids[0]));
+            let active = ids.get(spec.active).copied().unwrap_or(ids[0]);
+            self.windows.push(Window {
+                name: if spec.name.is_empty() {
+                    "zlom".into()
+                } else {
+                    spec.name
+                },
+                layout: Some(layout),
+                active,
+            });
+        }
+        if self.windows.is_empty() {
+            return false;
+        }
+        self.active_window = active_window.min(self.windows.len() - 1);
+        self.last_window = self.active_window;
+        self.resize_panes();
+        true
+    }
+
     fn exit_copy(&mut self) {
         self.copy_mode = false;
+        self.selection = None;
         self.copy_esc.clear();
         if let Some(g) = self.active_grid() {
             g.scroll_to_bottom();
@@ -1637,7 +2705,25 @@ impl Session {
             b'[' => {
                 self.copy_mode = true;
                 self.copy_esc.clear();
+                self.selection = None;
+                if let Some(id) = self.active_pane() {
+                    let rects = self.rects();
+                    if let (Some(rect), Some(pane)) = (rects.get(&id), self.panes.get(&id)) {
+                        self.copy_cursor = (rect.x + pane.grid.cx, rect.y + pane.grid.cy);
+                    }
+                }
                 self.dirty = true;
+            }
+            b']' => self.paste_clipboard(),
+            b'<' | b'>' => {
+                // Przesuń bieżące okno w lewo/prawo.
+                let delta: isize = if byte == b'<' { -1 } else { 1 };
+                let target = self.active_window as isize + delta;
+                if target >= 0 && (target as usize) < self.windows.len() {
+                    self.windows.swap(self.active_window, target as usize);
+                    self.active_window = target as usize;
+                    self.dirty = true;
+                }
             }
             b'o' => {
                 if let Some(window) = self.windows.get_mut(self.active_window) {
@@ -1663,7 +2749,33 @@ impl Session {
     }
 }
 
+/// Klient podłączony do sesji. Wielu klientów naraz; gość
+/// (guest) jest read-only: widzi klatki, wejście odrzucane
+/// poza Ctrl-B d (detach).
+struct ClientConn {
+    stream: UnixStream,
+    cols: usize,
+    rows: usize,
+    guest: bool,
+    uid: u32,
+    buf: Vec<u8>,
+    prefix_pending: bool,
+    paste: bool,
+}
+
+#[allow(dead_code)]
 pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
+    run_daemon_opts(name, cwd, false)
+}
+
+pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
+    if !crate::os::capabilities().mux {
+        eprintln!(
+            "{}",
+            crate::os::unsupported_message("mux-daemon (PTY + socket unix)")
+        );
+        return 1;
+    }
     if !valid_session_name(name) {
         return 2;
     }
@@ -1682,7 +2794,13 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        // Udostępniona sesja (plik tokenu) = socket 0666, inaczej 0600.
+        let mode = if token_path(name).exists() {
+            0o666
+        } else {
+            0o600
+        };
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
     }
     let _ = listener.set_nonblocking(true);
     let mut session = Session {
@@ -1699,15 +2817,26 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
         copy_esc: Vec::new(),
         rename: None,
         dirty: true,
+        copy_cursor: (0, 0),
+        selection: None,
+        clipboard_pending: None,
+        saved_layout: String::new(),
     };
-    session.new_window(Some(cwd.to_path_buf()));
-    let mut client: Option<UnixStream> = None;
-    let mut client_buf: Vec<u8> = Vec::new();
-    loop {
+    // Trwała sesja: daemon żyje po zamknięciu aplikacji klienta
+    // (setsid przy starcie); układ odtwarzany na życzenie.
+    let restored = restore
+        && std::fs::read_to_string(layout_path(name))
+            .map(|text| session.restore_layout(&text))
+            .unwrap_or(false);
+    if !restored {
+        session.new_window(Some(cwd.to_path_buf()));
+    }
+    session.saved_layout = session.layout_text();
+    let mut clients: Vec<ClientConn> = Vec::new();
+    'main: loop {
         if session.panes.is_empty() {
             break;
         }
-        // Zbuduj listę fd do poll: listener, klient, panele.
         let pane_ids: Vec<usize> = session.panes.keys().copied().collect();
         let mut fds: Vec<ffi::PollFd> = Vec::new();
         fds.push(ffi::PollFd {
@@ -1715,11 +2844,13 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
             events: 1,
             revents: 0,
         });
-        fds.push(ffi::PollFd {
-            fd: client.as_ref().map(|c| c.as_raw_fd()).unwrap_or(-1),
-            events: 1,
-            revents: 0,
-        });
+        for client in &clients {
+            fds.push(ffi::PollFd {
+                fd: client.stream.as_raw_fd(),
+                events: 1,
+                revents: 0,
+            });
+        }
         for id in &pane_ids {
             fds.push(ffi::PollFd {
                 fd: session.panes[id].master.as_raw_fd(),
@@ -1740,10 +2871,12 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
         // Nowe połączenie.
         if fds[0].revents & 1 != 0 {
             if let Ok((mut stream, _)) = listener.accept() {
+                let uid = peer_uid(&stream).unwrap_or(u32::MAX);
+                let owner_uid = crate::sys::getuid();
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut line = Vec::new();
                 let mut byte = [0u8; 1];
-                while line.len() < 128 {
+                while line.len() < 256 {
                     match stream.read(&mut byte) {
                         Ok(1) if byte[0] == b'\n' => break,
                         Ok(1) => line.push(byte[0]),
@@ -1759,69 +2892,208 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
                     Some("WINDOWS") => {
                         let _ = stream.write_all(session.windows_text().as_bytes());
                     }
+                    Some("CLIENTS") => {
+                        let mut out = String::new();
+                        for (i, client) in clients.iter().enumerate() {
+                            out.push_str(&format!(
+                                "{}: uid={} {} {}x{}\n",
+                                i,
+                                client.uid,
+                                if client.guest { "guest" } else { "owner" },
+                                client.cols,
+                                client.rows
+                            ));
+                        }
+                        if clients.is_empty() {
+                            out.push_str("brak podłączonych klientów\n");
+                        }
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    Some("SAVE_LAYOUT") => {
+                        let _ = stream.write_all(session.save_layout().as_bytes());
+                    }
+                    Some("NEW_WINDOW") => {
+                        let cwd = parts.get(1).map(PathBuf::from).filter(|p| p.is_dir());
+                        session.new_window(cwd);
+                        let _ = stream.write_all(b"mux: nowe okno\n");
+                    }
                     Some("KILL") => {
-                        let _ = stream.write_all(b"BYE\n");
-                        break;
+                        // Tylko właściciel może zabić sesję.
+                        if uid == owner_uid {
+                            let _ = stream.write_all(b"BYE\n");
+                            break 'main;
+                        }
+                        let _ = stream.write_all(b"ERR tylko wlasciciel\n");
                     }
                     Some("ATTACH") => {
-                        session.cols = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(80);
-                        session.rows = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(24);
-                        session.resize_panes();
-                        let _ = stream.set_read_timeout(None);
-                        let _ = stream.set_nonblocking(true);
-                        client = Some(stream);
-                        session.dirty = true;
+                        let cols = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(80);
+                        let rows = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(24);
+                        let token = parts.get(3).copied().unwrap_or("-");
+                        let want_guest = parts.get(4) == Some(&"guest");
+                        // Autoryzacja: właściciel po UID, inny użytkownik
+                        // tylko z tokenem udostępnienia.
+                        let guest = if uid == owner_uid && !want_guest {
+                            Some(false)
+                        } else if let Some((expected, rw)) = read_token_file(name) {
+                            if constant_time_eq(token, &expected) {
+                                Some(want_guest || !rw)
+                            } else {
+                                None
+                            }
+                        } else if uid == owner_uid {
+                            Some(true) // własny gość read-only
+                        } else {
+                            None
+                        };
+                        match guest {
+                            Some(guest) => {
+                                let _ = stream.set_read_timeout(None);
+                                let _ = stream.set_nonblocking(true);
+                                clients.push(ClientConn {
+                                    stream,
+                                    cols,
+                                    rows,
+                                    guest,
+                                    uid,
+                                    buf: Vec::new(),
+                                    prefix_pending: false,
+                                    paste: false,
+                                });
+                                // Rozmiar sesji = najmniejszy klient właściciela.
+                                apply_client_size(&mut session, &clients);
+                                session.dirty = true;
+                            }
+                            None => {
+                                let _ =
+                                    stream.write_all(b"ERR brak dostepu (token udostepnienia)\n");
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        // Dane od klienta.
-        if fds[1].revents & 1 != 0 {
-            if let Some(stream) = &mut client {
-                let mut buf = [0u8; 4096];
-                match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => client = None,
-                    Ok(n) => client_buf.extend_from_slice(&buf[..n]),
-                }
+        // Dane od klientów (tylko ci obecni przy budowie fds;
+        // nowo przyjęci poczekają do następnej iteracji).
+        let client_count = fds.len() - 1 - pane_ids.len();
+        let mut drop_clients: Vec<usize> = Vec::new();
+        for index in 0..client_count {
+            if fds[1 + index].revents & 0x11 == 0 {
+                continue;
             }
+            let mut buf = [0u8; 4096];
+            let read = clients[index].stream.read(&mut buf);
+            match read {
+                Ok(0) | Err(_) => {
+                    drop_clients.push(index);
+                    continue;
+                }
+                Ok(n) => clients[index].buf.extend_from_slice(&buf[..n]),
+            }
+            let guest = clients[index].guest;
             let mut detach = false;
             let mut i = 0;
-            while i < client_buf.len() {
-                if client_buf[i] == 0 {
-                    // \0RESIZE cols rows\n
-                    if let Some(end) = client_buf[i..].iter().position(|b| *b == b'\n') {
-                        let text = String::from_utf8_lossy(&client_buf[i + 1..i + end]).to_string();
+            while i < clients[index].buf.len() {
+                let data = &clients[index].buf;
+                // \0RESIZE cols rows\n
+                if data[i] == 0 {
+                    if let Some(end) = data[i..].iter().position(|b| *b == b'\n') {
+                        let text = String::from_utf8_lossy(&data[i + 1..i + end]).to_string();
                         let parts: Vec<&str> = text.split_whitespace().collect();
                         if parts.first() == Some(&"RESIZE") {
-                            session.cols = parts
+                            clients[index].cols = parts
                                 .get(1)
                                 .and_then(|v| v.parse().ok())
-                                .unwrap_or(session.cols);
-                            session.rows = parts
+                                .unwrap_or(clients[index].cols);
+                            clients[index].rows = parts
                                 .get(2)
                                 .and_then(|v| v.parse().ok())
-                                .unwrap_or(session.rows);
-                            session.resize_panes();
+                                .unwrap_or(clients[index].rows);
+                            apply_client_size(&mut session, &clients);
                         }
                         i += end + 1;
                         continue;
                     }
                     break;
                 }
-                if !session.client_byte(client_buf[i]) {
+                // Mysz SGR: ESC [ < b ; x ; y M/m
+                if data[i..].starts_with(b"\x1b[<") {
+                    if let Some(end) = data[i..].iter().position(|b| *b == b'M' || *b == b'm') {
+                        let seq = String::from_utf8_lossy(&data[i + 3..i + end]).to_string();
+                        let pressed = data[i + end] == b'M';
+                        let nums: Vec<usize> =
+                            seq.split(';').map(|v| v.parse().unwrap_or(0)).collect();
+                        if nums.len() == 3 && !guest {
+                            session.mouse_event(nums[0] as u16, nums[1], nums[2], pressed);
+                        }
+                        i += end + 1;
+                        continue;
+                    }
+                    break;
+                }
+                // Bracketed paste: treść wklejania bez interpretacji
+                // prefixu, prosto do panelu.
+                if data[i..].starts_with(b"\x1b[200~") {
+                    clients[index].paste = true;
+                    if !guest {
+                        session.write_active(b"\x1b[200~");
+                    }
+                    i += 6;
+                    continue;
+                }
+                if data[i..].starts_with(b"\x1b[201~") {
+                    clients[index].paste = false;
+                    if !guest {
+                        session.write_active(b"\x1b[201~");
+                    }
+                    i += 6;
+                    continue;
+                }
+                if clients[index].paste {
+                    if !guest {
+                        let byte = clients[index].buf[i];
+                        session.write_active(&[byte]);
+                    }
+                    i += 1;
+                    continue;
+                }
+                let byte = clients[index].buf[i];
+                if guest {
+                    // Gość read-only: tylko Ctrl-B d (detach).
+                    if clients[index].prefix_pending {
+                        clients[index].prefix_pending = false;
+                        if byte == b'd' {
+                            detach = true;
+                        }
+                    } else if byte == 0x02 {
+                        clients[index].prefix_pending = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if !session.client_byte(byte) {
                     detach = true;
                 }
                 i += 1;
             }
-            client_buf.drain(..i);
+            clients[index].buf.drain(..i);
             if detach {
-                client = None;
+                drop_clients.push(index);
             }
         }
+        if !drop_clients.is_empty() {
+            drop_clients.sort_unstable();
+            drop_clients.dedup();
+            for index in drop_clients.into_iter().rev() {
+                clients.remove(index);
+            }
+            apply_client_size(&mut session, &clients);
+            session.dirty = true;
+        }
         // Dane z paneli.
+        let pane_offset = 1 + client_count;
         for (index, id) in pane_ids.iter().enumerate() {
-            if fds[2 + index].revents & 0x11 != 0 {
+            if fds[pane_offset + index].revents & 0x11 != 0 {
                 let mut buf = [0u8; 16384];
                 let read = session
                     .panes
@@ -1839,18 +3111,43 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
                 }
             }
         }
+        // Autosave układu przy zmianie (trwałość po zamknięciu).
+        let layout_now = session.layout_text();
+        if layout_now != session.saved_layout {
+            session.save_layout();
+        }
         if session.dirty {
-            if let Some(stream) = &mut client {
+            if !clients.is_empty() {
                 let frame = session.frame();
-                if stream.write_all(frame.as_bytes()).is_err() {
-                    client = None;
+                session.clipboard_pending = None;
+                let mut failed = Vec::new();
+                for (index, client) in clients.iter_mut().enumerate() {
+                    if client.stream.write_all(frame.as_bytes()).is_err() {
+                        failed.push(index);
+                    }
                 }
+                for index in failed.into_iter().rev() {
+                    clients.remove(index);
+                }
+            } else {
+                session.clipboard_pending = None;
             }
             session.dirty = false;
         }
     }
     let _ = std::fs::remove_file(socket_path(name));
     0
+}
+
+/// Rozmiar sesji pod najmniejszego klienta właściciela (jak tmux);
+/// goście nie wpływają na układ.
+fn apply_client_size(session: &mut Session, clients: &[ClientConn]) {
+    let owners: Vec<&ClientConn> = clients.iter().filter(|c| !c.guest).collect();
+    if let Some(first) = owners.first() {
+        session.cols = owners.iter().map(|c| c.cols).min().unwrap_or(first.cols);
+        session.rows = owners.iter().map(|c| c.rows).min().unwrap_or(first.rows);
+        session.resize_panes();
+    }
 }
 
 #[cfg(test)]
@@ -1996,6 +3293,10 @@ mod tests {
             copy_esc: Vec::new(),
             rename: None,
             dirty: false,
+            copy_cursor: (0, 0),
+            selection: None,
+            clipboard_pending: None,
+            saved_layout: String::new(),
         }
     }
 
@@ -2029,6 +3330,9 @@ mod tests {
         // Tryb kopiowania: przewijanie bez wysyłki do panelu.
         feed(&mut session, b"\x02[");
         assert!(session.copy_mode);
+        // k porusza kursorem kopiowania; na górze przewija historię.
+        feed(&mut session, b"kk");
+        assert_eq!(session.copy_cursor.1, 0);
         feed(&mut session, b"kk");
         assert_eq!(session.panes[&1].grid.scroll_offset, 2);
         feed(&mut session, b"\x1b[A");
@@ -2046,6 +3350,105 @@ mod tests {
         let frame = session.frame();
         assert!(frame.contains("0:jeden"), "{frame:?}");
         assert!(frame.contains("1:logi*"), "{frame:?}");
+    }
+
+    #[test]
+    fn unicode_width_and_wide_chars() {
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('ż'), 1);
+        assert_eq!(char_width('漢'), 2);
+        assert_eq!(char_width('😀'), 2);
+        assert_eq!(char_width('\u{301}'), 0);
+        let mut grid = Grid::new(10, 2);
+        grid.feed("a漢b".as_bytes());
+        assert_eq!(grid.line(0), "a漢b");
+        assert_eq!(grid.cx, 4);
+        assert_eq!(render_row(&grid.cells[0]), "a漢b");
+        // Szeroki znak na końcu wiersza zawija się.
+        let mut grid = Grid::new(3, 2);
+        grid.feed("ab漢".as_bytes());
+        assert_eq!(grid.line(0), "ab");
+        assert_eq!(grid.line(1), "漢");
+    }
+
+    #[test]
+    fn alternate_screen_and_modes() {
+        let mut grid = Grid::new(10, 3);
+        grid.feed(b"shell$ ");
+        grid.feed(b"\x1b[?1049h\x1b[Hvim");
+        assert!(grid.alt_active());
+        assert_eq!(grid.line(0), "vim");
+        grid.feed(b"\x1b[?1049l");
+        assert!(!grid.alt_active());
+        assert_eq!(grid.line(0), "shell$");
+        // Tryby myszy, bracketed paste, kursor.
+        grid.feed(b"\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?25l");
+        assert_eq!(grid.mouse_mode, 1002);
+        assert!(grid.sgr_mouse);
+        assert!(grid.bracketed_paste);
+        assert!(!grid.cursor_visible);
+        grid.feed(b"\x1b[?1002l\x1b[?25h");
+        assert_eq!(grid.mouse_mode, 0);
+        assert!(grid.cursor_visible);
+        // Region przewijania + wstawianie/usuwanie linii i znaków.
+        let mut grid = Grid::new(5, 4);
+        grid.feed(b"a\r\nb\r\nc\r\nd");
+        grid.feed(b"\x1b[2;3r\x1b[2;1H\x1b[L");
+        assert_eq!(grid.line(0), "a");
+        assert_eq!(grid.line(1), "");
+        assert_eq!(grid.line(2), "b");
+        assert_eq!(grid.line(3), "d");
+        grid.feed(b"\x1b[1;1H\x1b[P");
+        assert_eq!(grid.line(0), "");
+        grid.feed(b"xy\x1b[1;1H\x1b[@");
+        assert_eq!(grid.line(0), " xy");
+    }
+
+    #[test]
+    fn layout_encode_decode_and_selection() {
+        let mut layout = Layout::Leaf(5);
+        layout.split(5, 7, true);
+        layout.split(7, 9, false);
+        let order = vec![5, 7, 9];
+        let encoded = layout.encode(&order);
+        assert_eq!(encoded, "V(L0,H(L1,L2))");
+        assert_eq!(Layout::decode(&encoded, &order), Some(layout));
+        assert_eq!(Layout::decode("V(L0,", &order), None);
+        assert_eq!(Layout::decode("L9", &order), None);
+        // Zaznaczenie i OSC 52.
+        let mut grid = Grid::new(10, 3);
+        grid.feed(b"hello\r\nworld");
+        assert_eq!(grid.extract_text(0, 0, 4, 1), "hello\nworld");
+        assert_eq!(grid.extract_text(4, 1, 0, 0), "hello\nworld");
+        assert_eq!(osc52_copy("hi"), "\x1b]52;c;aGk=\x07");
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn mouse_focus_wheel_selection_and_layout_roundtrip() {
+        let mut session = test_session();
+        session.cols = 40;
+        session.rows = 10;
+        // Klik w panel okna 0 + przeciąganie zaznacza, puszczenie kopiuje.
+        session.mouse_event(0, 1, 1, true);
+        assert!(session.copy_mode);
+        session.mouse_event(32, 3, 1, true);
+        assert!(session.selection.is_some());
+        session.mouse_event(0, 3, 1, false);
+        assert!(!session.copy_mode);
+        assert!(session.clipboard_pending.is_some());
+        // Kółko w górę wchodzi w scroll.
+        session.mouse_event(64, 1, 1, true);
+        assert!(session.copy_mode);
+        assert!(session.panes[&0].grid.scroll_offset > 0);
+        // Układ: serializacja i odtworzenie struktury (bez procesów:
+        // restore podmienia panele, tu sprawdzamy sam tekst).
+        let text = session.layout_text();
+        assert!(text.contains("window {"), "{text}");
+        assert!(text.contains("layout = \"L0\""), "{text}");
+        assert!(text.contains("pane { cwd ="), "{text}");
     }
 
     #[test]

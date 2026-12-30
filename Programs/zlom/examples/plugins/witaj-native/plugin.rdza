@@ -6,7 +6,7 @@ plugin {
     entry = "libwitaj_native.so"
     description = "Przykładowy plugin native .so (wymaga jawnego zaufania)"
     commands = []
-    sandbox = "off"
+    sandbox = "limits"
     native_trust = true
     permissions {
         fs_read = []

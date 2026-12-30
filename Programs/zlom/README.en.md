@@ -7,7 +7,7 @@ through hand-written FFI; it builds offline (Linux, Termux).
 
 Features: job control (Ctrl-C/Ctrl-Z, jobs/bg/fg), line editor
 with history autosuggestions and syntax highlighting, prompt
-themes, Ctrl-R, functions, loops, if/case, arrays and associative
+themes (plain/color/minimal/atom), Ctrl-R, functions, loops, if/case, arrays and associative
 arrays, coproc, extglob, command substitution and arithmetic,
 heredocs, plugins in `~/.zlom/plugins`, config
 `~/.zlom/config.rdza` in the .rdza format, TUI (`tui`:
@@ -47,21 +47,38 @@ suggestion uses history, else the single table candidate. A
 command typo gets a correction hint ("did you mean `git`?").
 Disable with `ZLOM_NO_SUGGEST=1` or `suggest = false`.
 
-Multiplexer: `zlom mux new <name> [dir]`, `mux attach`,
-`mux list`, `mux windows <name>`, `mux kill` — project sessions
-with windows and PTY panes, daemon and socket in `~/.zlom/mux/`,
-detach/reattach without losing processes. SGR colors (fg/bg
-16/256/RGB, bold/dim/italic/underline/reverse) are kept per cell
-and replayed in each frame. Pane scrollback (1000 lines by
-default, `ZLOM_MUX_SCROLLBACK`, 0 disables): Ctrl-B [ copy mode
-(k/j, arrows, PgUp/PgDn, g/G, q exits). Prefix Ctrl-B: % vertical
-split, " horizontal, o next pane, x close pane, c new window,
-n/p next/previous window, 0-9 select window, , rename window,
-& close window, l last window, d detach. Limits vs tmux: minimal
-emulator (no alternate screen, so full-screen programs draw in
-the main buffer; wide chars count as 1; no mouse or selection
-copy to clipboard — copy mode only scrolls), one client per
-session, no automatic window names or window moving/joining.
+Atom theme: `ZLOM_THEME=atom` or `theme = "atom"` in the config
+enables an Atom One Dark style colorful interface — prompt,
+syntax highlighting, suggestion ghost, mux status bar and TUI
+tabs. Truecolor with `COLORTERM=truecolor`, otherwise a
+256-color approximation; `NO_COLOR`/`ZLOM_NO_COLOR` disables
+colors.
+
+Multiplexer: `zlom mux new <name> [dir] [-d] [--restore]`,
+`mux attach <name> [--guest] [--token T]`, `mux list`,
+`mux windows|clients <name>`, `mux share <name> [--rw]`,
+`mux unshare`, `mux save-layout|layout <name>`, `mux clipboard`,
+`mux new-window <name>`, `mux kill` — many independent project
+sessions, many clients per session, daemon survives the client
+app closing, pane layout autosave and restore. Sharing to
+another user by token: read-only guest, owner by socket UID.
+Windows and PTY panes, per-cell SGR colors, scrollback (1000
+lines, `ZLOM_MUX_SCROLLBACK`), Ctrl-B [ copy mode (k/j/h/l,
+v select, y copy via OSC 52, PgUp/PgDn, g/G, q), Ctrl-B ]
+paste, SGR mouse (click focus, wheel scroll, drag selects),
+alternate screen for full-screen programs, wide Unicode chars.
+Prefix Ctrl-B: %/" split, o next pane, x close, c new window,
+n/p, 0-9, , rename, & close window, </> move window, d detach.
+Limits: combining marks skipped, restore does not bring back
+processes or scrollback, size follows the smallest owner client.
+
+Platforms: tested on Linux x86_64 and Termux aarch64 (Moto G54);
+declared android-arm/arm64, termux-arm, linux-i386; prepared
+(compile-only, `cargo check`) Windows x86_64 and macOS
+aarch64/x86_64 — POSIX features (job control, mux, sandbox
+limits/full) degrade there to a clear error. Abstraction layer:
+`src/os.rs`; matrix and details: [docs/platforms.en.md](docs/platforms.en.md).
+`zlom --platform` shows the platform and capabilities.
 
 Build and test:
 

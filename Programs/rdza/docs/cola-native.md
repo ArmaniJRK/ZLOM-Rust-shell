@@ -87,3 +87,31 @@ biblioteki `.rlib` (`?kind=rlib`) i używa jej wprost jako
 `--extern`; dopiero bez niej pobiera źródło i kompiluje. ABI
 `.rlib` zależy od wersji rustc — metadata artefaktu w SWAPSRV
 niesie pole `rustc`.
+
+## Zależności zewnętrzne z crates.io (bez cargo i TOML)
+
+dependencies {
+    serde = "crates:serde@^1+derive"
+    serde_json = "^1"
+}
+
+Gołe wymaganie semver albo `crates:nazwa@wymaganie[+feature,...]`.
+COLA pobiera indeks sparse crates.io, rozwiązuje wersje
+z backtrackingiem i unifikacją features, pobiera `.crate`,
+weryfikuje SHA-256 z indeksu i buduje graf przez rustc:
+proc-macro jako dylib przez `--extern`, build scripty zgodne
+z cargo (env CARGO_*/OUT_DIR/TARGET/HOST/PROFILE/CARGO_FEATURE_*/
+CARGO_CFG_*, dyrektywy cargo:rustc-cfg/link-lib/link-search/env,
+rerun-if-changed, warning). Cache `~/.cola/registry`,
+`COLA_REGISTRY_INDEX`/`COLA_REGISTRY_DL` dla mirrora, `--offline`
+tylko z cache, proxy z HTTPS_PROXY/ALL_PROXY (też Tor SOCKS).
+Cargo.toml pobranych crate'ów jest tylko czytany; projekt
+użytkownika ma wyłącznie manifest .rdza, Cargo.toml nie powstaje.
+
+Narzędzia ekosystemu: test (unit + tests/*.rs), bench
+(benches/*.rs), fmt [--check] na src/tests/benches/examples,
+clippy z zależnościami i flagami po `--`, doc, doctor.
+
+Limity uczciwie: jedna wersja na crate (cargo dopuszcza kilka
+niekompatybilnych), dev-dependencies pomijane, target cfg
+oceniane uproszczonym dopasowaniem triple'a.

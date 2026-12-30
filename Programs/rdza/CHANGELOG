@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- COLA rejestr crates.io: resolver semver z backtrackingiem i unifikacją features, pobieranie .crate z weryfikacją SHA-256, proc-macro z rejestru, build scripty zgodne z cargo (env i dyrektywy), bench, testy integracyjne, fmt --check, clippy z zależnościami. Manifest .rdza, bez Cargo.toml.
+
 - COLA native: zależności SWAPSRV z wymaganiem semver
   (`swapsrv:nazwa@^1.2`, `~`, zakresy, `1.x`, `latest`; gołe x.y.z
   nadal dokładne), rozwiązywanie z `GET /module/<nazwa>`, `--offline`

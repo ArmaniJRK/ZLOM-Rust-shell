@@ -523,7 +523,7 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
     if crate::native::is_native_project(&root)
         && matches!(
             rest.first().map(String::as_str),
-            Some("build" | "check" | "test" | "run" | "clean" | "doc" | "fmt" | "clippy")
+            Some("build" | "check" | "test" | "run" | "clean" | "doc" | "fmt" | "clippy" | "bench")
         )
         && !rest.iter().any(|a| a == "--apk")
     {

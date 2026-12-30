@@ -1,0 +1,31 @@
+.TH MOULDC 1 "2026-12-30" "mouldc 0.1.1" "ZLOM"
+.SH NAZWA
+mouldc \- kompilator języka MOULD do Rusta
+.SH SKŁADNIA
+.B mouldc build|run|check|emit \fIplik.mould\fR
+.br
+.B mouldc fmt \fIplik.mould\fR [--check]
+.br
+.B mouldc suggest [prefiks] [--file plik.mould]
+.br
+.SH OPIS
+MOULD to język z blokami mould definiującymi kształty danych formowane w structy Rusta, uprawnieniami deklarowanymi w kodzie i manifestem .rdza w źródle. Składnia używa nawiasów kwadratowych: fn main[] { print[42]; }. Kompilacja przez IR Translations do Rusta i rustc.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-\-version
+wersja
+.TP
+.B \-\-release
+build zoptymalizowany
+.TP
+.B \-o PLIK
+plik wyjściowy
+.SH ŚRODOWISKO
+RUSTC
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), swapsrv(1), translate(1)

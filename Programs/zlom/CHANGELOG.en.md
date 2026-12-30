@@ -2,6 +2,65 @@
 
 ## Unreleased
 
+- ZLOM: more precise parsing and bash conformance. `trap` for
+  every catchable signal plus EXIT/ERR (names, SIG prefix, numbers;
+  `trap ''` ignores, `trap -` removes, `trap -p/-l`), bash-style
+  trap reset in subshells (ignored signals stay ignored, `kill $$`
+  from a subshell reaches the parent, `kill $BASHPID` only the
+  subshell), `wait` interrupted by a trap (exit code 128+signal).
+  Syntax errors carry line and column (tokens carry positions,
+  source segments know their origin). File descriptors:
+  `exec {fd}>file` (allocates fd >= 10), `exec {fd}>&-`, fixed
+  `exec N<file` / `read -u N` / `<&N` (a file landing on the target
+  fd was being closed), dup from a closed fd is an error, fd > 255.
+  Plus `PIPESTATUS`, `$BASHPID`, silent oversized `shift` (code 1,
+  no message), `[1] pid` job notices only when interactive,
+  bash-style `printf %q`, and a bash conformance corpus
+  (tests/conformance.rs, 48 scripts: stdout + exit code under both
+  shells).
+
+- Cross-platform: abstraction layer `src/os.rs` (home/config:
+  $HOME/~/.zlom unix/Termux/macOS, %USERPROFILE%/%APPDATA%\zlom
+  Windows, ZLOM_HOME overrides; PATH separators `:`/`;`, .exe
+  suffix, PATHEXT, capability flags), windows-x86_64,
+  macos-aarch64 and macos-x86_64 platforms in platform.rs
+  (parse/triple/detect; copy synced with Programs/common, the
+  rdza/swapsrv/Translations copies still need the same update).
+  Still tested on Linux x86_64 and Termux aarch64 (G54);
+  Windows/macOS prepared compile-only (cargo check for the
+  gnu/darwin targets): macOS gets BSD constants (signals,
+  termios, errno via __error, RLIMIT, TIOCGWINSZ, O_NOFOLLOW),
+  Windows degrades job control/bg, mux, TUI and sandbox
+  limits/full to clear errors, kill works for TERM/KILL
+  (TerminateProcess), background jobs via a child-handle
+  registry + WinAPI, the editor reads lines with a prompt.
+  `zlom --platform` shows capabilities and directories. CI
+  windows/macos matrix in .gitlab-ci.yml (workflow still
+  when: never). Details: docs/platforms.en.md.
+
+- Atom One Dark theme: `ZLOM_THEME=atom` / `theme = "atom"` —
+  colorful prompt, syntax highlighting, suggestion ghost, mux
+  status bar and TUI tabs in the One Dark palette; truecolor
+  with COLORTERM=truecolor, 256-color fallback, NO_COLOR /
+  ZLOM_NO_COLOR disables colors (src/theme.rs).
+- Secure plugin system: per-plugin limits (`limits { cpu_secs,
+  memory_mb, max_output_kb }`, setrlimit also under sandbox=full,
+  output cap), network allowlist `permissions.network_hosts` +
+  `host.net.check`, package signing (`plugin sign|verify`,
+  plugin.integrity.rdza SHA-256 + HMAC-SHA256, verified before
+  local and registry install, `--require-signature`), native .so
+  isolation in a `plugin-native-helper` process with limits and
+  bubblewrap under full; in-process only via
+  `--trust-native-inprocess`.
+- Mux 2: many clients per session, token sharing
+  (`mux share [--rw]`, read-only guest, owner by UID,
+  `mux unshare`, `mux clients`), persistent daemon sessions,
+  pane layout save/restore (autosave, `mux new --restore`,
+  `save-layout`/`layout`), clipboard and selection (v/y, mouse,
+  OSC 52, Ctrl-B ] paste), wide Unicode chars, alternate screen
+  and IL/DL/DCH/ICH/scroll-region sequences, SGR mouse (focus/
+  scroll/select, forwarding to apps), window moving Ctrl-B </>,
+  `mux new-window`.
 - Mux multiplexer: per-cell SGR colors (fg/bg 16/256/RGB,
   bold/dim/italic/underline/reverse, 38:5:n form too), pane
   scrollback (1000 lines by default, ZLOM_MUX_SCROLLBACK) with

@@ -1,0 +1,35 @@
+.TH RDZA 1 "2026-12-30" "rdza 0.7.0" "ZLOM"
+.SH NAZWA
+rdza \- menedżer pakietów RDZA
+.SH SKŁADNIA
+.B rdza install|remove|update|upgrade [pakiety]
+.br
+.B rdza repo list|add|remove|enable|disable
+.br
+.B rdza module search|install|publish|sign|verify
+.br
+.B rdza autopsy|meth analyze \fIplik\fR
+.br
+.B rdza ffi info|call|gen \fIdeskryptor.rdza\fR
+.br
+.SH OPIS
+RDZA instaluje pakiety i moduły z repozytoriów (main, testing, lokalne SWAPSRV, mirror) z priorytetami, transportem Tor/HTTPS i weryfikacją podpisów. Obsługuje archiwa .deb/.tar/.zip/.rpm/.apk i inne, snapshoty, audyt, Module Registry i Universal FFI. Manifest pakietu: rdza.rdza.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-V, \-\-version
+wersja
+.TP
+.B \-\-tor|\-\-no\-tor
+transport Tor/HTTPS
+.TP
+.B \-y
+zgoda na instalację (nie na skrypty maintainerów)
+.SH ŚRODOWISKO
+RDZA_HOME, RDZA_TOR, SWAPSRV_URL, SWAPSRV_TOKEN
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), cola(1), swapsrv(1), translate(1), mouldc(1)

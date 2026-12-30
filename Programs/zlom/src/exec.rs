@@ -32,10 +32,10 @@
 use crate::builtins;
 use crate::expand::{expand_pattern, expand_word, expand_word_single, pattern_match};
 use crate::guard::{self, GuardDecision};
-use crate::lexer::{tokenize, RedirKind, Token, Word};
+use crate::lexer::{tokenize_pos, RedirKind, Token, Word};
 use crate::parser::{
-    parse, split_assignment, AndOr, AssignValue, Assignment, CaseTerm, CommandKind, CommandList,
-    CommandNode, CondPart, Pipeline, Redirect, SimpleCommand,
+    parse_pos, split_assignment, AndOr, AssignValue, Assignment, CaseTerm, CommandKind,
+    CommandList, CommandNode, CondPart, Pipeline, Redirect, SimpleCommand,
 };
 use crate::shell::{Flow, Frame, Shell};
 use crate::sys::{self, WaitEvent};
@@ -183,6 +183,7 @@ pub fn read_stdin_line() -> Option<String> {
 pub fn waitpid_nohang(pid: u32) -> Option<i32> {
     match sys::waitpid_event(pid, sys::WNOHANG) {
         Some(WaitEvent::Exited(code)) => Some(code),
+        Some(WaitEvent::Interrupted(_)) => None,
         Some(_) => None,
         None => {
             if sys::kill(pid as i32, 0).is_err() {
@@ -201,6 +202,9 @@ pub fn waitpid_block(pid: u32) -> i32 {
         match sys::waitpid_event(pid, sys::WUNTRACED) {
             Some(WaitEvent::Exited(code)) => return code,
             Some(WaitEvent::Stopped(sig)) => return 128 + sig,
+            // Sygnał z trapem przerywa `wait` (bash: kod >128, trap
+            // wykonuje się zaraz potem w check_traps).
+            Some(WaitEvent::Interrupted(sig)) => return 128 + sig,
             Some(WaitEvent::Continued) => continue,
             None => return 127,
         }
@@ -231,6 +235,13 @@ pub fn wait_for_pids(pids: &[u32]) -> (i32, Option<(i32, Vec<u32>)>) {
                     break;
                 }
                 Some(WaitEvent::Continued) => continue,
+                Some(WaitEvent::Interrupted(sig)) => {
+                    // `wait` przerwany trapem: kod 128+sygnał, a zadanie
+                    // wraca na listę (dziecko nadal działa) — wołający
+                    // traktuje to jak zatrzymanie.
+                    let remaining: Vec<u32> = pids[idx..].to_vec();
+                    return (128 + sig, Some((sig, remaining)));
+                }
                 None => {
                     if idx + 1 == pids.len() {
                         status = 127;
@@ -243,26 +254,128 @@ pub fn wait_for_pids(pids: &[u32]) -> (i32, Option<(i32, Vec<u32>)>) {
     (status, stopped)
 }
 
-/// trap INT: handler ustawił flagę — uruchom treść trapa raz.
-pub fn check_int_trap(shell: &mut Shell) {
+/// Sygnały, których zachowanie domyślne to ignorowanie
+/// (CHLD, CONT, URG, WINCH) — reset trapa w podpowłoce ich nie zabija.
+fn default_ignores(sig: i32) -> bool {
+    // CHLD, CONT, URG, WINCH — numery zależne od platformy
+    // (macOS: CHLD=20, CONT=19, URG=16, WINCH=28).
+    #[cfg(target_os = "macos")]
+    let ignored = [sys::SIGCHLD, sys::SIGCONT, 16, 28];
+    #[cfg(not(target_os = "macos"))]
+    let ignored = [sys::SIGCHLD, sys::SIGCONT, 23, 28];
+    ignored.contains(&sig)
+}
+
+/// Sygnały zatrzymujące proces (TSTP, TTIN, TTOU) zamiast kończyć.
+fn default_stops(sig: i32) -> bool {
+    // TSTP/TTIN/TTOU (numery z sys, macOS TSTP=18).
+    [sys::SIGTSTP, sys::SIGTTIN, sys::SIGTTOU].contains(&sig)
+}
+
+/// Wykonuje oczekujące trapy sygnałów (handler ustawił bity w masce).
+/// Wołane między komendami i po zakończeniu potoku pierwszoplanowego,
+/// jak w bashu. Status `$?` sprzed trapa zostaje zachowany, chyba że
+/// trap sam wywoła `exit`.
+pub fn check_traps(shell: &mut Shell) {
     if shell.in_trap {
         return;
     }
-    if sys::take_sigint() {
-        if let Some(command) = shell.trap_int.clone() {
-            shell.in_trap = true;
-            run_source(shell, &command);
-            shell.in_trap = false;
+    let mask = sys::take_trap_pending();
+    if mask == 0 {
+        return;
+    }
+    for sig in 1..=64 {
+        if mask & (1u64 << (sig - 1)) == 0 {
+            continue;
+        }
+        match shell.traps.get(&sig).cloned() {
+            Some(crate::shell::TrapAction::Command(command)) => {
+                if shell.subshell_signal == Some(sig) {
+                    shell.subshell_signal = None;
+                }
+                let saved_status = shell.last_status;
+                shell.in_trap = true;
+                run_source(shell, &command);
+                shell.in_trap = false;
+                if shell.should_exit.is_none() {
+                    shell.last_status = saved_status;
+                }
+            }
+            Some(crate::shell::TrapAction::Ignore) => {
+                if shell.subshell_signal == Some(sig) {
+                    shell.subshell_signal = None;
+                }
+            }
+            // Trap zresetowany w podpowłoce (Inherited) albo zdjęty
+            // w podpowłoce: sygnał działa domyślnie, ale tylko
+            // w obrębie podpowłoki — kończy ją ze statusem 128+sygnał,
+            // rodzic działa dalej (jak osobny proces w bashu).
+            Some(crate::shell::TrapAction::Inherited(_)) | None if shell.subshell_depth > 0 => {
+                if shell.subshell_signal == Some(sig) {
+                    // `kill $BASHPID`: sygnał tylko do podpowłoki.
+                    shell.subshell_signal = None;
+                    if !default_ignores(sig) && !default_stops(sig) {
+                        shell.should_exit = Some(128 + sig);
+                        shell.last_status = 128 + sig;
+                    }
+                } else {
+                    // Sygnał do procesu głównego (np. `kill $$`
+                    // z podpowłoki): trap rodzica wykona się po
+                    // wyjściu z podpowłoki, jak w bashu.
+                    sys::raise_trap_pending(sig);
+                }
+            }
+            Some(crate::shell::TrapAction::Inherited(_)) => {
+                // Poza podpowłoką Inherited nie występuje; dla pewności
+                // zachowanie domyślne przez ponowne wysłanie sygnału.
+                if !default_ignores(sig) {
+                    sys::default_signal(sig);
+                    let _ = sys::kill(sys::getpid(), sig);
+                    if !default_stops(sig) {
+                        shell.should_exit = Some(128 + sig);
+                    }
+                }
+            }
+            None => {}
         }
     }
 }
 
-/// trap EXIT: uruchamiany przy wyjściu powłoki (main).
+/// trap ERR: po potoku zakończonym błędem (warunki jak przy `set -e`:
+/// nie w warunku, nie po negacji, nie w środku łańcucha &&/||).
+fn check_err_trap(shell: &mut Shell, pipeline: &Pipeline, status: i32, is_last: bool) {
+    if shell.in_trap
+        || status == 0
+        || !is_last
+        || pipeline.negate
+        || pipeline.background
+        || shell.condition_depth > 0
+        || shell.flow != Flow::None
+        || shell.should_exit.is_some()
+    {
+        return;
+    }
+    if let Some(crate::shell::TrapAction::Command(command)) =
+        shell.traps.get(&crate::shell::TRAP_ERR).cloned()
+    {
+        shell.in_trap = true;
+        run_source(shell, &command);
+        shell.in_trap = false;
+        if shell.should_exit.is_none() {
+            shell.last_status = status;
+        }
+    }
+}
+
+/// trap EXIT: uruchamiany przy wyjściu powłoki (main). W podpowłoce
+/// trap EXIT jest zresetowany (Inherited) i się nie wykonuje.
 pub fn run_exit_trap(shell: &mut Shell) {
     if shell.in_trap {
         return;
     }
-    if let Some(command) = shell.trap_exit.take() {
+    if let Some(crate::shell::TrapAction::Command(command)) =
+        shell.traps.remove(&crate::shell::TRAP_EXIT)
+    {
         shell.in_trap = true;
         let saved_status = shell.last_status;
         run_source(shell, &command);
@@ -290,7 +403,7 @@ pub fn run_source(shell: &mut Shell, input: &str) -> i32 {
     let segments = split_segments(input);
     let mut status = shell.last_status;
     for segment in segments {
-        check_int_trap(shell);
+        check_traps(shell);
         if shell.should_exit.is_some() || shell.flow != Flow::None {
             break;
         }
@@ -331,11 +444,11 @@ pub fn run_source(shell: &mut Shell, input: &str) -> i32 {
                 guard.redirect(file_raw_fd(&file), 0);
                 drop(file);
             }
-            let status = run_parsed(shell, &to_run);
+            let status = run_parsed(shell, &to_run, segment.line, segment.col);
             drop(guard);
             status
         } else {
-            run_parsed(shell, &to_run)
+            run_parsed(shell, &to_run, segment.line, segment.col)
         };
         if segment.chain_continues {
             shell.condition_depth -= 1;
@@ -384,25 +497,28 @@ pub fn run_script(shell: &mut Shell, content: &str) -> i32 {
     run_source(shell, content)
 }
 
-fn run_parsed(shell: &mut Shell, text: &str) -> i32 {
-    let tokens = match tokenize(text) {
+/// Parsuje i wykonuje segment; `base_line`/`base_col` to początek
+/// segmentu w całym źródle, żeby błędy składni wskazywały prawdziwą
+/// linię i kolumnę w skrypcie, nie w segmencie.
+fn run_parsed(shell: &mut Shell, text: &str, base_line: usize, base_col: usize) -> i32 {
+    let tokens = match tokenize_pos(text) {
         Ok(tokens) => tokens,
         Err(msg) => {
-            eprintln!("zlom: {msg}");
+            eprintln!("zlom: {}", msg.shifted(base_line, base_col));
             shell.last_status = 2;
             return 2;
         }
     };
     if tokens
         .iter()
-        .all(|t| matches!(t, Token::Newline | Token::Semi))
+        .all(|(t, _)| matches!(t, Token::Newline | Token::Semi))
     {
         return shell.last_status;
     }
-    let list = match parse(tokens) {
+    let list = match parse_pos(tokens) {
         Ok(list) => list,
         Err(msg) => {
-            eprintln!("zlom: błąd składni: {msg}");
+            eprintln!("zlom: błąd składni: {}", msg.shifted(base_line, base_col));
             shell.last_status = 2;
             return 2;
         }
@@ -461,7 +577,10 @@ fn run_cmdsub_inner(shell: &mut Shell, script: &str) -> String {
         }
     }
     let snapshot = shell.snapshot();
+    shell.begin_subshell();
     let (status, bytes) = with_stdout_capture(shell, |shell| run_source(shell, script));
+    // `exit`/sygnał w podpowłoce podstawienia: status z should_exit.
+    let status = shell.should_exit.unwrap_or(status);
     shell.restore(snapshot);
     shell.last_cmdsub_status = Some(status);
     let mut text = String::from_utf8_lossy(&bytes).to_string();
@@ -487,7 +606,10 @@ pub fn run_procsub(shell: &mut Shell, script: &str, output: bool) -> String {
     {
         let pid = unsafe { ffi::fork() };
         if pid == 0 {
-            sys::reset_child_signals();
+            shell.apply_child_signal_dispositions();
+            shell.begin_subshell();
+            let bashpid = sys::getpid().to_string();
+            shell.set_var("BASHPID", &bashpid, false);
             shell.job_control = false;
             if output {
                 sys_dup2(read_fd, 0);
@@ -499,6 +621,10 @@ pub fn run_procsub(shell: &mut Shell, script: &str, output: bool) -> String {
             shell.should_exit = None;
             shell.flow = Flow::None;
             let status = run_source(shell, script);
+            let status = shell.should_exit.unwrap_or(status);
+            shell.last_status = status;
+            run_exit_trap(shell);
+            let status = shell.should_exit.unwrap_or(status);
             flush_stdio();
             unsafe { ffi::_exit(status) }
         } else if pid > 0 {
@@ -598,6 +724,9 @@ enum Connector {
 
 struct Segment {
     text: String,
+    /// Początek segmentu w źródle (1-based), do pozycji błędów składni.
+    line: usize,
+    col: usize,
     background: bool,
     connector: Connector,
     stdin_null: bool,
@@ -883,10 +1012,27 @@ fn split_segments(input: &str) -> Vec<Segment> {
     // przy końcowym & — cały łańcuch idzie w tło jak w bashu).
     let mut chain_start: Option<usize> = None;
 
+    // Linia/kolumna początku segmentu w źródle (pozycje błędów).
+    let segment_pos = |chars: &[char], start: usize| -> (usize, usize) {
+        let mut line = 1usize;
+        let mut col = 1usize;
+        for c in &chars[..start] {
+            if *c == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
+    };
     macro_rules! push_segment {
         ($end:expr, $background:expr) => {{
+            let (line, col) = segment_pos(&scanner.chars, seg_start);
             segments.push(Segment {
                 text: scanner.chars[seg_start..$end].iter().collect(),
+                line,
+                col,
                 background: $background,
                 connector: next_connector,
                 stdin_null: next_stdin_null,
@@ -1074,9 +1220,12 @@ fn split_segments(input: &str) -> Vec<Segment> {
                             let chain: Vec<Segment> = segments.drain(start..).collect();
                             let mut text = String::new();
                             let mut connector = Connector::Seq;
+                            let (mut chain_line, mut chain_col) = (1usize, 1usize);
                             for (idx, seg) in chain.into_iter().enumerate() {
                                 if idx == 0 {
                                     connector = seg.connector;
+                                    chain_line = seg.line;
+                                    chain_col = seg.col;
                                 } else {
                                     text.push_str(match seg.connector {
                                         Connector::And => " && ",
@@ -1094,6 +1243,8 @@ fn split_segments(input: &str) -> Vec<Segment> {
                             text.push_str(current.trim());
                             segments.push(Segment {
                                 text,
+                                line: chain_line,
+                                col: chain_col,
                                 background: true,
                                 connector,
                                 stdin_null: false,
@@ -1184,8 +1335,11 @@ fn split_segments(input: &str) -> Vec<Segment> {
     if seg_start < scanner.chars.len() {
         let text: String = scanner.chars[seg_start..].iter().collect();
         if !text.trim().is_empty() {
+            let (line, col) = segment_pos(&scanner.chars, seg_start);
             segments.push(Segment {
                 text,
+                line,
+                col,
                 background: false,
                 connector: next_connector,
                 stdin_null: next_stdin_null,
@@ -1463,6 +1617,8 @@ fn run_list(shell: &mut Shell, list: &CommandList) -> i32 {
         }
         status = run_and_or(shell, item);
         shell.last_status = status;
+        check_traps(shell);
+        status = shell.last_status;
     }
     status
 }
@@ -1489,6 +1645,7 @@ fn run_and_or(shell: &mut Shell, item: &AndOr) -> i32 {
     let total = 1 + item.rest.len();
     let mut status = run_pipeline(shell, &item.first);
     shell.last_status = status;
+    check_err_trap(shell, &item.first, status, total == 1);
     maybe_errexit(shell, &item.first, status, total == 1);
     for (index, (is_and, pipeline)) in item.rest.iter().enumerate() {
         if shell.should_exit.is_some() || shell.flow != Flow::None {
@@ -1498,6 +1655,7 @@ fn run_and_or(shell: &mut Shell, item: &AndOr) -> i32 {
         if should_run {
             status = run_pipeline(shell, pipeline);
             shell.last_status = status;
+            check_err_trap(shell, pipeline, status, index + 2 == total);
             maybe_errexit(shell, pipeline, status, index + 2 == total);
         }
     }
@@ -1564,9 +1722,11 @@ fn run_pipeline(shell: &mut Shell, pipeline: &Pipeline) -> i32 {
             clone
         };
         let description = describe_pipeline(pipeline);
-        return fork_background(shell, description, move |shell| {
+        let status = fork_background(shell, description, move |shell| {
             run_pipeline(shell, &foreground)
         });
+        set_pipestatus(shell, &[status]);
+        return status;
     }
 
     // Grupa procesów potoku: zagnieżdżone potoki (konstrukcja złożona
@@ -1621,8 +1781,11 @@ fn run_pipeline(shell: &mut Shell, pipeline: &Pipeline) -> i32 {
             let pids: Vec<u32> = children.iter().map(|(_, pid)| *pid).collect();
             let leader = pids[0];
             let id = shell.add_job(pids, pgid, describe_pipeline(pipeline));
-            println!("[{id}] {leader}");
+            if shell.interactive {
+                println!("[{id}] {leader}");
+            }
         }
+        set_pipestatus(shell, &[0]);
         return 0;
     }
 
@@ -1646,6 +1809,10 @@ fn run_pipeline(shell: &mut Shell, pipeline: &Pipeline) -> i32 {
                     break;
                 }
                 Some(WaitEvent::Continued) => continue,
+                // Sygnał z trapem podczas potoku pierwszoplanowego:
+                // bash czeka na koniec potoku, trap wykonuje się potem
+                // (check_traps niżej).
+                Some(WaitEvent::Interrupted(_)) => continue,
                 None => {
                     statuses[*idx] = Some(127);
                     break;
@@ -1657,7 +1824,7 @@ fn run_pipeline(shell: &mut Shell, pipeline: &Pipeline) -> i32 {
         // Terminal wraca do powłoki.
         sys::tcsetpgrp(0, shell.shell_pgid);
     }
-    check_int_trap(shell);
+    check_traps(shell);
     if let Some((sig, remaining)) = stopped {
         // Ctrl-Z / SIGSTOP: zadanie wraca na listę jako Stopped,
         // powłoka odzyskuje terminal i prompt.
@@ -1665,6 +1832,10 @@ fn run_pipeline(shell: &mut Shell, pipeline: &Pipeline) -> i32 {
         let id = shell.add_stopped_job(pids, remaining, pgid, description.clone(), sig);
         println!("[{id}] Stopped (sygnał {sig}) {description}");
         let status = 128 + sig;
+        set_pipestatus(
+            shell,
+            &statuses.iter().map(|s| s.unwrap_or(0)).collect::<Vec<_>>(),
+        );
         shell.last_status = status;
         return status;
     }
@@ -1683,8 +1854,21 @@ fn run_pipeline(shell: &mut Shell, pipeline: &Pipeline) -> i32 {
     if pipeline.negate {
         status = if status == 0 { 1 } else { 0 };
     }
+    set_pipestatus(
+        shell,
+        &statuses.iter().map(|s| s.unwrap_or(0)).collect::<Vec<_>>(),
+    );
     shell.last_status = status;
     status
+}
+
+/// `PIPESTATUS` — statusy elementów ostatniego potoku pierwszoplanowego
+/// (też pojedynczej komendy), jak w bashu.
+fn set_pipestatus(shell: &mut Shell, statuses: &[i32]) {
+    shell.set_array(
+        "PIPESTATUS",
+        statuses.iter().map(|s| s.to_string()).collect(),
+    );
 }
 
 /// Kod wyjścia dziecka: kod albo 128+sygnał.
@@ -1740,7 +1924,7 @@ where
         if pid == 0 {
             // Dziecko: własna grupa procesów, domyślne sygnały,
             // własny przepływ, bez job control terminala rodzica.
-            sys::reset_child_signals();
+            shell.apply_child_signal_dispositions();
             sys::setpgid(0, 0);
             shell.job_control = false;
             shell.pipeline_pgid = 0;
@@ -1748,13 +1932,26 @@ where
             shell.pipeline_background = false;
             shell.should_exit = None;
             shell.flow = Flow::None;
+            // Zadanie w tle to podpowłoka: trapy rodzica zresetowane,
+            // ignorowane zostają. Handlerów nie zdejmujemy — dziecko
+            // jest osobnym procesem, check_traps emuluje domyślne
+            // zachowanie i kończy tylko dziecko.
+            shell.begin_subshell();
             let status = f(shell);
+            let status = shell.should_exit.unwrap_or(status);
+            shell.last_status = status;
+            // Trap EXIT ustawiony wewnątrz zadania wykonuje się;
+            // odziedziczony (Inherited) nie.
+            run_exit_trap(shell);
+            let status = shell.should_exit.unwrap_or(status);
             flush_stdio();
             unsafe { ffi::_exit(status) }
         } else if pid > 0 {
             sys::setpgid(pid, pid);
             let id = shell.add_job(vec![pid as u32], pid, description);
-            println!("[{id}] {pid}");
+            if shell.interactive {
+                println!("[{id}] {pid}");
+            }
             return 0;
         }
     }
@@ -1802,7 +1999,9 @@ fn run_element(
         _ => {
             // Konstrukcja złożona w procesie; w potoku na migawce stanu.
             let snapshot = if in_pipeline {
-                Some(shell.snapshot())
+                let snapshot = shell.snapshot();
+                shell.begin_subshell();
+                Some(snapshot)
             } else {
                 None
             };
@@ -1901,9 +2100,24 @@ impl Drop for FdGuard {
 
 #[derive(Clone)]
 struct ExpandedRedirect {
-    fd: u8,
+    fd: i32,
+    /// `{nazwa}>...`: fd przydziela apply_redirect i zapisuje do zmiennej.
+    fd_var: Option<String>,
     kind: RedirKind,
     target: Option<String>,
+}
+
+fn fd_is_open(fd: i32) -> bool {
+    sys::fd_is_open(fd)
+}
+
+/// Najniższy wolny fd >= 10 (przydział `{nazwa}>plik` jak w bashu).
+fn alloc_free_fd() -> i32 {
+    let mut fd = 10;
+    while fd_is_open(fd) {
+        fd += 1;
+    }
+    fd
 }
 
 fn expand_redirects(shell: &mut Shell, redirects: &[Redirect]) -> Vec<ExpandedRedirect> {
@@ -1926,6 +2140,7 @@ fn expand_redirects(shell: &mut Shell, redirects: &[Redirect]) -> Vec<ExpandedRe
             };
             ExpandedRedirect {
                 fd: redirect.fd,
+                fd_var: redirect.fd_var.clone(),
                 kind: redirect.kind.clone(),
                 target,
             }
@@ -1939,6 +2154,7 @@ fn expand_redirects(shell: &mut Shell, redirects: &[Redirect]) -> Vec<ExpandedRe
 type IoResult = Result<(FdGuard, Option<std::thread::JoinHandle<Vec<u8>>>), String>;
 
 fn apply_io(
+    shell: &mut Shell,
     input: PipeInput,
     redirects: &[ExpandedRedirect],
     to_pipe: bool,
@@ -1975,16 +2191,44 @@ fn apply_io(
     }
 
     for redirect in redirects {
-        apply_redirect(&mut guard, redirect)?;
+        apply_redirect(shell, &mut guard, redirect)?;
     }
     Ok((guard, reader))
 }
 
-fn apply_redirect(guard: &mut FdGuard, redirect: &ExpandedRedirect) -> Result<(), String> {
-    let fd = redirect.fd as i32;
+fn apply_redirect(
+    shell: &mut Shell,
+    guard: &mut FdGuard,
+    redirect: &ExpandedRedirect,
+) -> Result<(), String> {
+    // {nazwa}>...: przydziel wolny fd >= 10 i zapisz numer do zmiennej.
+    // {nazwa}>&- zamyka fd spod zmiennej (brak/zła wartość = błąd,
+    // jak bash "ambiguous redirect").
+    let fd = match &redirect.fd_var {
+        Some(name) if matches!(redirect.kind, RedirKind::Dup(None)) => {
+            match shell
+                .get_var(name)
+                .and_then(|value| value.trim().parse::<i32>().ok())
+            {
+                Some(fd) if fd >= 0 => fd,
+                _ => return Err(format!("{name}: niejednoznaczne przekierowanie")),
+            }
+        }
+        Some(name) => {
+            let fd = alloc_free_fd();
+            shell.set_var(name, &fd.to_string(), false);
+            fd
+        }
+        None => redirect.fd,
+    };
     match &redirect.kind {
         RedirKind::Dup(target) => match target {
-            Some(src) => guard.redirect(*src as i32, fd),
+            Some(src) => {
+                if !fd_is_open(*src) {
+                    return Err(format!("{src}: nieprawidłowy fd"));
+                }
+                guard.redirect(*src, fd);
+            }
             None => guard.close_fd(fd),
         },
         RedirKind::DupWord => {
@@ -1994,7 +2238,7 @@ fn apply_redirect(guard: &mut FdGuard, redirect: &ExpandedRedirect) -> Result<()
                 guard.close_fd(fd);
             } else {
                 match target.parse::<i32>() {
-                    Ok(src) if src >= 0 => guard.redirect(src, fd),
+                    Ok(src) if src >= 0 && fd_is_open(src) => guard.redirect(src, fd),
                     _ => return Err(format!("{target}: nieprawidłowy fd")),
                 }
             }
@@ -2006,18 +2250,24 @@ fn apply_redirect(guard: &mut FdGuard, redirect: &ExpandedRedirect) -> Result<()
             }
             if let Some((read_fd, write_fd)) = sys_pipe() {
                 spawn_pipe_writer(write_fd, text.into_bytes());
-                guard.redirect(read_fd, fd);
-                sys_close(read_fd);
+                redirect_raw_onto(guard, read_fd, fd);
             }
         }
         RedirKind::WriteBoth | RedirKind::AppendBoth => {
             let target = redirect.target.as_deref().unwrap_or("");
             let file = open_redirect_file(matches!(redirect.kind, RedirKind::AppendBoth), target)?;
             let raw = file_raw_fd(&file);
-            guard.redirect(raw, 1);
-            guard.redirect(raw, 2);
-            // Plik zamknie się po dropie; deskryptory 1/2 mają własne kopie.
-            drop(file);
+            // Gdy 1 albo 2 były zamknięte, otwarty plik mógł wylądować
+            // właśnie na nich; dup na >= 10 chroni przed zamknięciem
+            // przy dropie pliku.
+            let keep = if raw <= 2 { sys_dup(raw) } else { raw };
+            std::mem::forget(file);
+            if keep != raw {
+                sys_close(raw);
+            }
+            guard.redirect(keep, 1);
+            guard.redirect(keep, 2);
+            sys_close(keep);
         }
         RedirKind::Read | RedirKind::Write | RedirKind::Append | RedirKind::ReadWrite => {
             let target = redirect.target.as_deref().unwrap_or("");
@@ -2036,11 +2286,30 @@ fn apply_redirect(guard: &mut FdGuard, redirect: &ExpandedRedirect) -> Result<()
                 _ => open_redirect_file(false, target)?,
             };
             let raw = file_raw_fd(&file);
-            guard.redirect(raw, fd);
-            drop(file);
+            // Deskryptor przejmuje redirect_raw_onto (zamyka raw).
+            std::mem::forget(file);
+            redirect_raw_onto(guard, raw, fd);
         }
     }
     Ok(())
+}
+
+/// dup2(raw, fd) z zapisem fd do przywrócenia; przejmuje własność
+/// raw i zawsze go zamyka. Gdy otwarty plik wylądował dokładnie na
+/// docelowym fd (np. `exec 3<plik`, gdy 3 było wolne), najpierw
+/// kopiujemy go na fd >= 10 i zamykamy raw, a dopiero potem dup2 —
+/// inaczej zamknięcie pliku zabiłoby docelowy deskryptor, a strażnik
+/// zapisałby kopię pliku jako "oryginał" do przywrócenia.
+fn redirect_raw_onto(guard: &mut FdGuard, raw: i32, fd: i32) {
+    if raw == fd {
+        let keep = sys_dup(raw);
+        sys_close(raw);
+        guard.redirect(keep, fd);
+        sys_close(keep);
+    } else {
+        guard.redirect(raw, fd);
+        sys_close(raw);
+    }
 }
 
 fn open_redirect_file(append: bool, target: &str) -> Result<std::fs::File, String> {
@@ -2095,7 +2364,7 @@ fn run_with_expanded_io<F>(
 where
     F: FnOnce(&mut Shell) -> i32,
 {
-    match apply_io(input, redirects, to_pipe, pipe_both) {
+    match apply_io(shell, input, redirects, to_pipe, pipe_both) {
         Ok((guard, reader)) => {
             let status = f(shell);
             flush_stdio();
@@ -2534,7 +2803,9 @@ fn run_simple_expanded(
     match name.as_str() {
         "local" | "declare" | "typeset" | "export" | "readonly" => {
             let snapshot = if in_pipeline {
-                Some(shell.snapshot())
+                let snapshot = shell.snapshot();
+                shell.begin_subshell();
+                Some(snapshot)
             } else {
                 None
             };
@@ -2671,7 +2942,9 @@ fn run_simple_expanded(
     if lookup == Lookup::Normal {
         if let Some(body) = shell.functions.get(&name).cloned() {
             let snapshot = if in_pipeline {
-                Some(shell.snapshot())
+                let snapshot = shell.snapshot();
+                shell.begin_subshell();
+                Some(snapshot)
             } else {
                 None
             };
@@ -2710,7 +2983,9 @@ fn run_simple_expanded(
             .unwrap_or(false);
     if builtins::is_builtin(&name) || is_plugin_command {
         let snapshot = if in_pipeline {
-            Some(shell.snapshot())
+            let snapshot = shell.snapshot();
+            shell.begin_subshell();
+            Some(snapshot)
         } else {
             None
         };
@@ -2760,7 +3035,9 @@ fn run_simple_expanded(
     {
         if let Some(alias_value) = shell.aliases.get(&name).cloned() {
             let snapshot = if in_pipeline {
-                Some(shell.snapshot())
+                let snapshot = shell.snapshot();
+                shell.begin_subshell();
+                Some(snapshot)
             } else {
                 None
             };
@@ -2833,6 +3110,7 @@ fn restore_temp_assignments(shell: &mut Shell, saved: Vec<(String, crate::shell:
 /// Jak `apply_io`, ale przechwycone wyjście zwraca jako fd do następnego
 /// elementu potoku (komenda zewnętrzna pisze prosto do potoku).
 fn apply_io_external(
+    shell: &mut Shell,
     input: PipeInput,
     redirects: &[ExpandedRedirect],
     to_pipe: bool,
@@ -2866,7 +3144,7 @@ fn apply_io_external(
         }
     }
     for redirect in redirects {
-        if let Err(msg) = apply_redirect(&mut guard, redirect) {
+        if let Err(msg) = apply_redirect(shell, &mut guard, redirect) {
             if let Some(fd) = next_read_fd {
                 sys_close(fd);
             }
@@ -2891,7 +3169,7 @@ fn spawn_external(
         PipeInput::None
     };
     let (guard, next_read_fd) =
-        match apply_io_external(input, &expanded.redirects, to_pipe, pipe_both) {
+        match apply_io_external(shell, input, &expanded.redirects, to_pipe, pipe_both) {
             Ok(pair) => pair,
             Err(msg) => {
                 eprintln!("zlom: {msg}");
@@ -2945,12 +3223,32 @@ fn spawn_external(
     // (gdyby powłoka nie ignorowała) na powłokę.
     let want_group = shell.job_control || shell.pipeline_background;
     let group = shell.pipeline_pgid;
+    // Trapy powłoki nie przechodzą do dziecka: sygnały z trapem
+    // wracają do domyślnych, ignorowane (`trap ''`) zostają ignorowane.
+    let trapped: Vec<i32> = shell
+        .traps
+        .iter()
+        .filter(|(sig, action)| **sig > 0 && !matches!(action, crate::shell::TrapAction::Ignore))
+        .map(|(sig, _)| *sig)
+        .collect();
+    let ignored: Vec<i32> = shell
+        .traps
+        .iter()
+        .filter(|(sig, action)| **sig > 0 && matches!(action, crate::shell::TrapAction::Ignore))
+        .map(|(sig, _)| *sig)
+        .collect();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         unsafe {
             command.pre_exec(move || {
                 sys::reset_child_signals();
+                for sig in &trapped {
+                    sys::default_signal(*sig);
+                }
+                for sig in &ignored {
+                    sys::ignore_signal(*sig);
+                }
                 if want_group {
                     // group=0: dziecko liderem własnej grupy.
                     sys::setpgid(0, group);
@@ -2964,9 +3262,10 @@ fn spawn_external(
     match result {
         Ok(child) => {
             let pid = child.id();
-            // Uchwyt Child porzucamy celowo: czekamy waitpid-em
-            // (WUNTRACED), drop nie zabija ani nie czeka.
-            drop(child);
+            // Uchwyt Child: unix porzuca (czekamy waitpid-em
+            // WUNTRACED, drop nie zabija ani nie czeka), Windows
+            // trzyma w rejestrze sys (inaczej kod wyjścia ginie).
+            sys::register_child(child);
             if want_group {
                 if shell.pipeline_pgid == 0 {
                     shell.pipeline_pgid = pid as i32;
@@ -3036,7 +3335,7 @@ fn run_exec(shell: &mut Shell, expanded: &ExpandedSimple, args: &[String]) -> i3
         // Trwałe przekierowania: strażnik celowo nie przywraca fd.
         let mut guard = FdGuard::new();
         for redirect in &expanded.redirects {
-            if let Err(msg) = apply_redirect(&mut guard, redirect) {
+            if let Err(msg) = apply_redirect(shell, &mut guard, redirect) {
                 eprintln!("zlom: {msg}");
                 return 1;
             }
@@ -3044,13 +3343,14 @@ fn run_exec(shell: &mut Shell, expanded: &ExpandedSimple, args: &[String]) -> i3
         std::mem::forget(guard);
         return 0;
     }
-    let (guard, _) = match apply_io_external(PipeInput::None, &expanded.redirects, false, false) {
-        Ok(pair) => pair,
-        Err(msg) => {
-            eprintln!("zlom: {msg}");
-            return 1;
-        }
-    };
+    let (guard, _) =
+        match apply_io_external(shell, PipeInput::None, &expanded.redirects, false, false) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                eprintln!("zlom: {msg}");
+                return 1;
+            }
+        };
     for assignment in &expanded.assignments {
         let _ = apply_assignment(shell, assignment);
         shell.exported.insert(assignment.name.clone());
@@ -3621,7 +3921,10 @@ fn run_compound(shell: &mut Shell, node: &CommandNode) -> i32 {
         CommandKind::Group { list, subshell } => {
             if *subshell {
                 let snapshot = shell.snapshot();
+                shell.begin_subshell();
                 let status = run_list(shell, list);
+                // `exit`/sygnał kończy tylko podpowłokę, nie rodzica.
+                let status = shell.should_exit.unwrap_or(status);
                 shell.restore(snapshot);
                 shell.last_status = status;
                 status
@@ -3878,7 +4181,10 @@ fn run_coproc(shell: &mut Shell, name: &str, body: &CommandNode) -> i32 {
     {
         let pid = unsafe { ffi::fork() };
         if pid == 0 {
-            sys::reset_child_signals();
+            shell.apply_child_signal_dispositions();
+            shell.begin_subshell();
+            let bashpid = sys::getpid().to_string();
+            shell.set_var("BASHPID", &bashpid, false);
             shell.job_control = false;
             shell.pipeline_pgid = 0;
             shell.pipeline_depth = 0;
@@ -3901,6 +4207,10 @@ fn run_coproc(shell: &mut Shell, name: &str, body: &CommandNode) -> i32 {
             sys_close(parent_read);
             sys_close(parent_write);
             let status = run_command_node(shell, body);
+            let status = shell.should_exit.unwrap_or(status);
+            shell.last_status = status;
+            run_exit_trap(shell);
+            let status = shell.should_exit.unwrap_or(status);
             flush_stdio();
             unsafe { ffi::_exit(status) }
         } else if pid > 0 {

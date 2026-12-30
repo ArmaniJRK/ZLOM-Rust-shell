@@ -35,6 +35,8 @@ pub fn compile_rust(source: &str) -> Result<String, String> {
 }
 
 /// Tłumaczy MOULD na dowolny język Translations przez wspólny IR.
+/// (API rdzenia; builtin jeszcze go nie woła.)
+#[allow(dead_code)]
 pub fn translate_to(source: &str, to: translations::Language) -> Result<String, String> {
     translations::translate(source, translations::Language::Mould, to).map_err(|e| e.to_string())
 }

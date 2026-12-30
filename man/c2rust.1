@@ -1,0 +1,29 @@
+.TH C2RUST 1 "2026-12-30" "c2rust 0.4.0" "ZLOM"
+.SH NAZWA
+c2rust \- tłumacz kodu C \-> Rust
+.SH SKŁADNIA
+.B c2rust [plik.c] [-o wyjście.rs]
+.br
+.B c2rust [plik.c] --run [-- argumenty]
+.br
+.SH OPIS
+Tłumaczy podzbiór kodu C na Rust przez wspólny IR Translations. Bez pliku wejściowego czyta stdin, bez \-o pisze na stdout. \-\-run tłumaczy i uruchamia wynik. To nie pełna kompatybilność języków.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-\-version
+wersja
+.TP
+.B \-o PLIK
+plik wyjściowy
+.TP
+.B \-\-run
+przetłumacz i uruchom
+.SH ŚRODOWISKO
+brak
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+translate(1), zlom(1)

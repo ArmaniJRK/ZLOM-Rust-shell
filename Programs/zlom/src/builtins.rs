@@ -43,6 +43,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("let", "let wyrażenie... — arytmetyka, status 0 gdy wynik != 0"),
     ("local", "local [nazwa[=wartość]...] — zmienne lokalne funkcji"),
     ("mux", "mux new <nazwa> [katalog] [-d] | attach <nazwa> | list | windows <nazwa> | detach | kill <nazwa> — multiplekser: sesje, okna i panele, kolory SGR, scrollback (Ctrl-B %/\" podział, c/n/p okna, [ scroll, d detach)"),
+    ("man", "man [program|--list] — strona man programu ZLOM (zlom, rdza, cola, swapsrv, translate, mouldc, język2język)"),
     ("mapfile", "mapfile [-t] [tablica] — wczytaj linie stdin do tablicy (też readarray)"),
     ("popd", "popd — wróć do katalogu ze stosu"),
     ("plugin", "plugin list|search [zapytanie]|info <nazwa>|install <katalog|nazwa[@wersja]> [--force]|publish|fetch|enable|disable <nazwa>|run <nazwa> [--trust-native] [args] — pluginy API 2.0 + rejestr SWAPSRV (manifest plugin.rdza, Python/Rust/native, uprawnienia, sandbox)"),
@@ -62,7 +63,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("swapsrv", "swapsrv [argumenty] — serwer modułów SWAPSRV z PATH albo bundlowany Programs/swapsrv; SWAPSRV_URL/SWAPSRV_TOKEN"),
     ("tor", "tor on|off|status [host:port] — transport Tor dla komend potomnych (ALL_PROXY=socks5h://127.0.0.1:9050, RDZA_TOR=1)"),
     ("tui", "tui — pełnoekranowy przeglądacz: historia / pliki / zadania (Tab, /, Enter, q)"),
-    ("trap", "trap ['komenda' EXIT|INT] / trap - EXIT|INT / trap — obsługa wyjścia i Ctrl-C"),
+    ("trap", "trap ['komenda'|''|-] SYGNAŁ...|EXIT|ERR / trap [-p] — obsługa sygnałów i wyjścia"),
     ("true", "true — zwróć status 0"),
     ("type", "type nazwa... — czym jest nazwa (funkcja/builtin/alias/plik)"),
     ("typeset", "typeset — jak declare"),
@@ -128,6 +129,7 @@ pub fn run(
             code
         }
         "help" => cmd_help(shell, args, out, err),
+        "man" => cmd_man(shell, args, out, err),
         "history" => {
             if args.first().map(|s| s.as_str()) == Some("-c") {
                 shell.history.clear();
@@ -230,7 +232,7 @@ pub fn run(
             // plugin.rdza): ładowane na żądanie, bez restartu.
             let home = shell.get_var("HOME")?.to_string();
             let manifest = crate::plugin_api::find_command(&home, name)?;
-            crate::plugin_api::run_manifest(shell, &home, &manifest, args, false, out, err)
+            crate::plugin_api::run_manifest(shell, &home, &manifest, args, false, false, out, err)
         }
     };
     Some(status)
@@ -786,13 +788,23 @@ fn cmd_echo(args: &[String], out: &mut dyn Write) -> i32 {
             .replace("\\t", "\t")
             .replace("\\\\", "\\");
     }
-    if newline {
-        let _ = writeln!(out, "{text}");
-    } else {
-        let _ = write!(out, "{text}");
-        let _ = out.flush();
+    // Zamknięty stdout (>&-) to kod 1, jak w bashu. Rust std połyka
+    // EBADF na stdout, więc sprawdzamy fd wprost.
+    #[cfg(unix)]
+    if !crate::sys::fd_is_open(1) {
+        return 1;
     }
-    0
+    let result = (if newline {
+        writeln!(out, "{text}")
+    } else {
+        write!(out, "{text}")
+    })
+    .and_then(|_| out.flush());
+    if result.is_err() {
+        1
+    } else {
+        0
+    }
 }
 
 fn cmd_export(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -826,6 +838,115 @@ fn cmd_export(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
         }
     }
     status
+}
+
+/// Wbudowane opisy programów repo ZLOM dla `man <program>`.
+/// Pełne strony roff są w man/*.1 (scripts/install-man.sh instaluje
+/// je do ~/.local/share/man/man1 albo $PREFIX/share/man/man1).
+const MAN_PAGES: &[(&str, &str, &str)] = &[
+    ("zlom", "zlom [-c komenda] [skrypt] [argumenty]", "Powłoka w stylu bash/sh w Rust: podpowiedzi, mux, Plugin API 2.0, sandbox full|limits|off, doctor/watch/session/sysmon/backup, auto-tłumaczenie skryptów. Opcje: -h/--help, -V/--version, --platform, --unsafe."),
+    ("rdza", "rdza install|remove|update|repo|module|autopsy|meth|ffi ...", "Menedżer pakietów RDZA: repozytoria main/testing/swapsrv/mirror, transport Tor/HTTPS, podpisy, archiwa, Module Registry, Universal FFI. Opcje: -h/--help, -V/--version, --tor/--no-tor."),
+    ("cola", "cola build|check|test|run|clean|apk|chimera|doctor|doc", "Natywny builder w miejscu cargo i make: manifest Cola.rdza/Cargo.rdza, rustc bez cargo i TOML, zależności path:/swapsrv: semver, workspace'y. Opcje: -h/--help, -V/--version, --release, --target."),
+    ("swapsrv", "swapsrv serve|list|info|get|put|nikto|burp|replicate", "Dwukierunkowy serwer modułów i artefaktów Rust (.rlib/.so/.a/.o/binarki/.rdza), SHA-256 i podpis HMAC, publikacja za tokenem. Opcje: -h/--help, -V/--version, --kind, --platform."),
+    ("translate", "translate --from J --to J [plik] [-o wyjście] [--run]", "Tłumacz kodu przez wspólny IR: Rust, Python, Kotlin, Node, C, C++, Ruby, MOULD. Podzbiór, nie pełna kompatybilność. Opcje: -h/--help, --version, --run."),
+    ("mouldc", "mouldc build|run|check|emit|fmt|suggest plik.mould", "Kompilator języka MOULD do Rusta: kształty mould, capability w kodzie, manifest .rdza w źródle, nawiasy kwadratowe. Opcje: -h/--help, --version, --release."),
+];
+
+fn cmd_man(shell: &Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let langs = ["rust", "py", "kotlin", "node", "c", "cpp", "ruby", "mould"];
+    let pair = |name: &str| -> Option<(String, String)> {
+        let (a, b) = name.split_once('2')?;
+        if langs.contains(&a) && langs.contains(&b) && a != b {
+            Some((a.to_string(), b.to_string()))
+        } else {
+            None
+        }
+    };
+    match args.first().map(|s| s.as_str()) {
+        None | Some("-h" | "--help") => {
+            let _ = writeln!(out, "man [program|--list] — strona man programu ZLOM");
+            let _ = writeln!(out, "Programy: zlom, rdza, cola, swapsrv, translate, mouldc oraz 56 programów język2język (np. py2rust, mould2py).");
+            let _ = writeln!(
+                out,
+                "Pełne strony: man/*.1 w repo, instalacja scripts/install-man.sh."
+            );
+            0
+        }
+        Some("--list") => {
+            for (name, _, _) in MAN_PAGES {
+                let _ = writeln!(out, "{name}");
+            }
+            for a in langs {
+                for b in langs {
+                    if a != b {
+                        let _ = writeln!(out, "{a}2{b}");
+                    }
+                }
+            }
+            0
+        }
+        Some(name) => {
+            // Strona z dysku ma pierwszeństwo: $ZLOM_MAN_DIR, ./man,
+            // ~/.local/share/man/man1, $PREFIX/share/man/man1.
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            if let Some(d) = shell.get_var("ZLOM_MAN_DIR") {
+                dirs.push(PathBuf::from(d));
+            }
+            dirs.push(PathBuf::from("man"));
+            if let Some(home) = shell.get_var("HOME") {
+                dirs.push(Path::new(home).join(".local/share/man/man1"));
+            }
+            if let Some(prefix) = shell.get_var("PREFIX") {
+                dirs.push(Path::new(prefix).join("share/man/man1"));
+            }
+            for dir in &dirs {
+                let file = dir.join(format!("{name}.1"));
+                if let Ok(text) = std::fs::read_to_string(&file) {
+                    let _ = writeln!(out, "{}", render_roff(&text));
+                    return 0;
+                }
+            }
+            if let Some((_, syn, desc)) = MAN_PAGES.iter().find(|(n, _, _)| *n == name) {
+                let _ = writeln!(out, "{name} — {syn}\n\n{desc}\n\nPełna strona: man/{name}.1 (scripts/install-man.sh).");
+                0
+            } else if let Some((a, b)) = pair(name) {
+                let _ = writeln!(out, "{name} [plik] [-o wyjście] [--run] — tłumacz kodu {a} -> {b} przez wspólny IR Translations. Opcje: -h/--help, --version, --run, -o. Pełna strona: man/{name}.1.");
+                0
+            } else {
+                let _ = writeln!(
+                    err,
+                    "zlom: man: {name}: brak strony man (man --list pokazuje programy)"
+                );
+                1
+            }
+        }
+    }
+}
+
+/// Minimalny renderer roff man do tekstu: nagłówki .SH, pogrubienia
+/// .B, akapity .TP/.br; sekwencje \fB/\fI/\fR i \- zdejmowane.
+fn render_roff(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(h) = line.strip_prefix(".SH ") {
+            out.push_str(&format!("\n{h}\n"));
+        } else if line.starts_with(".TH ") || line == ".br" {
+            continue;
+        } else if line == ".TP" {
+            out.push('\n');
+        } else {
+            let clean = line
+                .trim_start_matches(".B ")
+                .replace("\\fB", "")
+                .replace("\\fI", "")
+                .replace("\\fR", "")
+                .replace("\\-", "-")
+                .replace("\\e", "\\");
+            out.push_str(&clean);
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
 }
 
 fn cmd_help(shell: &Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -1256,7 +1377,7 @@ fn eval_binary_test(a: &str, op: &str, b: &str) -> Result<bool, String> {
 
 /// Szuka wykonywalnego pliku w PATH powłoki.
 pub fn find_in_path(shell: &Shell, name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
+    if name.contains('/') || (crate::os::is_windows() && name.contains('\\')) {
         let path = PathBuf::from(name);
         return if is_executable(&path) {
             Some(path)
@@ -1265,16 +1386,21 @@ pub fn find_in_path(shell: &Shell, name: &str) -> Option<PathBuf> {
         };
     }
     let path_var = shell.get_var("PATH").unwrap_or("");
-    for dir in path_var.split(':') {
+    // Separator i bezwzględność z os.rs (unix `:`/`/...`,
+    // Windows `;`/`C:\...`); kandydaci nazwy: unix sama nazwa,
+    // Windows nazwa + rozszerzenia PATHEXT (.exe/.bat/.cmd...).
+    for dir in crate::os::split_path_list(path_var) {
         // Bezpieczeństwo: pusty i każdy względny wpis PATH pomijamy —
         // wyszukiwanie nigdy nie bierze komendy z bieżącego katalogu
         // (ani podkatalogu) po cichu.
-        if !dir.starts_with('/') {
+        if !crate::os::path_entry_is_absolute(dir) {
             continue;
         }
-        let candidate = Path::new(dir).join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
+        for candidate_name in crate::os::exe_candidates(name) {
+            let candidate = Path::new(dir).join(candidate_name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -1290,7 +1416,17 @@ pub(crate) fn is_executable(path: &Path) -> bool {
 
 #[cfg(not(unix))]
 pub(crate) fn is_executable(path: &Path) -> bool {
+    // Windows: brak bitu x — decyduje rozszerzenie z PATHEXT.
     path.is_file()
+        && path
+            .file_name()
+            .map(|name| {
+                crate::os::has_executable_extension(
+                    &name.to_string_lossy(),
+                    std::env::var("PATHEXT").ok().as_deref(),
+                )
+            })
+            .unwrap_or(false)
 }
 
 fn cmd_which(
@@ -1572,64 +1708,130 @@ fn cmd_wait(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     status
 }
 
-/// trap: tylko EXIT i INT (uczciwy podzbiór).
-/// trap 'komenda' EXIT|INT, trap - EXIT|INT (usuń), trap (lista).
+/// trap: wszystkie łapalne sygnały + EXIT i ERR.
+/// `trap 'komenda' SYGNAŁ...`, `trap '' SYGNAŁ` (ignoruj),
+/// `trap - SYGNAŁ` (zdejmij), `trap` / `trap -p [SYGNAŁ...]` (lista),
+/// `trap -l` (lista sygnałów). Nazwy z prefiksem SIG i numery też.
 fn cmd_trap(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if args.is_empty() {
-        if let Some(command) = &shell.trap_exit {
-            let _ = writeln!(out, "trap -- '{command}' EXIT");
+    use crate::shell::{TrapAction, TRAP_ERR, TRAP_EXIT};
+
+    fn trap_name(sig: i32) -> String {
+        match sig {
+            TRAP_EXIT => "EXIT".to_string(),
+            TRAP_ERR => "ERR".to_string(),
+            _ => signal_name(sig)
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| sig.to_string()),
         }
-        if let Some(command) = &shell.trap_int {
-            let _ = writeln!(out, "trap -- '{command}' INT");
+    }
+    fn print_trap(shell: &Shell, sig: i32, out: &mut dyn Write) {
+        if let Some(action) = shell.traps.get(&sig) {
+            let command = match action {
+                TrapAction::Command(command) | TrapAction::Inherited(command) => command.as_str(),
+                TrapAction::Ignore => "",
+            };
+            // Apostrofy w treści escapujemy jak bash ('\'').
+            let quoted = command.replace('\'', "'\\''");
+            let _ = writeln!(out, "trap -- '{quoted}' {}", trap_name(sig));
+        }
+    }
+    fn parse_trap_signal(text: &str) -> Option<i32> {
+        let upper = text.to_ascii_uppercase();
+        let name = upper.strip_prefix("SIG").unwrap_or(&upper);
+        match name {
+            "EXIT" | "0" => Some(TRAP_EXIT),
+            "ERR" => Some(TRAP_ERR),
+            _ => signal_number(text).filter(|n| (1..=31).contains(n)),
+        }
+    }
+
+    let mut args: &[String] = args;
+    if args.first().map(|a| a.as_str()) == Some("--") {
+        args = &args[1..];
+    }
+    if args.is_empty() || args[0] == "-p" {
+        if args.len() > 1 {
+            // trap -p SYGNAŁ...: tylko wskazane (brak = cisza, kod 0).
+            let mut status = 0;
+            for text in &args[1..] {
+                match parse_trap_signal(text) {
+                    Some(sig) => print_trap(shell, sig, out),
+                    None => {
+                        let _ = writeln!(err, "zlom: trap: {text}: nieprawidłowy sygnał");
+                        status = 1;
+                    }
+                }
+            }
+            return status;
+        }
+        // Kolejność jak w bashu: EXIT, ERR, potem sygnały rosnąco.
+        print_trap(shell, TRAP_EXIT, out);
+        print_trap(shell, TRAP_ERR, out);
+        for sig in shell.traps.keys() {
+            if *sig > 0 {
+                print_trap(shell, *sig, out);
+            }
+        }
+        return 0;
+    }
+    if args[0] == "-l" {
+        for (number, name) in SIGNALS {
+            let _ = writeln!(out, "{number}) SIG{name}");
         }
         return 0;
     }
     if args.len() < 2 {
         let _ = writeln!(
             err,
-            "zlom: trap: użycie: trap 'komenda' EXIT|INT albo trap - EXIT|INT"
+            "zlom: trap: użycie: trap 'komenda' SYGNAŁ... albo trap - SYGNAŁ..."
         );
         return 2;
     }
     let action = &args[0];
     let mut status = 0;
-    for signal in &args[1..] {
-        let name = signal
-            .to_ascii_uppercase()
-            .strip_prefix("SIG")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| signal.to_ascii_uppercase());
-        match name.as_str() {
-            "EXIT" | "0" => {
-                shell.trap_exit = if action == "-" {
-                    None
+    for text in &args[1..] {
+        let Some(sig) = parse_trap_signal(text) else {
+            let _ = writeln!(err, "zlom: trap: {text}: nieprawidłowy sygnał");
+            status = 1;
+            continue;
+        };
+        if action == "-" {
+            shell.traps.remove(&sig);
+            if sig > 0 {
+                crate::sys::clear_trap_pending(sig);
+                if shell.subshell_depth > 0 {
+                    // Podpowłoka w tym samym procesie: SIG_DFL zabiłoby
+                    // też rodzica. Handler zostaje, a check_traps
+                    // emuluje zachowanie domyślne w obrębie podpowłoki;
+                    // restore() przywróci dyspozycję rodzica.
+                    crate::sys::install_trap_handler(sig);
+                } else if shell.interactive && crate::sys::JOB_SIGNALS.contains(&sig) {
+                    crate::sys::ignore_signal(sig);
                 } else {
-                    Some(action.clone())
-                };
-            }
-            "INT" | "2" => {
-                if action == "-" {
-                    shell.trap_int = None;
-                    if shell.interactive {
-                        crate::sys::ignore_signal(crate::sys::SIGINT);
-                    } else {
-                        crate::sys::default_signal(crate::sys::SIGINT);
-                    }
-                } else {
-                    shell.trap_int = Some(action.clone());
-                    crate::sys::install_sigint_trap();
+                    crate::sys::default_signal(sig);
                 }
             }
-            _ => {
-                let _ = writeln!(err, "zlom: trap: {signal}: obsługiwane tylko EXIT i INT");
-                status = 1;
+        } else if action.is_empty() {
+            shell.traps.insert(sig, TrapAction::Ignore);
+            if sig > 0 {
+                crate::sys::clear_trap_pending(sig);
+                crate::sys::ignore_signal(sig);
+            }
+        } else {
+            shell.traps.insert(sig, TrapAction::Command(action.clone()));
+            if sig > 0 {
+                // KILL/STOP nie da się złapać: signal() po cichu nie
+                // zadziała, trap zostaje na liście jak w bashu.
+                crate::sys::install_trap_handler(sig);
             }
         }
     }
     status
 }
 
-/// Sygnały Linux (x86_64/ARM64): numer -> nazwa bez SIG.
+/// Sygnały: numer -> nazwa bez SIG. Linux/Android x86_64/ARM64;
+/// macOS numeruje inaczej od 7 w górę (BSD) — osobna tabela niżej.
+#[cfg(not(target_os = "macos"))]
 const SIGNALS: &[(i32, &str)] = &[
     (1, "HUP"),
     (2, "INT"),
@@ -1664,6 +1866,43 @@ const SIGNALS: &[(i32, &str)] = &[
     (31, "SYS"),
 ];
 
+/// Sygnały macOS (Darwin/BSD): BUS=10, USR1=30, USR2=31,
+/// STOP=17, TSTP=18, CONT=19, CHLD=20, INFO=29.
+#[cfg(target_os = "macos")]
+const SIGNALS: &[(i32, &str)] = &[
+    (1, "HUP"),
+    (2, "INT"),
+    (3, "QUIT"),
+    (4, "ILL"),
+    (5, "TRAP"),
+    (6, "ABRT"),
+    (7, "EMT"),
+    (8, "FPE"),
+    (9, "KILL"),
+    (10, "BUS"),
+    (11, "SEGV"),
+    (12, "SYS"),
+    (13, "PIPE"),
+    (14, "ALRM"),
+    (15, "TERM"),
+    (16, "URG"),
+    (17, "STOP"),
+    (18, "TSTP"),
+    (19, "CONT"),
+    (20, "CHLD"),
+    (21, "TTIN"),
+    (22, "TTOU"),
+    (23, "IO"),
+    (24, "XCPU"),
+    (25, "XFSZ"),
+    (26, "VTALRM"),
+    (27, "PROF"),
+    (28, "WINCH"),
+    (29, "INFO"),
+    (30, "USR1"),
+    (31, "USR2"),
+];
+
 fn signal_number(name: &str) -> Option<i32> {
     let upper = name.to_ascii_uppercase();
     let stripped = upper.strip_prefix("SIG").unwrap_or(&upper);
@@ -1696,6 +1935,9 @@ fn signal_name(number: i32) -> Option<&'static str> {
 /// Obsługuje -9, -KILL, -SIGKILL, -s TERM, -n 9, -l, %zadanie, ujemny pid
 /// (grupa procesów).
 fn cmd_kill(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    // Windows nie ma sygnałów POSIX: działają tylko TERM/KILL
+    // (TerminateProcess) i `kill -l`; reszta zgłasza jasny błąd
+    // po sparsowaniu sygnału, zamiast udawać sukces.
     let mut signal: i32 = 15; // TERM
     let mut targets: Vec<String> = Vec::new();
     let mut i = 0;
@@ -1784,6 +2026,18 @@ fn cmd_kill(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut d
         );
         return 2;
     }
+    if !crate::os::capabilities().posix_signals
+        && signal != crate::sys::SIGTERM
+        && signal != crate::sys::SIGKILL
+        && signal != 0
+    {
+        let _ = writeln!(
+            err,
+            "zlom: kill: sygnał {signal} niedostępny na Windows \
+             (działają tylko TERM/KILL przez TerminateProcess)"
+        );
+        return 1;
+    }
     let mut status = 0;
     for target in &targets {
         let pid: i32 = if let Some(job_spec) = target.strip_prefix('%') {
@@ -1805,6 +2059,19 @@ fn cmd_kill(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut d
                 }
             }
         };
+        // `kill $BASHPID` w podpowłoce wykonywanej w tym samym
+        // procesie: numer jest umowny, więc sygnał emulujemy —
+        // trap podpowłoki albo jej zakończenie jak w bashu.
+        let bashpid = shell
+            .get_var("BASHPID")
+            .and_then(|value| value.parse::<i32>().ok());
+        if shell.subshell_depth > 0 && bashpid == Some(pid) && pid != shell.pid {
+            if signal != 0 {
+                shell.subshell_signal = Some(signal);
+                crate::sys::raise_trap_pending(signal);
+            }
+            continue;
+        }
         if let Err(errno) = crate::exec::sys_kill(pid, signal) {
             let reason = match errno {
                 1 => "brak uprawnień",
@@ -1849,6 +2116,14 @@ fn resolve_job_target(shell: &Shell, spec: &str) -> Option<i32> {
 }
 
 fn cmd_bg(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if !crate::os::capabilities().job_control {
+        let _ = writeln!(
+            err,
+            "{}",
+            crate::os::unsupported_message("bg (job control/SIGCONT)")
+        );
+        return 1;
+    }
     let _ = shell.poll_jobs();
     let spec = args
         .first()
@@ -2103,7 +2378,7 @@ fn cmd_shift(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     };
     let positional = shell.positional_mut();
     if count > positional.len() {
-        let _ = writeln!(err, "zlom: shift: za dużo do przesunięcia");
+        // Jak bash: za duży shift to cichy kod 1, bez komunikatu.
         return 1;
     }
     positional.drain(..count);
@@ -2721,6 +2996,44 @@ fn split_read_fields(chars: &[(char, bool)], ifs: &[char], max_fields: usize) ->
 // printf
 // ---------------------------------------------------------------------------
 
+/// `printf %q`: cytowanie jak w bashu — znaki bezpieczne bez zmian,
+/// reszta z ukośnikiem, znaki sterujące w formie $'...'.
+fn quote_bash_q(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
+        let mut out = String::from("$'");
+        for c in arg.chars() {
+            match c {
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => out.push_str("\\r"),
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                    out.push_str(&format!("\\x{:02x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    let mut out = String::new();
+    for (index, c) in arg.chars().enumerate() {
+        let safe = c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
+            || (c == '~' && index > 0)
+            || (c == '#' && index > 0);
+        if !safe {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// `printf format [argumenty]` — %s %d %i %x %X %o %c %f %e %g %b %q %%,
 /// szerokość/precyzja (%-10s, %05d, %.2f), format powtarza się dla
 /// kolejnych argumentów, sekwencje \n \t itd. w formacie.
@@ -2994,7 +3307,7 @@ fn format_printf_arg(
             }
             text
         }
-        'q' => crate::expand::quote_single(arg),
+        'q' => quote_bash_q(arg),
         'c' => arg
             .chars()
             .next()

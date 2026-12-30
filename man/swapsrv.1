@@ -1,0 +1,40 @@
+.TH SWAPSRV 1 "2026-12-30" "swapsrv 0.1.0" "ZLOM"
+.SH NAZWA
+swapsrv \- dwukierunkowy serwer modułów i artefaktów
+.SH SKŁADNIA
+.B swapsrv serve [--bind 127.0.0.1:7421] [--token T] [--allow-upload]
+.br
+.B swapsrv list|info|get <nazwa> [wersja] [--kind RODZAJ]
+.br
+.B swapsrv put <nazwa> <wersja> <plik> [--kind RODZAJ]
+.br
+.B swapsrv nikto [URL]
+.br
+.B swapsrv burp [--bind 127.0.0.1:8080]
+.br
+.B swapsrv replicate pull|push|sync
+.br
+.SH OPIS
+SWAPSRV udostępnia między programami moduły źródłowe i gotowe artefakty Rust: .rlib, .so, .a, .o, binarki i paczki .rdza, z metadata platformy i wersji rustc, weryfikacją SHA\-256 i podpisu HMAC. Publikowanie wymaga tokenu i zgody w configu. Nikto i burp to defensywny audyt własnego serwera i ruchu.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-V, \-\-version
+wersja
+.TP
+.B \-\-kind RODZAJ
+source|rlib|dylib|staticlib|object|binary|rdza\-package
+.TP
+.B \-\-platform P
+filtr platformy
+.TP
+.B \-\-force
+wymuś nadpisanie przy publikacji
+.SH ŚRODOWISKO
+SWAPSRV_URL, SWAPSRV_TOKEN
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), translate(1), mouldc(1)

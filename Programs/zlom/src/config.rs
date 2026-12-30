@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! shell {
-//!     theme = "color"        # plain | color | minimal
+//!     theme = "color"        # plain | color | minimal | atom
 //!     prompt = "zlom> "      # trafia do zmiennej PS1
 //!     history_size = 1000
 //!     suggest = true         # podpowiedzi z historii (ghost)
@@ -192,7 +192,7 @@ fn load_shell_block(cfg: &mut Config, block: &Block) {
             "theme" => match as_text(value) {
                 Some(theme) => {
                     let theme = theme.trim().to_ascii_lowercase();
-                    if matches!(theme.as_str(), "plain" | "color" | "minimal") {
+                    if matches!(theme.as_str(), "plain" | "color" | "minimal" | "atom") {
                         cfg.theme = Some(theme);
                     } else {
                         cfg.warnings.push(format!(
@@ -205,9 +205,7 @@ fn load_shell_block(cfg: &mut Config, block: &Block) {
                 None => warn_wrong_type(cfg, "shell", key, assignment.line, "tekst", value),
             },
             "prompt" => match as_text(value) {
-                Some(prompt) if prompt.len() <= 512 => {
-                    cfg.prompt = Some(prompt.to_string())
-                }
+                Some(prompt) if prompt.len() <= 512 => cfg.prompt = Some(prompt.to_string()),
                 Some(_) => cfg.warnings.push(format!(
                     "config.rdza: prompt (linia {}) dłuższy niż 512 znaków — pomijam",
                     assignment.line
@@ -234,15 +232,11 @@ fn load_shell_block(cfg: &mut Config, block: &Block) {
             },
             "suggest" => match value.as_bool() {
                 Some(suggest) => cfg.suggest = Some(suggest),
-                None => {
-                    warn_wrong_type(cfg, "shell", key, assignment.line, "true/false", value)
-                }
+                None => warn_wrong_type(cfg, "shell", key, assignment.line, "true/false", value),
             },
             "highlight" => match value.as_bool() {
                 Some(highlight) => cfg.highlight = Some(highlight),
-                None => {
-                    warn_wrong_type(cfg, "shell", key, assignment.line, "true/false", value)
-                }
+                None => warn_wrong_type(cfg, "shell", key, assignment.line, "true/false", value),
             },
             other => cfg.warnings.push(format!(
                 "config.rdza: nieznany klucz '{other}' w bloku 'shell' \
@@ -296,7 +290,12 @@ fn load_sandbox_block(cfg: &mut Config, block: &Block) {
                     }
                 }
                 None => warn_wrong_type(
-                    cfg, "sandbox", "mode", assignment.line, "tekst", &assignment.value,
+                    cfg,
+                    "sandbox",
+                    "mode",
+                    assignment.line,
+                    "tekst",
+                    &assignment.value,
                 ),
             },
             "timeout" => match &assignment.value {
@@ -312,13 +311,22 @@ fn load_sandbox_block(cfg: &mut Config, block: &Block) {
                     )),
                 },
                 other => warn_wrong_type(
-                    cfg, "sandbox", "timeout", assignment.line, "liczba całkowita", other,
+                    cfg,
+                    "sandbox",
+                    "timeout",
+                    assignment.line,
+                    "liczba całkowita",
+                    other,
                 ),
             },
             "clean_env" => match assignment.value.as_bool() {
                 Some(clean) => cfg.sandbox_clean_env = Some(clean),
                 None => warn_wrong_type(
-                    cfg, "sandbox", "clean_env", assignment.line, "true/false",
+                    cfg,
+                    "sandbox",
+                    "clean_env",
+                    assignment.line,
+                    "true/false",
                     &assignment.value,
                 ),
             },
@@ -368,7 +376,10 @@ fn load_alias_block(cfg: &mut Config, block: &Block) {
     for assignment in &block.assignments {
         if assignment.key.is_empty()
             || assignment.key.contains('/')
-            || assignment.key.chars().any(|c| c.is_whitespace() || c.is_control())
+            || assignment
+                .key
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
         {
             cfg.warnings.push(format!(
                 "config.rdza: '{}' (linia {}) nie jest poprawną nazwą aliasu — pomijam",
@@ -429,8 +440,7 @@ fn load_env_block(cfg: &mut Config, block: &Block) {
         }
         match as_text(&assignment.value) {
             Some(value)
-                if assignment.key == "PATH"
-                    && crate::guard::path_has_unsafe_entry(value) =>
+                if assignment.key == "PATH" && crate::guard::path_has_unsafe_entry(value) =>
             {
                 cfg.warnings.push(format!(
                     "config.rdza: env PATH (linia {}) zawiera pusty/względny wpis — pomijam",
@@ -512,7 +522,7 @@ pub fn example() -> String {
 # pierwszeństwo przed tym plikiem (np. ZLOM_THEME=color zlom).
 
 shell {
-    # Motyw promptu: plain | color | minimal (zmienna ZLOM_THEME).
+    # Motyw promptu: plain | color | minimal | atom (zmienna ZLOM_THEME).
     theme = \"plain\"
     # Własny prompt (zmienna PS1).
     # prompt = \"zlom> \"
@@ -605,12 +615,14 @@ pub fn describe(cfg: &Config) -> String {
     ));
     out.push_str(&format!(
         "Piaskownica (sandbox.mode): {}\n",
-        cfg.sandbox_mode.as_deref().unwrap_or(
-            "nie ustawiony (skrypt: off, --sandbox: limits)"
-        )
+        cfg.sandbox_mode
+            .as_deref()
+            .unwrap_or("nie ustawiony (skrypt: off, --sandbox: limits)")
     ));
     if let Some(timeout) = cfg.sandbox_timeout {
-        out.push_str(&format!("Piaskownica timeout (sandbox.timeout): {timeout} s\n"));
+        out.push_str(&format!(
+            "Piaskownica timeout (sandbox.timeout): {timeout} s\n"
+        ));
     }
     if let Some(clean) = cfg.sandbox_clean_env {
         out.push_str(&format!(
@@ -758,7 +770,11 @@ plugins {
         let cfg = load(home.to_str().unwrap());
         assert!(cfg.exists);
         assert_eq!(cfg.warnings.len(), 1, "{:?}", cfg.warnings);
-        assert!(cfg.warnings[0].contains("błąd składni"), "{}", cfg.warnings[0]);
+        assert!(
+            cfg.warnings[0].contains("błąd składni"),
+            "{}",
+            cfg.warnings[0]
+        );
         assert_eq!(cfg.theme, None);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -892,7 +908,10 @@ plugins {
         assert_eq!(shell.aliases.get("ll").map(|s| s.as_str()), Some("ls -la"));
         assert_eq!(shell.get_var(TEST_ENV), Some("z-pliku"));
         assert!(shell.exported.contains(TEST_ENV), "env ma być eksportowane");
-        assert!(!shell.exported.contains("ZLOM_THEME"), "wewnętrzne bez eksportu");
+        assert!(
+            !shell.exported.contains("ZLOM_THEME"),
+            "wewnętrzne bez eksportu"
+        );
 
         // Środowisko wygrywa z plikiem.
         std::env::set_var("ZLOM_THEME", "minimal");
@@ -908,7 +927,6 @@ plugins {
             std::env::remove_var(name);
         }
     }
-
 
     #[test]
     fn sandbox_block_and_dangerous_env() {

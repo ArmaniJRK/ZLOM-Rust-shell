@@ -20,6 +20,7 @@ mod i18n;
 mod lexer;
 mod mould_core;
 mod mux;
+mod os;
 mod parser;
 mod platform;
 mod plugin_api;
@@ -30,6 +31,7 @@ mod sandbox;
 mod shell;
 mod suggest;
 mod sys;
+mod theme;
 mod tools;
 mod translate_cmd;
 mod tui;
@@ -72,8 +74,16 @@ fn real_main(args: &[String]) -> i32 {
                     std::env::consts::ARCH
                 ),
             }
+            println!("możliwości: {}", os::capabilities_summary());
+            if let Some(home) = os::home_dir() {
+                println!("home: {}", home.display());
+            }
+            if let Some(dir) = os::zlom_dir() {
+                println!("katalog zlom: {}", dir.display());
+            }
             0
         }
+        Some("plugin-native-helper") => plugin_api::run_native_helper_cli(&args[1..]),
         Some("mux") => mux::run_cli(&args[1..]),
         Some("doctor") => {
             let mut out = std::io::stdout();
@@ -101,7 +111,11 @@ fn real_main(args: &[String]) -> i32 {
             tools::cmd_sysmon(&args[1..], &mut out, &mut err)
         }
         Some("mux-daemon") => match (args.get(1), args.get(2)) {
-            (Some(name), Some(cwd)) => mux::run_daemon(name, std::path::Path::new(cwd)),
+            (Some(name), Some(cwd)) => mux::run_daemon_opts(
+                name,
+                std::path::Path::new(cwd),
+                args.iter().any(|a| a == "--restore"),
+            ),
             _ => 2,
         },
         Some("--sandbox") => sandbox::run(&args[1..], unsafe_flag, None),
@@ -232,7 +246,7 @@ fn print_help() {
     println!("literówki; strzałka w prawo/End przyjmuje, Tab dopełnia,");
     println!("ZLOM_NO_SUGGEST=1 wyłącza), podświetlanie składni (ZLOM_NO_COLOR");
     println!("albo NO_COLOR wyłącza), Ctrl-R = szukanie w historii wstecz.");
-    println!("Prompt: ZLOM_THEME=plain|color|minimal, prawy prompt z godziną");
+    println!("Prompt: ZLOM_THEME=plain|color|minimal|atom, prawy prompt z godziną");
     println!("i gałęzią gita (ZLOM_NO_RPROMPT=1 wyłącza).");
     println!("Audyt: ZLOM_AUDIT=1 dopisuje komendy ze znacznikiem czasu do");
     println!("~/.zlom_audit.log (0600), ZLOM_AUDIT=/ścieżka do wskazanego pliku.");
@@ -262,9 +276,12 @@ fn repl(unsafe_flag: bool) -> i32 {
         config::apply(&mut shell, &cfg);
     }
 
-    if interactive {
-        // Job control: powłoka ignoruje sygnały terminala, dzieci
-        // dostają domyślne dyspozycje i własne grupy procesów.
+    if interactive && os::capabilities().job_control {
+        // Job control (tylko unix): powłoka ignoruje sygnały
+        // terminala, dzieci dostają domyślne dyspozycje i własne
+        // grupy procesów. Na Windowsie REPL działa bez job
+        // control (jobs/bg/fg zgłaszają jasny błąd), edytor
+        // degraduje się do czytania linii z promptem.
         sys::ignore_job_signals();
         if sys::getpgrp() != sys::getpid() {
             sys::setpgid(0, 0);
@@ -274,6 +291,8 @@ fn repl(unsafe_flag: bool) -> i32 {
             sys::tcsetpgrp(0, shell.shell_pgid);
         }
         shell.job_control = true;
+    }
+    if interactive {
         // Bezpieczeństwo PATH: pusty wpis albo `.` = bieżący katalog.
         if let Some(path) = shell.get_var("PATH") {
             if guard::path_has_unsafe_entry(path) {

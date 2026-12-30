@@ -1,0 +1,29 @@
+.TH RUBY2CPP 1 "2026-12-30" "ruby2cpp 0.4.0" "ZLOM"
+.SH NAZWA
+ruby2cpp \- tłumacz kodu Ruby \-> C++
+.SH SKŁADNIA
+.B ruby2cpp [plik.rb] [-o wyjście.cpp]
+.br
+.B ruby2cpp [plik.rb] --run [-- argumenty]
+.br
+.SH OPIS
+Tłumaczy podzbiór kodu Ruby na C++ przez wspólny IR Translations. Bez pliku wejściowego czyta stdin, bez \-o pisze na stdout. \-\-run tłumaczy i uruchamia wynik. To nie pełna kompatybilność języków.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-\-version
+wersja
+.TP
+.B \-o PLIK
+plik wyjściowy
+.TP
+.B \-\-run
+przetłumacz i uruchom
+.SH ŚRODOWISKO
+brak
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+translate(1), zlom(1)

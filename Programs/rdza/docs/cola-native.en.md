@@ -40,3 +40,30 @@ SWAPSRV reachability; exit 1 only on FAIL.
 `--extern`s (unless `--no-deps`), `--crate-version`, optional
 `--document-private-items`/`--open`, and writes a landing
 `target/cola/doc/index.html` (shared index for a workspace).
+
+## External crates.io dependencies (no cargo, no TOML)
+
+dependencies {
+    serde = "crates:serde@^1+derive"
+    serde_json = "^1"
+}
+
+Bare semver requirement or `crates:name@req[+feature,...]`.
+COLA fetches the crates.io sparse index, resolves versions with
+backtracking and feature unification, downloads `.crate` files,
+verifies SHA-256 against the index and builds the graph with
+rustc: proc-macros as dylibs via `--extern`, cargo-compatible
+build scripts (CARGO_*/OUT_DIR/TARGET/HOST/PROFILE/
+CARGO_FEATURE_*/CARGO_CFG_* env, cargo:rustc-cfg/link-lib/
+link-search/env, rerun-if-changed, warning directives). Cache in
+`~/.cola/registry`, `COLA_REGISTRY_INDEX`/`COLA_REGISTRY_DL`
+mirror overrides, `--offline` cache-only, HTTPS_PROXY/ALL_PROXY
+proxy support. Downloaded crates' Cargo.toml is only read; the
+user project keeps a .rdza manifest only, no Cargo.toml is created.
+
+Ecosystem tools: test (unit + tests/*.rs), bench (benches/*.rs),
+fmt [--check], clippy with dependencies and flags after `--`,
+doc, doctor.
+
+Honest limits: one version per crate, dev-dependencies skipped,
+target cfg evaluated by simplified triple matching.

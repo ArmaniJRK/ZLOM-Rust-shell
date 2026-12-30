@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- COLA crates.io registry: semver resolver with backtracking and feature unification, .crate download with SHA-256 verification, registry proc-macros, cargo-compatible build scripts (env and directives), bench, integration tests, fmt --check, clippy with dependencies. .rdza manifest, no Cargo.toml.
+
 - COLA native: SWAPSRV dependencies with semver requirements
   (`swapsrv:name@^1.2`, `~`, ranges, `1.x`, `latest`; bare x.y.z
   still exact), resolved from `GET /module/<name>`, `--offline`

@@ -18,11 +18,11 @@
 //! `--workspace`/`--all`, `--exclude NAZWA`; zależność członka:
 //! `workspace:nazwa[@wymaganie]` albo `path:...[@wymaganie]`.
 //!
-//! Limity uczciwie: brak ekosystemu crates.io (zależności rejestrowe
-//! tylko SWAPSRV/rdza jako artefakt źródłowy), brak proc-macro
-//! z rejestru, workspace bez wspólnego target/profili/dziedziczenia
-//! pól (każdy członek ma własny manifest i target/cola), fmt/clippy
-//! delegowane do rustfmt/clippy-driver gdy są w PATH.
+//! Zależności zewnętrzne z crates.io: `crates:nazwa@wymaganie`
+//! albo gołe wymaganie semver — resolver, proc-macro i build scripty
+//! zgodne z cargo w module `crates`. Limity uczciwie: jedna wersja
+//! na crate, workspace bez wspólnego target/profili/dziedziczenia
+//! pól, fmt/clippy przez rustfmt/clippy-driver gdy są w PATH.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -415,38 +415,166 @@ fn run_cmd(program: &Path, args: &[String], cwd: &Path) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-/// Build script: kompilowany rustc i uruchamiany z czystym env,
-/// timeoutem 60 s i cwd projektu (sandbox limits; pełna izolacja
-/// przez --sandbox=full w warstwie cola_command).
-fn run_build_script(manifest: &Manifest, out_dir: &Path) -> Result<Vec<String>, String> {
-    let Some(script) = &manifest.build_script else {
-        return Ok(Vec::new());
-    };
-    let exe = out_dir.join("build-script");
-    let code = run_cmd(
-        &rustc(),
-        &[
-            "--edition".into(),
-            manifest.edition.clone(),
-            script.to_string_lossy().into_owned(),
-            "-o".into(),
-            exe.to_string_lossy().into_owned(),
-        ],
-        &manifest.root,
-    )?;
-    if code != 0 {
-        return Err("cola: build.rs nie kompiluje się".into());
+/// Wynik build scripta zgodnego z cargo.
+#[derive(Debug, Default, Clone)]
+pub struct BuildScriptOutput {
+    pub rustc_args: Vec<String>,
+    pub link_args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub rerun_if_changed: Vec<String>,
+    pub rerun_if_env_changed: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Parsowanie dyrektyw `cargo:`/`cargo::` jak w cargo:
+/// rustc-cfg, rustc-link-lib, rustc-link-search, rustc-flags,
+/// rustc-env, rerun-if-changed, rerun-if-env-changed, warning, error.
+pub fn parse_cargo_directives(out: &str) -> Result<BuildScriptOutput, String> {
+    let mut o = BuildScriptOutput::default();
+    for line in out.lines() {
+        let line = line.trim();
+        let Some(rest) = line
+            .strip_prefix("cargo::")
+            .or_else(|| line.strip_prefix("cargo:"))
+        else {
+            continue;
+        };
+        let (key, val) = rest.split_once('=').unwrap_or((rest, ""));
+        match key {
+            "rustc-cfg" => o.rustc_args.push(format!("--cfg={val}")),
+            "rustc-check-cfg" => {}
+            "rustc-link-lib" => {
+                o.link_args.push("-l".into());
+                o.link_args.push(val.to_string());
+            }
+            "rustc-link-search" => {
+                let v = val.split_once('=').map(|(_, p)| p).unwrap_or(val);
+                o.link_args.push("-L".into());
+                o.link_args.push(v.to_string());
+            }
+            "rustc-flags" => o
+                .link_args
+                .extend(val.split_whitespace().map(str::to_string)),
+            "rustc-env" => {
+                if let Some((k, v)) = val.split_once('=') {
+                    o.env.push((k.to_string(), v.to_string()));
+                }
+            }
+            "rerun-if-changed" => o.rerun_if_changed.push(val.to_string()),
+            "rerun-if-env-changed" => o.rerun_if_env_changed.push(val.to_string()),
+            "warning" => o.warnings.push(val.to_string()),
+            "error" => return Err(format!("cola: build.rs: {val}")),
+            _ => {}
+        }
     }
-    let mut child = Command::new(&exe)
-        .current_dir(&manifest.root)
+    Ok(o)
+}
+
+/// Build script zgodny z cargo: kompilowany rustc (z --extern
+/// zależności), uruchamiany z env jak w cargo (CARGO, CARGO_PKG_*,
+/// CARGO_MANIFEST_DIR, OUT_DIR, TARGET, HOST, PROFILE, DEBUG,
+/// OPT_LEVEL, CARGO_FEATURE_*, RUSTC), timeout 60 s.
+#[allow(clippy::too_many_arguments)]
+pub fn run_build_script(
+    script: &Path,
+    root: &Path,
+    pkg_name: &str,
+    pkg_version: &str,
+    edition: &str,
+    out_dir: &Path,
+    release: bool,
+    target: Option<&str>,
+    features: &BTreeSet<String>,
+    externs: &BTreeMap<String, PathBuf>,
+) -> Result<BuildScriptOutput, String> {
+    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let exe = out_dir.join("build-script");
+    let mut args = vec![
+        "--edition".to_string(),
+        edition.to_string(),
+        "--cap-lints".into(),
+        "allow".into(),
+    ];
+    for (name, path) in externs {
+        args.push("--extern".into());
+        args.push(format!("{name}={}", path.display()));
+        if let Some(dir) = path.parent() {
+            args.push("-L".into());
+            args.push(format!("dependency={}", dir.display()));
+        }
+    }
+    args.push(script.to_string_lossy().into_owned());
+    args.push("-o".into());
+    args.push(exe.to_string_lossy().into_owned());
+    if run_cmd(&rustc(), &args, root)? != 0 {
+        return Err(format!(
+            "cola: build.rs {} nie kompiluje się",
+            script.display()
+        ));
+    }
+    let host = crate::crates::host_triple();
+    let (major, minor, patch) = {
+        let mut it = pkg_version.split('.');
+        (
+            it.next().unwrap_or("0").to_string(),
+            it.next().unwrap_or("0").to_string(),
+            it.next()
+                .unwrap_or("0")
+                .split('-')
+                .next()
+                .unwrap_or("0")
+                .to_string(),
+        )
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(root)
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", std::env::var("HOME").unwrap_or_default())
+        .env("CARGO", "cola")
+        .env("CARGO_PKG_NAME", pkg_name)
+        .env("CARGO_PKG_VERSION", pkg_version)
+        .env("CARGO_PKG_VERSION_MAJOR", major)
+        .env("CARGO_PKG_VERSION_MINOR", minor)
+        .env("CARGO_PKG_VERSION_PATCH", patch)
+        .env("CARGO_MANIFEST_DIR", root)
         .env("OUT_DIR", out_dir)
-        .env("CARGO_PKG_NAME", &manifest.name)
-        .env("CARGO_PKG_VERSION", &manifest.version)
+        .env("TARGET", target.unwrap_or(&host))
+        .env("HOST", &host)
+        .env("PROFILE", if release { "release" } else { "debug" })
+        .env("DEBUG", if release { "false" } else { "true" })
+        .env("OPT_LEVEL", if release { "3" } else { "0" })
+        .env("RUSTC", rustc())
+        .env("CARGO_ENCODED_RUSTFLAGS", "")
         .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::piped());
+    for f in features {
+        cmd.env(
+            format!("CARGO_FEATURE_{}", f.to_ascii_uppercase().replace('-', "_")),
+            "1",
+        );
+    }
+    // CARGO_CFG_* jak w cargo, z triple'a targetu.
+    let triple = target.unwrap_or(&host);
+    let parts: Vec<&str> = triple.split('-').collect();
+    let arch = parts.first().copied().unwrap_or("");
+    let os = parts.get(2).copied().unwrap_or("");
+    let env_name = parts.get(3).copied().unwrap_or("");
+    let pointer_width = if arch.contains("64") || arch == "aarch64" {
+        "64"
+    } else {
+        "32"
+    };
+    cmd.env("CARGO_CFG_TARGET_ARCH", arch)
+        .env("CARGO_CFG_TARGET_OS", os)
+        .env("CARGO_CFG_TARGET_ENV", env_name)
+        .env("CARGO_CFG_TARGET_POINTER_WIDTH", pointer_width)
+        .env("CARGO_CFG_TARGET_ENDIAN", "little")
+        .env(
+            "CARGO_CFG_TARGET_FAMILY",
+            if os == "windows" { "windows" } else { "unix" },
+        );
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let start = Instant::now();
     loop {
         match child.try_wait().map_err(|e| e.to_string())? {
@@ -456,14 +584,17 @@ fn run_build_script(manifest: &Manifest, out_dir: &Path) -> Result<Vec<String>, 
                     let _ = so.read_to_string(&mut out);
                 }
                 if !status.success() {
-                    return Err(format!("cola: build.rs zakończył się błędem: {out}"));
+                    let mut err = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        let _ = se.read_to_string(&mut err);
+                    }
+                    return Err(format!("cola: build.rs zakończył się błędem: {out} {err}"));
                 }
-                // cargo:rustc-cfg=... jak w cargo, honorowane.
-                return Ok(out
-                    .lines()
-                    .filter_map(|l| l.strip_prefix("cargo:rustc-cfg="))
-                    .map(|c| format!("--cfg={c}"))
-                    .collect());
+                let parsed = parse_cargo_directives(&out)?;
+                for w in &parsed.warnings {
+                    eprintln!("[cola:build.rs] warning: {w}");
+                }
+                return Ok(parsed);
             }
             None if start.elapsed() > Duration::from_secs(60) => {
                 let _ = child.kill();
@@ -945,6 +1076,7 @@ fn resolve_swapsrv(
 struct Built {
     externs: BTreeMap<String, PathBuf>,
     lock: Vec<(String, String, String)>, // name, version, source
+    link_args: Vec<String>,
 }
 
 fn build_deps(
@@ -955,8 +1087,69 @@ fn build_deps(
     let mut built = Built {
         externs: BTreeMap::new(),
         lock: Vec::new(),
+        link_args: Vec::new(),
     };
+    // Zależności rejestrowe crates.io: spec `crates:nazwa@wymaganie`
+    // (features po `+`: crates:serde@^1+derive), `crates:nazwa`
+    // (dowolna), albo gołe wymaganie semver (`serde = "^1"`).
+    // Rozwiązywane i budowane natywnie, bez cargo/TOML użytkownika.
+    let mut registry_deps: Vec<crate::crates::RegistryDep> = Vec::new();
     for dep in &manifest.deps {
+        if let Some(rest) = dep.spec.strip_prefix("crates:") {
+            let (name_req, feats) = match rest.split_once('+') {
+                Some((nr, f)) => (nr, f.split(',').map(|x| x.trim().to_string()).collect()),
+                None => (rest, Vec::new()),
+            };
+            let (name, req) = match name_req.split_once('@') {
+                Some((n, r)) if !n.is_empty() => (n.to_string(), r.to_string()),
+                Some((_, r)) => (dep.name.clone(), r.to_string()),
+                None if name_req.is_empty() => (dep.name.clone(), "*".into()),
+                None => (name_req.to_string(), "*".into()),
+            };
+            registry_deps.push(crate::crates::RegistryDep {
+                name,
+                req,
+                features: feats,
+                default_features: true,
+            });
+        } else if dep
+            .spec
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || "^~<>=*".contains(c))
+            && VersionReq::parse(&dep.spec).is_ok()
+        {
+            registry_deps.push(crate::crates::RegistryDep {
+                name: dep.name.clone(),
+                req: dep.spec.clone(),
+                features: Vec::new(),
+                default_features: true,
+            });
+        }
+    }
+    if !registry_deps.is_empty() {
+        let reg = crate::crates::build_registry_deps(
+            &registry_deps,
+            &manifest.root,
+            opts.release,
+            opts.offline,
+            opts.target.as_deref(),
+        )?;
+        built.externs.extend(reg.externs);
+        built.lock.extend(reg.lock);
+        built.link_args.extend(reg.link_args);
+    }
+    for dep in &manifest.deps {
+        if dep.spec.starts_with("crates:")
+            || (dep
+                .spec
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || "^~<>=*".contains(c))
+                && VersionReq::parse(&dep.spec).is_ok())
+        {
+            continue; // obsłużone przez rejestr wyżej
+        }
         if !seen.insert(dep.name.clone()) {
             return Err(format!("cola: cykl zależności przy {}", dep.name));
         }
@@ -1067,7 +1260,7 @@ fn build_deps(
             ));
         } else {
             return Err(format!(
-                "cola: nieznana specyfikacja zależności {} = {:?} (path:..., workspace:nazwa[@req], swapsrv:nazwa@wymaganie)",
+                "cola: nieznana specyfikacja zależności {} = {:?} (path:..., workspace:nazwa[@req], swapsrv:nazwa@wymaganie, crates:nazwa@wymaganie[+features], gołe wymaganie semver)",
                 dep.name, dep.spec
             ));
         }
@@ -1163,8 +1356,31 @@ fn build_project(
         );
         return Ok(deps);
     }
-    let cfg_args = run_build_script(manifest, &out)?;
+    let mut cfg_args = Vec::new();
+    if let Some(script) = &manifest.build_script {
+        let feats: BTreeSet<String> = manifest
+            .features_default
+            .iter()
+            .chain(opts.features.iter())
+            .cloned()
+            .collect();
+        let output = run_build_script(
+            script,
+            &manifest.root,
+            &manifest.name,
+            &manifest.version,
+            &manifest.edition,
+            &out,
+            opts.release,
+            opts.target.as_deref(),
+            &feats,
+            &deps.externs,
+        )?;
+        cfg_args = output.rustc_args;
+        cfg_args.extend(output.link_args);
+    }
     let mut args = base_args(manifest, opts, &deps.externs);
+    args.extend(deps.link_args.clone());
     args.extend(cfg_args);
     if let Some(lib) = &manifest.lib_path {
         let mut a = args.clone();
@@ -1811,16 +2027,34 @@ pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, St
             Ok(0)
         }
         "fmt" => {
-            let mut files = Vec::new();
-            if let Some(p) = &manifest.lib_path {
-                files.push(p.clone());
+            // rustfmt na wszystkich .rs projektu; --check jak w cargo.
+            fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if p.is_dir() {
+                            walk(&p, out);
+                        } else if p.extension().is_some_and(|x| x == "rs") {
+                            out.push(p);
+                        }
+                    }
+                }
             }
-            files.extend(manifest.bins.iter().map(|(_, p)| p.clone()));
+            let mut files = Vec::new();
+            for d in ["src", "tests", "benches", "examples"] {
+                walk(&root.join(d), &mut files);
+            }
+            if root.join("build.rs").is_file() {
+                files.push(root.join("build.rs"));
+            }
+            files.sort();
             let mut a: Vec<String> = vec!["--edition".into(), manifest.edition.clone()];
+            if args.iter().any(|x| x == "--check") {
+                a.push("--check".into());
+            }
             a.extend(files.iter().map(|p| p.to_string_lossy().into_owned()));
             run_cmd(Path::new("rustfmt"), &a, root).map_err(|_| {
-                "cola fmt: brak rustfmt w PATH (delegacja uczciwa, cola nie formatuje sama)"
-                    .to_string()
+                "cola fmt: brak rustfmt w PATH (rustup component add rustfmt)".to_string()
             })
         }
         "clippy" => {
@@ -1832,20 +2066,23 @@ pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, St
                 .clone()
                 .or_else(|| manifest.bins.first().map(|(_, p)| p.clone()))
                 .ok_or("cola clippy: brak lib/bin")?;
-            run_cmd(
-                Path::new("clippy-driver"),
-                &[
-                    "--edition".into(),
-                    manifest.edition.clone(),
-                    "--crate-type".into(),
-                    "rlib".into(),
-                    src.to_string_lossy().into_owned(),
-                    "-o".into(),
-                    out.join("clippy.rlib").to_string_lossy().into_owned(),
-                ],
-                root,
-            )
-            .map_err(|_| "cola clippy: brak clippy-driver w PATH".to_string())
+            let deps = build_deps(&manifest, &opts, &mut BTreeSet::new())?;
+            let mut a = base_args(&manifest, &opts, &deps.externs);
+            a.extend([
+                "--crate-type".into(),
+                "rlib".into(),
+                "--crate-name".into(),
+                manifest.name.replace('-', "_"),
+                src.to_string_lossy().into_owned(),
+                "-o".into(),
+                out.join("clippy.rlib").to_string_lossy().into_owned(),
+            ]);
+            // Flagi po `--` jak w cargo clippy -- -D warnings.
+            if let Some(pos) = args.iter().position(|x| x == "--") {
+                a.extend(args[pos + 1..].iter().cloned());
+            }
+            run_cmd(Path::new("clippy-driver"), &a, root)
+                .map_err(|_| "cola clippy: brak clippy-driver w PATH".to_string())
         }
         "doc" => {
             let out = root.join("target/cola/doc");
@@ -1880,7 +2117,7 @@ pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, St
             ]);
             run_cmd(&rustc(), &a, root)
         }
-        "build" | "run" | "test" => {
+        "build" | "run" | "test" | "bench" => {
             let built = build_project(&manifest, &opts, &mut BTreeSet::new(), true)?;
             write_lock(&manifest, &built.lock)?;
             let out = profile_dir(&manifest, &opts);
@@ -1906,7 +2143,61 @@ pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, St
                     .map_err(|e| e.to_string())?;
                 return Ok(status.code().unwrap_or(1));
             }
-            // test: rustc --test na lib (albo bin), uruchomienie.
+            if cmd == "bench" {
+                // benches/*.rs z #[bench] (nightly) albo fn main
+                // harness: rustc --test i uruchomienie z --bench.
+                let bench_dir = root.join("benches");
+                let mut benches: Vec<PathBuf> = Vec::new();
+                if let Ok(rd) = fs::read_dir(&bench_dir) {
+                    for e in rd.flatten() {
+                        if e.path().extension().is_some_and(|x| x == "rs") {
+                            benches.push(e.path());
+                        }
+                    }
+                }
+                benches.sort();
+                if benches.is_empty() {
+                    println!("cola bench: brak benches/*.rs");
+                    return Ok(0);
+                }
+                for bench in benches {
+                    let name = bench.file_stem().unwrap().to_string_lossy().into_owned();
+                    let bin = out.join(format!("{name}-bench"));
+                    let mut a = base_args(&manifest, &opts, &built.externs);
+                    if manifest.lib_path.is_some() {
+                        a.push("--extern".into());
+                        a.push(format!(
+                            "{}={}",
+                            manifest.name.replace('-', "_"),
+                            out.join(format!("lib{}.rlib", manifest.name.replace('-', "_")))
+                                .display()
+                        ));
+                        a.push("-L".into());
+                        a.push(format!("dependency={}", out.display()));
+                    }
+                    a.extend([
+                        "--test".into(),
+                        "--crate-name".into(),
+                        name.replace('-', "_"),
+                        bench.to_string_lossy().into_owned(),
+                        "-o".into(),
+                        bin.to_string_lossy().into_owned(),
+                    ]);
+                    if run_cmd(&rustc(), &a, root)? != 0 {
+                        return Err(format!("cola bench: {name} nie kompiluje się"));
+                    }
+                    let status = Command::new(&bin)
+                        .arg("--bench")
+                        .current_dir(root)
+                        .status()
+                        .map_err(|e| e.to_string())?;
+                    if !status.success() {
+                        return Ok(status.code().unwrap_or(1));
+                    }
+                }
+                return Ok(0);
+            }
+            // test: rustc --test na lib (albo bin) + tests/*.rs.
             let src = manifest
                 .lib_path
                 .clone()
@@ -1929,7 +2220,55 @@ pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, St
                 .current_dir(root)
                 .status()
                 .map_err(|e| e.to_string())?;
-            Ok(status.code().unwrap_or(1))
+            if !status.success() {
+                return Ok(status.code().unwrap_or(1));
+            }
+            // Testy integracyjne tests/*.rs jak w cargo.
+            let tests_dir = root.join("tests");
+            let mut its: Vec<PathBuf> = Vec::new();
+            if let Ok(rd) = fs::read_dir(&tests_dir) {
+                for e in rd.flatten() {
+                    if e.path().extension().is_some_and(|x| x == "rs") {
+                        its.push(e.path());
+                    }
+                }
+            }
+            its.sort();
+            for it in its {
+                let name = it.file_stem().unwrap().to_string_lossy().into_owned();
+                let bin = out.join(format!("{name}-itest"));
+                let mut a = base_args(&manifest, &opts, &built.externs);
+                if manifest.lib_path.is_some() {
+                    a.push("--extern".into());
+                    a.push(format!(
+                        "{}={}",
+                        manifest.name.replace('-', "_"),
+                        out.join(format!("lib{}.rlib", manifest.name.replace('-', "_")))
+                            .display()
+                    ));
+                    a.push("-L".into());
+                    a.push(format!("dependency={}", out.display()));
+                }
+                a.extend([
+                    "--test".into(),
+                    "--crate-name".into(),
+                    name.replace('-', "_"),
+                    it.to_string_lossy().into_owned(),
+                    "-o".into(),
+                    bin.to_string_lossy().into_owned(),
+                ]);
+                if run_cmd(&rustc(), &a, root)? != 0 {
+                    return Err(format!("cola test: {name} nie kompiluje się"));
+                }
+                let status = Command::new(&bin)
+                    .current_dir(root)
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !status.success() {
+                    return Ok(status.code().unwrap_or(1));
+                }
+            }
+            Ok(0)
         }
         other => Err(format!("cola native: nieznana komenda {other}")),
     }

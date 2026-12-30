@@ -6,22 +6,41 @@
 //! sygnały, grupy procesów, terminal (termios/tcsetpgrp), waitpid.
 //! Działa na Linuxie i w Termuxie (Android/bionic) — numery sygnałów
 //! i flagi termios są zgodne; różni się tylko offset `c_cc` w
-//! strukturze termios (patrz [`TermiosGuard`]).
+//! strukturze termios (patrz [`TermiosGuard`]). macOS jest
+//! przygotowany: numery sygnałów CHLD/CONT/STOP/TSTP, errno
+//! (__error), układ termios (tcflag_t = unsigned long), RLIMIT_*
+//! i TIOCGWINSZ mają osobne stałe cfg(target_os = "macos").
+//! Windows: wszystkie funkcje degradują się do no-op / błędu,
+//! a warstwa wyżej (os::capabilities) zgłasza jasny komunikat.
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-// Numery sygnałów (Linux x86_64/ARM64, Android tak samo).
+// Numery sygnałów. HUP/INT/QUIT/KILL/TERM/TTIN/TTOU są zgodne
+// Linux/Android/macOS; CHLD/CONT/STOP/TSTP macOS numeruje inaczej
+// (BSD: STOP=17, TSTP=18, CONT=19, CHLD=20).
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
 pub const SIGKILL: i32 = 9;
 pub const SIGTERM: i32 = 15;
+#[cfg(not(target_os = "macos"))]
 pub const SIGCHLD: i32 = 17;
+#[cfg(target_os = "macos")]
+pub const SIGCHLD: i32 = 20;
+#[cfg(not(target_os = "macos"))]
 pub const SIGCONT: i32 = 18;
+#[cfg(target_os = "macos")]
+pub const SIGCONT: i32 = 19;
+#[cfg(not(target_os = "macos"))]
 pub const SIGSTOP: i32 = 19;
+#[cfg(target_os = "macos")]
+pub const SIGSTOP: i32 = 17;
+#[cfg(not(target_os = "macos"))]
 pub const SIGTSTP: i32 = 20;
+#[cfg(target_os = "macos")]
+pub const SIGTSTP: i32 = 18;
 pub const SIGTTIN: i32 = 21;
 pub const SIGTTOU: i32 = 22;
 
@@ -49,7 +68,9 @@ mod ffi {
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         #[cfg(target_os = "android")]
         pub fn __errno() -> *mut c_int;
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "macos")]
+        pub fn __error() -> *mut c_int;
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
         pub fn __errno_location() -> *mut c_int;
         pub fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
         pub fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
@@ -80,7 +101,11 @@ mod ffi {
         unsafe {
             *__errno()
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "macos")]
+        unsafe {
+            *__error()
+        }
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
         unsafe {
             *__errno_location()
         }
@@ -139,10 +164,179 @@ pub fn kill(pid: i32, sig: i32) -> Result<(), i32> {
             Err(ffi::errno())
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win::kill(pid, sig)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, sig);
         Err(1)
+    }
+}
+
+/// Rejestruje uchwyt dziecka do późniejszego waitpid po pidzie.
+/// Unix: uchwyt jest porzucany (czekamy waitpid(2), drop nie
+/// zabija). Windows: uchwyt MUSI zostać — bez niego proces po
+/// szybkim zakończeniu znika i kod wyjścia jest nie do odzyskania
+/// po samym pidzie (OpenProcess po fakcie to wyścig).
+pub fn register_child(child: std::process::Child) {
+    #[cfg(windows)]
+    win::register_child(child);
+    #[cfg(not(windows))]
+    drop(child);
+}
+
+// Windows: własne FFI WinAPI (kernel32, linkowany przez std) +
+// rejestr uchwytów dzieci. Sygnały POSIX nie istnieją: kill
+// obsługuje 0 (istnienie) oraz TERM/KILL (TerminateProcess),
+// reszta zwraca błąd, a builtin `kill` mówi to wprost.
+#[cfg(windows)]
+mod win {
+    use std::collections::HashMap;
+    use std::os::raw::c_void;
+    use std::process::Child;
+    use std::sync::Mutex;
+
+    type Handle = *mut c_void;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const STILL_ACTIVE: u32 = 259;
+
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
+        fn TerminateProcess(handle: Handle, code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    static CHILDREN: Mutex<Option<HashMap<u32, Child>>> = Mutex::new(None);
+
+    pub fn register_child(child: Child) {
+        let pid = child.id();
+        if let Ok(mut guard) = CHILDREN.lock() {
+            guard.get_or_insert_with(HashMap::new).insert(pid, child);
+        }
+    }
+
+    fn open(pid: u32, access: u32) -> Option<Handle> {
+        let handle = unsafe { OpenProcess(access, 0, pid) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(handle)
+        }
+    }
+
+    pub fn kill(pid: i32, sig: i32) -> Result<(), i32> {
+        if pid <= 0 {
+            return Err(1); // brak grup procesów w sensie POSIX
+        }
+        let pid = pid as u32;
+        if sig == 0 {
+            let known = CHILDREN
+                .lock()
+                .map(|guard| {
+                    guard
+                        .as_ref()
+                        .map(|map| map.contains_key(&pid))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if known {
+                return Ok(());
+            }
+            return match open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                Some(handle) => {
+                    unsafe { CloseHandle(handle) };
+                    Ok(())
+                }
+                None => Err(3), // ESRCH
+            };
+        }
+        if sig != super::SIGTERM && sig != super::SIGKILL {
+            return Err(1);
+        }
+        // Najpierw własne dziecko z rejestru (Child::kill =
+        // TerminateProcess), potem obcy proces po pidzie.
+        if let Ok(mut guard) = CHILDREN.lock() {
+            if let Some(child) = guard.as_mut().and_then(|map| map.get_mut(&pid)) {
+                return child.kill().map_err(|_| 1);
+            }
+        }
+        match open(pid, PROCESS_TERMINATE) {
+            Some(handle) => {
+                let ok = unsafe { TerminateProcess(handle, 128 + sig as u32) };
+                unsafe { CloseHandle(handle) };
+                if ok != 0 {
+                    Ok(())
+                } else {
+                    Err(1)
+                }
+            }
+            None => Err(3),
+        }
+    }
+
+    pub fn waitpid_event(pid: u32, options: i32) -> Option<super::WaitEvent> {
+        let nohang = options & super::WNOHANG != 0;
+        // Własne dziecko: try_wait/wait na zachowanym uchwycie.
+        // Uwaga: wait() trzyma lock rejestru — pierwszoplanowe
+        // oczekiwanie i tak blokuje powłokę, poll/kill poczekają.
+        if let Ok(mut guard) = CHILDREN.lock() {
+            let in_registry = guard
+                .as_ref()
+                .map(|map| map.contains_key(&pid))
+                .unwrap_or(false);
+            if in_registry {
+                let map = guard.as_mut().expect("rejestr istnieje");
+                let child = map.get_mut(&pid).expect("dziecko w rejestrze");
+                let status = if nohang {
+                    match child.try_wait() {
+                        Ok(Some(status)) => Some(status),
+                        Ok(None) => return None,
+                        Err(_) => None,
+                    }
+                } else {
+                    child.wait().ok()
+                };
+                return match status {
+                    Some(status) => {
+                        map.remove(&pid);
+                        Some(super::WaitEvent::Exited(status.code().unwrap_or(127)))
+                    }
+                    None => {
+                        map.remove(&pid);
+                        Some(super::WaitEvent::Exited(127))
+                    }
+                };
+            }
+        }
+        // Obcy proces (nie nasze dziecko): OpenProcess + wait.
+        let handle = open(pid, SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let waited = unsafe { WaitForSingleObject(handle, if nohang { 0 } else { INFINITE }) };
+        let result = if waited == WAIT_OBJECT_0 {
+            let mut code = STILL_ACTIVE;
+            let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+            if ok != 0 && code != STILL_ACTIVE {
+                Some(super::WaitEvent::Exited(code as i32))
+            } else if nohang {
+                None
+            } else {
+                Some(super::WaitEvent::Exited(127))
+            }
+        } else if waited == WAIT_TIMEOUT {
+            None
+        } else {
+            None
+        };
+        unsafe { CloseHandle(handle) };
+        result
     }
 }
 
@@ -200,6 +394,22 @@ pub fn tcsetpgrp(fd: i32, pgrp: i32) {
     }
     #[cfg(not(unix))]
     let _ = (fd, pgrp);
+}
+
+/// Czy fd jest otwarty w tym procesie (fcntl F_GETFD).
+pub fn fd_is_open(fd: i32) -> bool {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+        }
+        unsafe { fcntl(fd, 1, 0) >= 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        false
+    }
 }
 
 pub fn isatty(fd: i32) -> bool {
@@ -265,7 +475,10 @@ pub fn read_chunk(fd: i32, buf: &mut [u8]) -> usize {
 
 pub const WNOHANG: i32 = 1;
 pub const WUNTRACED: i32 = 2;
+#[cfg(not(target_os = "macos"))]
 pub const WCONTINUED: i32 = 8;
+#[cfg(target_os = "macos")]
+pub const WCONTINUED: i32 = 0x10;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WaitEvent {
@@ -275,6 +488,10 @@ pub enum WaitEvent {
     Stopped(i32),
     /// Proces wznowiony po zatrzymaniu (SIGCONT).
     Continued,
+    /// waitpid przerwany sygnałem, na który jest trap (EINTR):
+    /// `wait` ma wtedy wrócić z kodem 128+sygnał, a trap wykonać się
+    /// zaraz potem (jak w bashu). Dziecko nadal działa.
+    Interrupted(i32),
 }
 
 /// Dekoduje status waitpid(2) na zdarzenie. Czysta funkcja (testowalna).
@@ -308,62 +525,154 @@ pub fn waitpid_event(pid: u32, options: i32) -> Option<WaitEvent> {
                 if options & WNOHANG != 0 {
                     return None;
                 }
+                // Sygnał z trapem przerywa oczekiwanie (bash: `wait`
+                // wraca z kodem >128 i trap wykonuje się od razu).
+                // Wołający, który ma czekać dalej (potok pierwszoplanowy),
+                // ignoruje Interrupted i woła ponownie.
+                if let Some(sig) = pending_trap_signal() {
+                    return Some(WaitEvent::Interrupted(sig));
+                }
                 continue;
             }
             return None;
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win::waitpid_event(pid, options)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (pid, options);
-        Some(WaitEvent::Exited(127))
+        None
     }
 }
 
 // ---------------------------------------------------------------------------
-// trap INT: handler ustawia tylko flagę (async-signal-safe)
+// trapy sygnałów: handler ustawia tylko bit w masce (async-signal-safe),
+// wykonawca sprawdza maskę między komendami i uruchamia treść trapa
+// w normalnym kontekście. Bit (sig-1) dla sygnałów 1..=64.
 // ---------------------------------------------------------------------------
 
-static SIGINT_SEEN: AtomicBool = AtomicBool::new(false);
+static TRAP_PENDING: AtomicU64 = AtomicU64::new(0);
 
-extern "C" fn on_sigint(_sig: i32) {
-    SIGINT_SEEN.store(true, Ordering::SeqCst);
+extern "C" fn on_trap_signal(sig: i32) {
+    if (1..=64).contains(&sig) {
+        TRAP_PENDING.fetch_or(1u64 << (sig - 1), Ordering::SeqCst);
+    }
 }
 
-/// Instaluje handler SIGINT dla `trap '...' INT`. Wykonawca sprawdza
-/// flagę między komendami i uruchamia treść trapa w normalnym kontekście.
-pub fn install_sigint_trap() {
+/// Instaluje handler dla `trap '...' SYGNAŁ` (dowolny łapalny sygnał).
+pub fn install_trap_handler(sig: i32) {
     #[cfg(unix)]
     unsafe {
-        ffi::signal(SIGINT, on_sigint as *const () as usize);
+        ffi::signal(sig, on_trap_signal as *const () as usize);
     }
+    #[cfg(not(unix))]
+    let _ = sig;
+}
+
+/// Zabiera maskę oczekujących sygnałów trapów (i czyści ją).
+pub fn take_trap_pending() -> u64 {
+    TRAP_PENDING.swap(0, Ordering::SeqCst)
+}
+
+/// Najniższy oczekujący sygnał trapa bez czyszczenia maski.
+pub fn pending_trap_signal() -> Option<i32> {
+    let mask = TRAP_PENDING.load(Ordering::SeqCst);
+    if mask == 0 {
+        None
+    } else {
+        Some(mask.trailing_zeros() as i32 + 1)
+    }
+}
+
+/// Czyści oczekujący bit jednego sygnału (np. po `trap - SYGNAŁ`).
+pub fn clear_trap_pending(sig: i32) {
+    if (1..=64).contains(&sig) {
+        TRAP_PENDING.fetch_and(!(1u64 << (sig - 1)), Ordering::SeqCst);
+    }
+}
+
+/// Ustawia oczekujący bit sygnału programowo (emulacja `kill $BASHPID`
+/// w podpowłoce wykonywanej w tym samym procesie oraz odroczenie
+/// sygnału do rodzica po wyjściu z podpowłoki).
+pub fn raise_trap_pending(sig: i32) {
+    if (1..=64).contains(&sig) {
+        TRAP_PENDING.fetch_or(1u64 << (sig - 1), Ordering::SeqCst);
+    }
+}
+
+/// Zabiera oczekujący bit jednego sygnału; true, gdy był ustawiony.
+fn take_trap_signal(sig: i32) -> bool {
+    if !(1..=64).contains(&sig) {
+        return false;
+    }
+    let bit = 1u64 << (sig - 1);
+    TRAP_PENDING.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+}
+
+pub fn install_sigint_trap() {
+    install_trap_handler(SIGINT);
 }
 
 pub fn take_sigint() -> bool {
-    SIGINT_SEEN.swap(false, Ordering::SeqCst)
+    take_trap_signal(SIGINT)
 }
 
 // ---------------------------------------------------------------------------
 // termios: tryb raw edytora linii
 // ---------------------------------------------------------------------------
 
-// Flagi termios (Linux/Android zgodne).
+// Flagi termios. Linux/Android zgodne; macOS (Darwin/BSD) ma inne
+// wartości ISIG/ICANON/IEXTEN/IXON i tcflag_t = unsigned long,
+// więc c_lflag jest pod offsetem 24, a c_cc od 32. Flagi mieszczą
+// się w młodszych 4 bajtach (little-endian na x86_64 i aarch64),
+// więc maskowanie u32 na offsecie pola działa w obu układach.
 const ICRNL: u32 = 0x0100;
+#[cfg(not(target_os = "macos"))]
 const IXON: u32 = 0x0400;
+#[cfg(target_os = "macos")]
+const IXON: u32 = 0x0200;
+#[cfg(not(target_os = "macos"))]
 const ISIG: u32 = 0x0001;
+#[cfg(target_os = "macos")]
+const ISIG: u32 = 0x0080;
+#[cfg(not(target_os = "macos"))]
 const ICANON: u32 = 0x0002;
+#[cfg(target_os = "macos")]
+const ICANON: u32 = 0x0100;
 const ECHO: u32 = 0x0008;
+#[cfg(not(target_os = "macos"))]
 const IEXTEN: u32 = 0x8000;
+#[cfg(target_os = "macos")]
+const IEXTEN: u32 = 0x0400;
 const TCSANOW: i32 = 0;
 
+/// Offset pola `c_lflag`: 3 pola tcflag_t przed nim (u32 Linux/
+/// Android = 12, unsigned long macOS = 24).
+#[cfg(target_os = "macos")]
+const LFLAG_OFFSET: usize = 24;
+#[cfg(not(target_os = "macos"))]
+const LFLAG_OFFSET: usize = 12;
+
 /// Offset pola `c_cc` w struct termios: glibc ma dodatkowy bajt
-/// `c_line` po flagach (cc od 17), bionic (Termux) nie (cc od 16).
+/// `c_line` po flagach (cc od 17), bionic (Termux) nie (cc od 16),
+/// macOS: 4 pola unsigned long (cc od 32).
 #[cfg(target_os = "android")]
 const CC_OFFSET: usize = 16;
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "macos")]
+const CC_OFFSET: usize = 32;
+#[cfg(not(any(target_os = "android", target_os = "macos")))]
 const CC_OFFSET: usize = 17;
+#[cfg(not(target_os = "macos"))]
 const VTIME: usize = 5;
+#[cfg(target_os = "macos")]
+const VTIME: usize = 17;
+#[cfg(not(target_os = "macos"))]
 const VMIN: usize = 6;
+#[cfg(target_os = "macos")]
+const VMIN: usize = 16;
 
 /// Strażnik trybu raw: zapisuje oryginalne termios, przełącza fd
 /// w tryb raw (bez echo/kanonicznego/ISIG — Ctrl-C i Ctrl-Z przychodzą
@@ -404,9 +713,9 @@ impl TermiosGuard {
             // c_iflag @0: bez IXON (Ctrl-S/Q) i ICRNL (CR zostaje CR).
             let iflag = read_flag(&raw.0, 0) & !(IXON | ICRNL);
             write_flag(&mut raw.0, 0, iflag);
-            // c_lflag @12: bez ISIG/ICANON/ECHO/IEXTEN.
-            let lflag = read_flag(&raw.0, 12) & !(ISIG | ICANON | ECHO | IEXTEN);
-            write_flag(&mut raw.0, 12, lflag);
+            // c_lflag: bez ISIG/ICANON/ECHO/IEXTEN.
+            let lflag = read_flag(&raw.0, LFLAG_OFFSET) & !(ISIG | ICANON | ECHO | IEXTEN);
+            write_flag(&mut raw.0, LFLAG_OFFSET, lflag);
             // VMIN=1, VTIME=0: read czeka na co najmniej 1 bajt.
             raw.0[CC_OFFSET + VMIN] = 1;
             raw.0[CC_OFFSET + VTIME] = 0;
@@ -444,34 +753,35 @@ impl Drop for TermiosGuard {
 // sygnał do grupy procesów dziecka zamiast osierocać je)
 // ---------------------------------------------------------------------------
 
-static SIGTERM_SEEN: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_sigterm(_sig: i32) {
-    SIGTERM_SEEN.store(true, Ordering::SeqCst);
-}
-
 pub fn install_sigterm_trap() {
-    #[cfg(unix)]
-    unsafe {
-        ffi::signal(SIGTERM, on_sigterm as *const () as usize);
-    }
+    install_trap_handler(SIGTERM);
 }
 
 pub fn take_sigterm() -> bool {
-    SIGTERM_SEEN.swap(false, Ordering::SeqCst)
+    take_trap_signal(SIGTERM)
 }
 
 // ---------------------------------------------------------------------------
 // setrlimit: limity zasobów dziecka (sandbox, patrz sandbox.rs)
 // ---------------------------------------------------------------------------
 
-// Numery zasobów RLIMIT_* (Linux/Android zgodne).
+// Numery zasobów RLIMIT_*. CPU/FSIZE/CORE zgodne; macOS:
+// AS=5, NPROC=7, NOFILE=8 (Linux/Android: NPROC=6, NOFILE=7, AS=9).
 pub const RLIMIT_CPU: i32 = 0;
 pub const RLIMIT_FSIZE: i32 = 1;
 pub const RLIMIT_CORE: i32 = 4;
+#[cfg(not(target_os = "macos"))]
 pub const RLIMIT_NPROC: i32 = 6;
+#[cfg(target_os = "macos")]
+pub const RLIMIT_NPROC: i32 = 7;
+#[cfg(not(target_os = "macos"))]
 pub const RLIMIT_NOFILE: i32 = 7;
+#[cfg(target_os = "macos")]
+pub const RLIMIT_NOFILE: i32 = 8;
+#[cfg(not(target_os = "macos"))]
 pub const RLIMIT_AS: i32 = 9;
+#[cfg(target_os = "macos")]
+pub const RLIMIT_AS: i32 = 5;
 
 const RLIM_INFINITY: u64 = u64::MAX;
 
@@ -541,7 +851,10 @@ pub fn terminal_width(fd: i32) -> Option<usize> {
     {
         // struct winsize: ws_row, ws_col, ws_xpixel, ws_ypixel (u16).
         let mut winsize = [0u16; 4];
+        #[cfg(not(target_os = "macos"))]
         const TIOCGWINSZ: usize = 0x5413;
+        #[cfg(target_os = "macos")]
+        const TIOCGWINSZ: usize = 0x4008_7468;
         let result = unsafe {
             ffi::ioctl(
                 fd,

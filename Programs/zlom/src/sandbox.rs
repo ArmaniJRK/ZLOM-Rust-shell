@@ -313,12 +313,27 @@ where
 /// nie udał — wtedy dziecko nie powinno startować. RLIMIT_AS
 /// i RLIMIT_NPROC są best-effort (Android je odrzuca).
 pub fn apply_limits(timeout_secs: Option<u64>) -> bool {
+    apply_limits_custom(timeout_secs, 0, 0)
+}
+
+/// Limity per plugin: cpu_secs=0 -> timeout+5, memory_mb=0 -> 512 MB.
+pub fn apply_limits_custom(timeout_secs: Option<u64>, cpu_secs: u64, memory_mb: u64) -> bool {
+    let cpu = if cpu_secs > 0 {
+        cpu_secs
+    } else {
+        cpu_limit_secs(timeout_secs)
+    };
+    let memory = if memory_mb > 0 {
+        memory_mb.saturating_mul(1024 * 1024)
+    } else {
+        MEMORY_LIMIT_BYTES
+    };
     let mut ok = true;
-    ok &= crate::sys::lower_rlimit(crate::sys::RLIMIT_CPU, cpu_limit_secs(timeout_secs));
+    ok &= crate::sys::lower_rlimit(crate::sys::RLIMIT_CPU, cpu);
     ok &= crate::sys::lower_rlimit(crate::sys::RLIMIT_FSIZE, FILE_SIZE_LIMIT_BYTES);
     ok &= crate::sys::lower_rlimit(crate::sys::RLIMIT_NOFILE, NOFILE_LIMIT);
     ok &= crate::sys::lower_rlimit(crate::sys::RLIMIT_CORE, 0);
-    let _ = crate::sys::lower_rlimit(crate::sys::RLIMIT_AS, MEMORY_LIMIT_BYTES);
+    let _ = crate::sys::lower_rlimit(crate::sys::RLIMIT_AS, memory);
     let _ = crate::sys::lower_rlimit(crate::sys::RLIMIT_NPROC, NPROC_LIMIT);
     ok
 }
@@ -463,14 +478,30 @@ fn run_resolved(
 ) -> i32 {
     match mode {
         SandboxMode::Off => run_child(exe, options, mode, None, false, None),
-        SandboxMode::Limits => run_child(
-            exe,
-            options,
-            mode,
-            effective_timeout(options, defaults),
-            effective_clean(options, defaults),
-            None,
-        ),
+        SandboxMode::Limits => {
+            // Bez setrlimit/grup procesów (Windows) limity byłyby
+            // fikcją: jasny błąd i skrypt nie startuje, jak przy
+            // niedostępnym `full`. Jawne --sandbox=off działa dalej.
+            if !crate::os::capabilities().sandbox_limits {
+                eprintln!(
+                    "zlom: --sandbox=limits: niedostępne na tej platformie \
+                     ({}-{}: brak setrlimit/grup procesów); skrypt NIE został \
+                     uruchomiony (nie obniżam po cichu; jawne --sandbox=off \
+                     uruchamia bez piaskownicy)",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                );
+                return 126;
+            }
+            run_child(
+                exe,
+                options,
+                mode,
+                effective_timeout(options, defaults),
+                effective_clean(options, defaults),
+                None,
+            )
+        }
         SandboxMode::Full => {
             let timeout = effective_timeout(options, defaults);
             match full::prepare(exe, options) {

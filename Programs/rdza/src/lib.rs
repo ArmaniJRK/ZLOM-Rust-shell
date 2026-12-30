@@ -6,6 +6,7 @@
 pub mod auto_translate;
 pub mod autopsy;
 pub mod cola;
+pub mod crates;
 pub mod descriptor;
 pub mod ffi;
 pub mod format;

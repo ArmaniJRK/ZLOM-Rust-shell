@@ -15,11 +15,12 @@
 //! Plugin Rust to zwykła binarka mówiąca tym protokołem; plugin
 //! Python dostaje shim `zlom_plugin` (PYTHONPATH ustawiany przez hosta).
 //!
-//! kind = native: biblioteka .so ładowana dlopen w proces powłoki
-//! (symbole `zlom_plugin_api`, `zlom_plugin_run`). To kod w procesie
-//! hosta: NIE ma izolacji ani egzekwowania uprawnień, dlatego wymaga
-//! jawnego zaufania (`native_trust = true` w manifeście ORAZ flaga
-//! `--trust-native` przy uruchomieniu) i `sandbox = "off"`.
+//! kind = native: biblioteka .so (symbole `zlom_plugin_api`,
+//! `zlom_plugin_run`) ładowana dlopen w OSOBNYM procesie pomocniczym
+//! (`zlom plugin-native-helper`), z limitami CPU/RAM/czasu i — przy
+//! sandbox=full — bubblewrap. Wymaga jawnego zaufania
+//! (`native_trust = true` ORAZ flaga `--trust-native`). Ładowanie
+//! w proces powłoki tylko za `--trust-native-inprocess`.
 //!
 //! Uprawnienia z manifestu (permissions): fs_read/fs_write (prefiksy
 //! ścieżek dla host.fs.*), network, exec (host.exec), env (dodatkowe
@@ -33,6 +34,12 @@
 //! przy network=true; brak bwrap = jasny błąd, bez obniżania trybu).
 //! W Termuxie/Androidzie bwrap zwykle niedostępny — wtedy świadomie
 //! limits. Timeout pluginu zabija całą grupę procesów.
+//! Limity per plugin: blok `limits { cpu_secs, memory_mb,
+//! max_output_kb }`; sieć: `permissions.network_hosts` (allowlista
+//! hostów dla host.net.check; surowe sockety blokuje tylko full).
+//! Integralność: `plugin sign` pisze plugin.integrity.rdza
+//! (SHA-256 plików + opcjonalny podpis HMAC-SHA256), instalacja
+//! weryfikuje ją przed kopiowaniem (`--require-signature`).
 
 use crate::format::{parse as parse_rdza, Block, Value as RdzaValue};
 use crate::sandbox::SandboxMode;
@@ -363,6 +370,27 @@ pub struct Permissions {
     /// niepusta = allowlista nazw bazowych albo ścieżek bezwzględnych.
     pub exec_allow: Vec<String>,
     pub env: Vec<String>,
+    /// Allowlista hostów sieci (pusta + network=true = dowolny host
+    /// dla host.net.check; surowe sockety blokuje tylko sandbox=full).
+    pub network_hosts: Vec<String>,
+}
+
+/// Limity zasobów per plugin (blok `limits` w manifeście).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limits {
+    pub cpu_secs: u64,
+    pub memory_mb: u64,
+    pub max_output_kb: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            cpu_secs: 0, // 0 = timeout + 5 s
+            memory_mb: 512,
+            max_output_kb: 1024,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +405,7 @@ pub struct Manifest {
     pub permissions: Permissions,
     pub sandbox: SandboxMode,
     pub timeout_secs: u64,
+    pub limits: Limits,
     pub native_trust: bool,
     pub dir: PathBuf,
 }
@@ -471,15 +500,31 @@ pub fn parse_manifest(content: &str, dir: &Path) -> Result<Manifest, String> {
             }
         }
         permissions.env = block_list(perms, "env");
+        permissions.network_hosts = block_list(perms, "network_hosts");
+        for host in &permissions.network_hosts {
+            if !valid_network_host(host) {
+                return Err(format!("plugin.rdza: nieprawidłowy network_hosts: {host}"));
+            }
+        }
+        if !permissions.network_hosts.is_empty() && !permissions.network {
+            return Err("plugin.rdza: network_hosts wymaga permissions.network = true".to_string());
+        }
+    }
+    let mut limits = Limits::default();
+    if let Some(block_limits) = block.child("limits") {
+        limits.cpu_secs = limit_number(block_limits, "cpu_secs", 0, 3600)?;
+        limits.memory_mb = limit_number(block_limits, "memory_mb", 16, 8192)?;
+        if limits.memory_mb == 0 {
+            limits.memory_mb = Limits::default().memory_mb;
+        }
+        limits.max_output_kb = limit_number(block_limits, "max_output_kb", 1, 16384)?;
+        if limits.max_output_kb == 0 {
+            limits.max_output_kb = Limits::default().max_output_kb;
+        }
     }
     let native_trust = block.get_bool("native_trust").unwrap_or(false);
-    if kind == PluginKind::Native && sandbox != SandboxMode::Off {
-        return Err(
-            "plugin native działa w procesie powłoki: sandbox musi być jawnie \"off\" \
-             (izolacja native nie istnieje)"
-                .to_string(),
-        );
-    }
+    // Native działa w procesie pomocniczym; sandbox=off tylko dla
+    // jawnego trybu in-process (--trust-native-inprocess).
     Ok(Manifest {
         name,
         version: block_str(block, "version").unwrap_or_else(|| "0.1.0".to_string()),
@@ -491,8 +536,58 @@ pub fn parse_manifest(content: &str, dir: &Path) -> Result<Manifest, String> {
         permissions,
         sandbox,
         timeout_secs,
+        limits,
         native_trust,
         dir: dir.to_path_buf(),
+    })
+}
+
+fn limit_number(block: &Block, key: &str, min: u64, max: u64) -> Result<u64, String> {
+    match block.get(key) {
+        Some(RdzaValue::Number(n)) => {
+            let value: u64 = n
+                .parse()
+                .map_err(|_| format!("plugin.rdza: limits.{key} musi być liczbą"))?;
+            if value != 0 && (value < min || value > max) {
+                return Err(format!(
+                    "plugin.rdza: limits.{key} poza zakresem {min}..{max}"
+                ));
+            }
+            Ok(value)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// Host allowlisty: nazwa DNS, IPv4 albo `*.domena`; bez schematu,
+/// portu, ścieżki i znaków sterujących.
+pub fn valid_network_host(host: &str) -> bool {
+    let name = host.strip_prefix("*.").unwrap_or(host);
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with(['.', '-'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !name.contains("..")
+}
+
+/// Czy host przechodzi allowlistę pluginu.
+pub fn network_host_allowed(perms: &Permissions, host: &str) -> bool {
+    if !perms.network {
+        return false;
+    }
+    if perms.network_hosts.is_empty() {
+        return true;
+    }
+    let host = host.to_ascii_lowercase();
+    perms.network_hosts.iter().any(|pattern| {
+        let pattern = pattern.to_ascii_lowercase();
+        match pattern.strip_prefix("*.") {
+            Some(domain) => host.ends_with(&format!(".{domain}")),
+            None => host == pattern,
+        }
     })
 }
 
@@ -679,12 +774,27 @@ pub fn resolve_allowed_path(path: &str, prefixes: &[String], home: &str) -> Opti
     allowed.then_some(target)
 }
 
+// Flagi open(2): Linux/Android vs macOS (Darwin) mają inne wartości.
+#[cfg(not(target_os = "macos"))]
 const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(not(target_os = "macos"))]
 const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(target_os = "macos")]
+const O_CLOEXEC: i32 = 0x0100_0000;
 
 /// Odczyt host.fs.read: O_NOFOLLOW na kanonicznej ścieżce (wyścig
 /// podmiany ostatniego komponentu na symlink kończy się błędem),
 /// tylko plik regularny, limit rozmiaru, UTF-8.
+#[cfg(not(unix))]
+fn host_fs_read(_target: &Path) -> Result<String, String> {
+    // Brak O_NOFOLLOW/trybów unixowych: nie udajemy tej samej
+    // gwarancji anty-symlinkowej co na Linux/Termux/macOS.
+    Err(crate::os::unsupported_message("host.fs.read pluginu"))
+}
+
+#[cfg(unix)]
 fn host_fs_read(target: &Path) -> Result<String, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -714,6 +824,12 @@ fn host_fs_read(target: &Path) -> Result<String, String> {
 /// tymczasowy O_EXCL|O_NOFOLLOW 0600 w tym samym katalogu + rename.
 /// Rename podmienia symlink, nie podąża za nim; katalog docelowy
 /// odrzucamy. Rodzica kanonizujemy ponownie tuż przed zapisem.
+#[cfg(not(unix))]
+fn host_fs_write(_target: &Path, _content: &str) -> Result<(), String> {
+    Err(crate::os::unsupported_message("host.fs.write pluginu"))
+}
+
+#[cfg(unix)]
 fn host_fs_write(target: &Path, content: &str) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     if content.len() > MAX_FS_BYTES {
@@ -797,6 +913,9 @@ class Host:
 
     def exec(self, argv):
         return self._call("host.exec", {"argv": list(argv)})
+
+    def net_check(self, host):
+        return self._call("host.net.check", {"host": str(host)})
 
 
 def main():
@@ -893,6 +1012,20 @@ fn plugin_env(ctx: &RunContext) -> Vec<(String, String)> {
         PLUGIN_API_VERSION.to_string(),
     ));
     env.push(("ZLOM_PLUGIN_NAME".to_string(), ctx.manifest.name.clone()));
+    env.push((
+        "ZLOM_PLUGIN_NETWORK".to_string(),
+        if ctx.manifest.permissions.network {
+            "1".into()
+        } else {
+            "0".into()
+        },
+    ));
+    if !ctx.manifest.permissions.network_hosts.is_empty() {
+        env.push((
+            "ZLOM_PLUGIN_NETWORK_HOSTS".to_string(),
+            ctx.manifest.permissions.network_hosts.join(","),
+        ));
+    }
     env
 }
 
@@ -1108,6 +1241,13 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
                 Ok(()) => rpc_result(&id, Json::Null),
                 Err(e) => rpc_error(&id, -32002, &format!("fs.write {path}: {e}")),
             }
+        }
+        "host.net.check" => {
+            let host = params.get("host").and_then(Json::as_str).unwrap_or("");
+            if !valid_network_host(host) {
+                return rpc_error(&id, -32602, "host.net.check: nieprawidłowy host");
+            }
+            rpc_result(&id, Json::Bool(network_host_allowed(perms, host)))
         }
         "host.exec" => {
             if !perms.exec {
@@ -1343,10 +1483,14 @@ fn run_process_plugin(
         use std::os::unix::process::CommandExt;
         let mode = manifest.sandbox;
         let timeout = manifest.timeout_secs;
+        let cpu_secs = manifest.limits.cpu_secs;
+        let memory_mb = manifest.limits.memory_mb;
         command.pre_exec(move || {
             crate::sys::reset_child_signals();
             crate::sys::setpgid(0, 0);
-            if mode == SandboxMode::Limits && !crate::sandbox::apply_limits(Some(timeout)) {
+            if mode != SandboxMode::Off
+                && !crate::sandbox::apply_limits_custom(Some(timeout), cpu_secs, memory_mb)
+            {
                 return Err(std::io::Error::from_raw_os_error(1));
             }
             Ok(())
@@ -1481,6 +1625,21 @@ fn run_process_plugin(
                     } else {
                         let result = message.get("result").cloned().unwrap_or(Json::Null);
                         if let Some(output) = result.get("output").and_then(Json::as_str) {
+                            let cap = (manifest.limits.max_output_kb as usize) * 1024;
+                            let output = if output.len() > cap {
+                                let mut end = cap;
+                                while end > 0 && !output.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                let _ = writeln!(
+                                    err,
+                                    "zlom: plugin {}: wyjście przycięte do {} KiB (limits.max_output_kb)",
+                                    manifest.name, manifest.limits.max_output_kb
+                                );
+                                &output[..end]
+                            } else {
+                                output
+                            };
                             let _ = write!(out, "{output}");
                             if !output.is_empty() && !output.ends_with('\n') {
                                 let _ = writeln!(out);
@@ -1622,27 +1781,59 @@ mod native {
     }
 }
 
+/// Tryb pomocniczy: `zlom plugin-native-helper <plik.so> <request-json>`
+/// ładuje .so w TYM procesie (dziecku powłoki) i wypisuje JSON
+/// {status, output}. Rodzic nakłada limity/timeout/sandbox.
+pub fn run_native_helper_cli(args: &[String]) -> i32 {
+    let (Some(path), Some(request)) = (args.first(), args.get(1)) else {
+        eprintln!("użycie: zlom plugin-native-helper <plik.so> <request-json>");
+        return 2;
+    };
+    #[cfg(unix)]
+    {
+        match native::run(Path::new(path), request) {
+            Ok((status, output)) => {
+                let reply = Json::Obj(vec![
+                    ("status".into(), Json::Num(status as f64)),
+                    ("output".into(), Json::Str(output)),
+                ]);
+                println!("{}", reply.to_string_compact());
+                0
+            }
+            Err(e) => {
+                eprintln!("plugin-native-helper: {e}");
+                126
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, request);
+        eprintln!("plugin-native-helper: tylko Unix");
+        126
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_native_plugin(
+    shell: &Shell,
+    home: &str,
     manifest: &Manifest,
     args: &[String],
     trust_native: bool,
+    trust_inprocess: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    if !manifest.native_trust || !trust_native {
+    if !manifest.native_trust || !(trust_native || trust_inprocess) {
         let _ = writeln!(
             err,
             "zlom: plugin {}: native wymaga native_trust = true w manifeście \
-             ORAZ flagi --trust-native (kod w procesie powłoki, bez izolacji)",
+             ORAZ flagi --trust-native (proces pomocniczy z limitami)",
             manifest.name
         );
         return 126;
     }
-    let _ = writeln!(
-        err,
-        "zlom: plugin {}: UWAGA native w procesie powłoki, uprawnienia i sandbox nie obowiązują",
-        manifest.name
-    );
     let request = Json::Obj(vec![
         ("api".into(), Json::Str(PLUGIN_API_VERSION.into())),
         (
@@ -1651,27 +1842,209 @@ fn run_native_plugin(
         ),
     ])
     .to_string_compact();
-    #[cfg(unix)]
-    {
-        match native::run(&manifest.dir.join(&manifest.entry), &request) {
-            Ok((status, output)) => {
-                let _ = write!(out, "{output}");
-                if !output.is_empty() && !output.ends_with('\n') {
-                    let _ = writeln!(out);
+    if trust_inprocess {
+        if manifest.sandbox != SandboxMode::Off {
+            let _ = writeln!(
+                err,
+                "zlom: plugin {}: --trust-native-inprocess wymaga sandbox = \"off\" w manifeście",
+                manifest.name
+            );
+            return 126;
+        }
+        let _ = writeln!(
+            err,
+            "zlom: plugin {}: UWAGA native w procesie powłoki, uprawnienia i sandbox nie obowiązują",
+            manifest.name
+        );
+        #[cfg(unix)]
+        {
+            return match native::run(&manifest.dir.join(&manifest.entry), &request) {
+                Ok((status, output)) => {
+                    let _ = write!(out, "{output}");
+                    if !output.is_empty() && !output.ends_with('\n') {
+                        let _ = writeln!(out);
+                    }
+                    status
                 }
-                status
-            }
-            Err(e) => {
-                let _ = writeln!(err, "zlom: plugin {}: {e}", manifest.name);
-                126
-            }
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: plugin {}: {e}", manifest.name);
+                    126
+                }
+            };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = writeln!(err, "zlom: plugin {}: native tylko na Unix", manifest.name);
+            return 126;
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = request;
-        let _ = writeln!(err, "zlom: plugin {}: native tylko na Unix", manifest.name);
-        126
+    // Izolacja: osobny proces pomocniczy z limitami CPU/RAM/czasu;
+    // sandbox=full dokłada bubblewrap (sieć tylko przy network=true).
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin {}: current_exe: {e}", manifest.name);
+            return 126;
+        }
+    };
+    let so_path = manifest.dir.join(&manifest.entry);
+    let ctx = RunContext {
+        shell,
+        home: home.to_string(),
+        manifest,
+        deadline: Instant::now() + Duration::from_secs(manifest.timeout_secs),
+    };
+    let env = plugin_env(&ctx);
+    let mut command = if manifest.sandbox == SandboxMode::Full {
+        // bwrap: helper i .so read-only, sieć wg uprawnień.
+        let Some(bwrap) = find_in_path(shell.get_var("PATH"), "bwrap") else {
+            let _ = writeln!(
+                err,
+                "zlom: plugin {}: sandbox=full: brak bubblewrap, nie obniżam do limits",
+                manifest.name
+            );
+            return 126;
+        };
+        let mut cmd = Command::new(bwrap);
+        cmd.args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--tmpfs",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]);
+        if manifest.permissions.network {
+            cmd.arg("--share-net");
+        }
+        for dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc"] {
+            if Path::new(dir).exists() {
+                cmd.args(["--ro-bind", dir, dir]);
+            }
+        }
+        cmd.args([
+            "--ro-bind",
+            &manifest.dir.to_string_lossy(),
+            "/plugin",
+            "--ro-bind",
+            &exe.to_string_lossy(),
+            "/zlom-helper",
+            "--chdir",
+            "/plugin",
+            "--clearenv",
+        ]);
+        for (key, value) in &env {
+            cmd.args(["--setenv", key, value]);
+        }
+        cmd.args([
+            "--",
+            "/zlom-helper",
+            "plugin-native-helper",
+            &format!("/plugin/{}", manifest.entry),
+            &request,
+        ]);
+        cmd
+    } else {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["plugin-native-helper", &so_path.to_string_lossy(), &request]);
+        cmd.current_dir(&manifest.dir);
+        cmd.env_clear();
+        for (key, value) in &env {
+            cmd.env(key, value);
+        }
+        cmd
+    };
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        let mode = manifest.sandbox;
+        let timeout = manifest.timeout_secs;
+        let cpu_secs = manifest.limits.cpu_secs;
+        let memory_mb = manifest.limits.memory_mb;
+        command.pre_exec(move || {
+            crate::sys::reset_child_signals();
+            crate::sys::setpgid(0, 0);
+            if mode != SandboxMode::Off
+                && !crate::sandbox::apply_limits_custom(Some(timeout), cpu_secs, memory_mb)
+            {
+                return Err(std::io::Error::from_raw_os_error(1));
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin {}: helper: {e}", manifest.name);
+            return 127;
+        }
+    };
+    let stdout = child.stdout.take().expect("stdout piped");
+    let cap = ((manifest.limits.max_output_kb as usize) * 1024).max(64 * 1024);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take((cap + 4096) as u64).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = ctx.deadline;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_child_group(&child);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+    if timed_out {
+        let _ = writeln!(
+            err,
+            "zlom: plugin {}: timeout {} s, zabijam helper native",
+            manifest.name, manifest.timeout_secs
+        );
+        return 124;
+    }
+    let buf = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&buf);
+    let Some(line) = text.lines().last() else {
+        let _ = writeln!(err, "zlom: plugin {}: helper bez odpowiedzi", manifest.name);
+        return 126;
+    };
+    match parse_json(line) {
+        Ok(reply) => {
+            let status = reply.get("status").and_then(Json::as_i64).unwrap_or(126) as i32;
+            let output = reply.get("output").and_then(Json::as_str).unwrap_or("");
+            let cap = (manifest.limits.max_output_kb as usize) * 1024;
+            let output = if output.len() > cap {
+                &output[..cap.min(output.len())]
+            } else {
+                output
+            };
+            let _ = write!(out, "{output}");
+            if !output.is_empty() && !output.ends_with('\n') {
+                let _ = writeln!(out);
+            }
+            status
+        }
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin {}: helper: zły JSON: {e}", manifest.name);
+            126
+        }
     }
 }
 
@@ -1733,7 +2106,222 @@ fn copy_tree_inner(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Integralność i podpis paczki (plugin.integrity.rdza)
+// ---------------------------------------------------------------------------
+
+pub const INTEGRITY_FILE: &str = "plugin.integrity.rdza";
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// HMAC-SHA256 (hex) na bazie sha256_hex z backup.rs.
+pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = hex_decode(&crate::backup::sha256_hex(key)).unwrap_or_default();
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let ipad: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner = ipad;
+    inner.extend_from_slice(data);
+    let inner_digest = hex_decode(&crate::backup::sha256_hex(&inner)).unwrap_or_default();
+    let mut outer = opad;
+    outer.extend_from_slice(&inner_digest);
+    crate::backup::sha256_hex(&outer)
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Lista plików paczki (względne ścieżki, posortowane); symlink,
+/// plik specjalny i przekroczenie limitów = błąd.
+fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut Vec<(String, PathBuf)>,
+        bytes: &mut u64,
+    ) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("integrity: {e}"))? {
+            let entry = entry.map_err(|e| format!("integrity: {e}"))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("integrity: {e}"))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "integrity: symlink w paczce odrzucony: {}",
+                    path.display()
+                ));
+            }
+            if meta.is_dir() {
+                walk(base, &path, out, bytes)?;
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .map_err(|_| "integrity: ścieżka poza paczką".to_string())?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel == INTEGRITY_FILE || rel == ".disabled" {
+                    continue;
+                }
+                *bytes += meta.len();
+                if out.len() >= MAX_PLUGIN_FILES || *bytes > MAX_PLUGIN_BYTES {
+                    return Err("integrity: paczka za duża".to_string());
+                }
+                out.push((rel, path));
+            } else {
+                return Err(format!(
+                    "integrity: plik specjalny odrzucony: {}",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out, &mut 0)?;
+    out.sort();
+    Ok(out)
+}
+
+fn integrity_payload(dir: &Path) -> Result<String, String> {
+    let mut payload = String::new();
+    for (rel, path) in package_files(dir)? {
+        let data = std::fs::read(&path).map_err(|e| format!("integrity: {rel}: {e}"))?;
+        payload.push_str(&format!(
+            "file {{\n  path = \"{}\"\n  sha256 = \"{}\"\n  size = {}\n}}\n",
+            rel.replace('\\', "\\\\").replace('"', "\\\""),
+            crate::backup::sha256_hex(&data),
+            data.len()
+        ));
+    }
+    Ok(payload)
+}
+
+/// `plugin sign`: pisze plugin.integrity.rdza; z kluczem dokłada
+/// podpis HMAC-SHA256 całego payloadu.
+pub fn sign_package(dir: &Path, key: Option<&[u8]>) -> Result<PathBuf, String> {
+    if !dir.join("plugin.rdza").is_file() {
+        return Err(format!("sign: {} nie zawiera plugin.rdza", dir.display()));
+    }
+    let payload = integrity_payload(dir)?;
+    let mut text = String::from("integrity {\n  algorithm = \"sha256\"\n");
+    if let Some(key) = key {
+        text.push_str(&format!(
+            "  signature = \"hmac-sha256:{}\"\n",
+            hmac_sha256_hex(key, payload.as_bytes())
+        ));
+    }
+    text.push_str("}\n");
+    text.push_str(&payload);
+    let target = dir.join(INTEGRITY_FILE);
+    std::fs::write(&target, text).map_err(|e| format!("sign: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(target)
+}
+
+/// Weryfikacja integralności przed instalacją/uruchomieniem:
+/// brak pliku = Ok(false); obecny = każdy plik musi się zgadzać,
+/// brakujący/dodatkowy/zmieniony = błąd. Podpis HMAC wymaga klucza.
+pub fn verify_package(dir: &Path, key: Option<&[u8]>) -> Result<bool, String> {
+    let path = dir.join(INTEGRITY_FILE);
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("integrity: {e}"))?;
+    let document = parse_rdza(&text).map_err(|e| format!("integrity: {e}"))?;
+    let header = document
+        .block("integrity")
+        .ok_or("integrity: brak bloku integrity")?;
+    if header.get_str("algorithm") != Some("sha256") {
+        return Err("integrity: nieznany algorithm (oczekiwano sha256)".to_string());
+    }
+    let payload = integrity_payload(dir)?;
+    // Payload w pliku = wszystko po bloku integrity; porównujemy
+    // z payloadem przeliczonym z dysku (kolejność posortowana).
+    let stored_payload = text
+        .split_once("}\n")
+        .map(|x| x.1)
+        .ok_or("integrity: uszkodzony plik")?;
+    if stored_payload != payload {
+        return Err(
+            "integrity: pliki paczki nie zgadzają się z plugin.integrity.rdza \
+             (zmieniony, brakujący albo dodatkowy plik)"
+                .to_string(),
+        );
+    }
+    if let Some(signature) = header.get_str("signature") {
+        let Some(expected) = signature.strip_prefix("hmac-sha256:") else {
+            return Err("integrity: nieznany format podpisu".to_string());
+        };
+        let Some(key) = key else {
+            return Err(
+                "integrity: paczka podpisana, brak klucza (--key albo ZLOM_PLUGIN_SIGN_KEY)"
+                    .to_string(),
+            );
+        };
+        let actual = hmac_sha256_hex(key, payload.as_bytes());
+        if !constant_time_eq(expected, &actual) {
+            return Err(
+                "integrity: podpis HMAC niezgodny (podmieniona paczka albo zły klucz)".to_string(),
+            );
+        }
+    }
+    Ok(true)
+}
+
+fn sign_key(shell: &Shell, args: &[String]) -> Result<Option<Vec<u8>>, String> {
+    if let Some(pos) = args.iter().position(|a| a == "--key") {
+        let Some(path) = args.get(pos + 1) else {
+            return Err("--key wymaga ścieżki pliku klucza".to_string());
+        };
+        let home = shell.get_var("HOME").unwrap_or("");
+        let data =
+            std::fs::read(expand_home(path, home)).map_err(|e| format!("klucz {path}: {e}"))?;
+        let trimmed = String::from_utf8_lossy(&data).trim().to_string();
+        if trimmed.is_empty() {
+            return Err("klucz pusty".to_string());
+        }
+        return Ok(Some(trimmed.into_bytes()));
+    }
+    Ok(shell
+        .get_var("ZLOM_PLUGIN_SIGN_KEY")
+        .filter(|v| !v.is_empty())
+        .map(|v| v.as_bytes().to_vec()))
+}
+
+#[allow(dead_code)] // wrapper dla testów i prostych wywołań
 fn install_plugin(home: &str, source: &Path, force: bool) -> Result<Manifest, String> {
+    install_plugin_opts(home, source, force, None, false, true)
+}
+
+fn install_plugin_opts(
+    home: &str,
+    source: &Path,
+    force: bool,
+    key: Option<&[u8]>,
+    require_signature: bool,
+    verify: bool,
+) -> Result<Manifest, String> {
     let source = if source.is_file()
         && source
             .file_name()
@@ -1758,6 +2346,12 @@ fn install_plugin(home: &str, source: &Path, force: bool) -> Result<Manifest, St
         return Err("install: manifest za duży".to_string());
     }
     let manifest = parse_manifest(&content, &source)?;
+    if verify {
+        let present = verify_package(&source, key)?;
+        if require_signature && !present {
+            return Err("install: brak plugin.integrity.rdza (--require-signature)".to_string());
+        }
+    }
     let root = plugins_root(home);
     std::fs::create_dir_all(&root).map_err(|e| format!("install: {e}"))?;
     #[cfg(unix)]
@@ -2407,13 +3001,7 @@ fn install_from_registry(
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("install: {e}"))?;
             }
-            let data: Vec<u8> = if rel == "plugin.rdza" {
-                // Rejestr nie udziela zaufania native.
-                force_native_trust_false(&String::from_utf8_lossy(data)).into_bytes()
-            } else {
-                data.clone()
-            };
-            std::fs::write(&target, &data).map_err(|e| format!("install: {rel}: {e}"))?;
+            std::fs::write(&target, data).map_err(|e| format!("install: {rel}: {e}"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -2421,7 +3009,15 @@ fn install_from_registry(
                 let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
             }
         }
-        install_plugin(home, &staging, force)
+        // Integralność paczki z rejestru weryfikujemy PRZED zerowaniem
+        // native_trust (zmiana manifestu unieważniłaby sumy).
+        let key = sign_key(shell, &[])?;
+        verify_package(&staging, key.as_deref())?;
+        let manifest_path = staging.join("plugin.rdza");
+        if let Ok(text) = std::fs::read_to_string(&manifest_path) {
+            let _ = std::fs::write(&manifest_path, force_native_trust_false(&text));
+        }
+        install_plugin_opts(home, &staging, force, None, false, false)
     })();
     let _ = std::fs::remove_dir_all(&tmp);
     match result {
@@ -2524,7 +3120,9 @@ fn publish_to_registry(
 // ---------------------------------------------------------------------------
 
 const USAGE: &str = "użycie: plugin list | search [zapytanie] | info <nazwa> | \
-install <katalog> [--force] | install <nazwa>[@wersja] [--force] (rejestr SWAPSRV) | \
+install <katalog> [--force] [--key PLIK] [--require-signature] | \
+install <nazwa>[@wersja] [--force] (rejestr SWAPSRV) | \
+sign <katalog> [--key PLIK] | verify <katalog|nazwa> [--key PLIK] | \
 enable <nazwa> | disable <nazwa> | run <nazwa> [--trust-native] [argumenty...] | \
 publish <nazwa> [--version W] [--force] (bundle do rejestru SWAPSRV) | \
 publish <nazwa> --native-so [--platform P] | fetch <nazwa> [wersja] [--platform P] (native .so)";
@@ -2624,8 +3222,28 @@ pub fn cmd_plugin(
                     let p = &m.permissions;
                     let _ = writeln!(
                         out,
-                        "uprawnienia: fs_read={:?} fs_write={:?} network={} exec={} env={:?}",
-                        p.fs_read, p.fs_write, p.network, p.exec, p.env
+                        "uprawnienia: fs_read={:?} fs_write={:?} network={} network_hosts={:?} exec={} env={:?}",
+                        p.fs_read, p.fs_write, p.network, p.network_hosts, p.exec, p.env
+                    );
+                    let _ = writeln!(
+                        out,
+                        "limity: cpu={} s ram={} MB wyjście={} KiB",
+                        if m.limits.cpu_secs == 0 {
+                            m.timeout_secs + 5
+                        } else {
+                            m.limits.cpu_secs
+                        },
+                        m.limits.memory_mb,
+                        m.limits.max_output_kb
+                    );
+                    let _ = writeln!(
+                        out,
+                        "integralność: {}",
+                        if m.dir.join(INTEGRITY_FILE).is_file() {
+                            "plugin.integrity.rdza obecny"
+                        } else {
+                            "brak (plugin sign)"
+                        }
                     );
                     if m.kind == PluginKind::Native {
                         let _ = writeln!(out, "native_trust: {}", m.native_trust);
@@ -2658,7 +3276,22 @@ pub fn cmd_plugin(
                 return install_from_registry(shell, &home, source, force, out, err);
             }
             let source = expand_home(source, &home);
-            match install_plugin(&home, &source, force) {
+            let key = match sign_key(shell, args) {
+                Ok(key) => key,
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: plugin {e}");
+                    return 2;
+                }
+            };
+            let require_signature = args.iter().any(|a| a == "--require-signature");
+            match install_plugin_opts(
+                &home,
+                &source,
+                force,
+                key.as_deref(),
+                require_signature,
+                true,
+            ) {
                 Ok(m) => {
                     let _ = writeln!(
                         out,
@@ -2673,6 +3306,73 @@ pub fn cmd_plugin(
                 Err(e) => {
                     let _ = writeln!(err, "zlom: plugin {e}");
                     1
+                }
+            }
+        }
+        Some("sign") | Some("verify") => {
+            let sign = args[0] == "sign";
+            let Some(target) = args.get(1).filter(|a| !a.starts_with("--")) else {
+                let _ = writeln!(err, "zlom: {USAGE}");
+                return 2;
+            };
+            let key = match sign_key(shell, args) {
+                Ok(key) => key,
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: plugin {e}");
+                    return 2;
+                }
+            };
+            let path = expand_home(target, &home);
+            let dir = if path.is_dir() {
+                path
+            } else {
+                match find(&home, target) {
+                    Ok(m) => m.dir,
+                    Err(e) => {
+                        let _ = writeln!(err, "zlom: {e}");
+                        return 1;
+                    }
+                }
+            };
+            if sign {
+                match sign_package(&dir, key.as_deref()) {
+                    Ok(path) => {
+                        let _ = writeln!(
+                            out,
+                            "podpisano {} ({})",
+                            dir.display(),
+                            if key.is_some() {
+                                "SHA-256 + HMAC"
+                            } else {
+                                "tylko SHA-256, bez klucza"
+                            }
+                        );
+                        let _ = path;
+                        0
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "zlom: plugin {e}");
+                        1
+                    }
+                }
+            } else {
+                match verify_package(&dir, key.as_deref()) {
+                    Ok(true) => {
+                        let _ = writeln!(out, "integralność OK: {}", dir.display());
+                        0
+                    }
+                    Ok(false) => {
+                        let _ = writeln!(
+                            err,
+                            "zlom: plugin verify: brak {INTEGRITY_FILE} w {}",
+                            dir.display()
+                        );
+                        1
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "zlom: plugin {e}");
+                        1
+                    }
                 }
             }
         }
@@ -2723,13 +3423,25 @@ pub fn cmd_plugin(
             };
             let rest = &args[2..];
             let trust_native = rest.iter().any(|a| a == "--trust-native");
+            let trust_inprocess = rest.iter().any(|a| a == "--trust-native-inprocess");
             let plugin_args: Vec<String> = rest
                 .iter()
-                .filter(|a| a.as_str() != "--trust-native")
+                .filter(|a| {
+                    a.as_str() != "--trust-native" && a.as_str() != "--trust-native-inprocess"
+                })
                 .cloned()
                 .collect();
             match find(&home, name) {
-                Ok(m) => run_manifest(shell, &home, &m, &plugin_args, trust_native, out, err),
+                Ok(m) => run_manifest(
+                    shell,
+                    &home,
+                    &m,
+                    &plugin_args,
+                    trust_native,
+                    trust_inprocess,
+                    out,
+                    err,
+                ),
                 Err(e) => {
                     let _ = writeln!(err, "zlom: {e}");
                     1
@@ -2833,12 +3545,14 @@ pub fn cmd_plugin(
 }
 
 /// Uruchamia plugin z manifestu (plugin run i komendy zadeklarowane).
+#[allow(clippy::too_many_arguments)]
 pub fn run_manifest(
     shell: &Shell,
     home: &str,
     manifest: &Manifest,
     args: &[String],
     trust_native: bool,
+    trust_inprocess: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -2855,7 +3569,16 @@ pub fn run_manifest(
         return 1;
     }
     if manifest.kind == PluginKind::Native {
-        return run_native_plugin(manifest, args, trust_native, out, err);
+        return run_native_plugin(
+            shell,
+            home,
+            manifest,
+            args,
+            trust_native,
+            trust_inprocess,
+            out,
+            err,
+        );
     }
     let ctx = RunContext {
         shell,
@@ -2939,7 +3662,7 @@ mod tests {
         let traversal = MANIFEST.replace("witaj.py", "../witaj.py");
         assert!(parse_manifest(&traversal, Path::new("/tmp/x")).is_err());
         let native = MANIFEST.replace("python", "native");
-        assert!(parse_manifest(&native, Path::new("/tmp/x")).is_err());
+        assert!(parse_manifest(&native, Path::new("/tmp/x")).is_ok());
     }
 
     #[test]
@@ -2986,6 +3709,7 @@ mod tests {
             &manifest,
             &["Armani".to_string()],
             false,
+            false,
             &mut out,
             &mut err,
         );
@@ -2996,7 +3720,16 @@ mod tests {
         );
         // Disable blokuje uruchomienie.
         write600(&disabled_marker(&manifest.dir), "disabled\n");
-        let code = run_manifest(&shell, &home_s, &manifest, &[], false, &mut out, &mut err);
+        let code = run_manifest(
+            &shell,
+            &home_s,
+            &manifest,
+            &[],
+            false,
+            false,
+            &mut out,
+            &mut err,
+        );
         assert_eq!(code, 1);
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -3011,7 +3744,16 @@ mod tests {
         let _shell = Shell::new(false);
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
-        let code = run_native_plugin(&manifest, &[], true, &mut out, &mut err);
+        let code = run_native_plugin(
+            &Shell::new(false),
+            "/tmp",
+            &manifest,
+            &[],
+            true,
+            false,
+            &mut out,
+            &mut err,
+        );
         assert_eq!(code, 126);
         assert!(String::from_utf8_lossy(&err).contains("native_trust"));
     }
@@ -3042,7 +3784,16 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
         let start = Instant::now();
-        let code = run_manifest(&shell, &home_s, &manifest, &[], false, &mut out, &mut err);
+        let code = run_manifest(
+            &shell,
+            &home_s,
+            &manifest,
+            &[],
+            false,
+            false,
+            &mut out,
+            &mut err,
+        );
         assert_eq!(code, 124);
         assert!(start.elapsed() < Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&home);
@@ -3217,6 +3968,126 @@ mod tests {
         // Rejestr nie udziela zaufania native.
         let trusted = "plugin {\n    native_trust = true\n}\n";
         assert!(force_native_trust_false(trusted).contains("native_trust = false"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn limits_and_network_hosts_manifest() {
+        let content = MANIFEST
+            .replace("network = false", "network = true\n        network_hosts = [\"example.com\", \"*.example.org\"]")
+            .replace("timeout = 10", "timeout = 10\n    limits {\n        cpu_secs = 3\n        memory_mb = 128\n        max_output_kb = 4\n    }");
+        let m = parse_manifest(&content, Path::new("/tmp/x")).unwrap();
+        assert_eq!(m.limits.cpu_secs, 3);
+        assert_eq!(m.limits.memory_mb, 128);
+        assert_eq!(m.limits.max_output_kb, 4);
+        assert!(network_host_allowed(&m.permissions, "example.com"));
+        assert!(network_host_allowed(&m.permissions, "api.example.org"));
+        assert!(!network_host_allowed(&m.permissions, "example.org"));
+        assert!(!network_host_allowed(
+            &m.permissions,
+            "zly.example.com.evil.pl"
+        ));
+        // network_hosts bez network=true i złe limity są odrzucane.
+        let bad = MANIFEST.replace(
+            "network = false",
+            "network = false\n        network_hosts = [\"example.com\"]",
+        );
+        assert!(parse_manifest(&bad, Path::new("/tmp/x")).is_err());
+        let bad_limit = content.replace("memory_mb = 128", "memory_mb = 1");
+        assert!(parse_manifest(&bad_limit, Path::new("/tmp/x")).is_err());
+        assert!(!valid_network_host("https://example.com"));
+        assert!(!valid_network_host("example.com:443"));
+    }
+
+    #[test]
+    fn sign_verify_tamper_and_install_guard() {
+        let home = temp_home("sign");
+        let home_s = home.to_string_lossy().to_string();
+        let source = home.join("src-witaj");
+        std::fs::create_dir_all(&source).unwrap();
+        write600(&source.join("plugin.rdza"), MANIFEST);
+        write600(&source.join("witaj.py"), "print('witaj')\n");
+        // Bez podpisu: verify=false, require-signature odrzuca.
+        assert!(!verify_package(&source, None).unwrap());
+        assert!(install_plugin_opts(&home_s, &source, false, None, true, true).is_err());
+        sign_package(&source, Some(b"sekretny-klucz")).unwrap();
+        assert!(verify_package(&source, Some(b"sekretny-klucz")).unwrap());
+        // Podpis bez klucza i ze złym kluczem: błąd.
+        assert!(verify_package(&source, None).is_err());
+        assert!(verify_package(&source, Some(b"inny")).is_err());
+        // Podmiana pliku po podpisaniu: błąd i instalacja odrzucona.
+        write600(&source.join("witaj.py"), "print('zlo')\n");
+        assert!(verify_package(&source, Some(b"sekretny-klucz")).is_err());
+        assert!(
+            install_plugin_opts(&home_s, &source, false, Some(b"sekretny-klucz"), true, true)
+                .is_err()
+        );
+        // Dodatkowy plik też łamie integralność.
+        write600(&source.join("witaj.py"), "print('witaj')\n");
+        write600(&source.join("extra.py"), "x=1\n");
+        assert!(verify_package(&source, Some(b"sekretny-klucz")).is_err());
+        std::fs::remove_file(source.join("extra.py")).unwrap();
+        // Symlink w paczce: sign i verify odrzucają.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/passwd", source.join("link")).unwrap();
+            assert!(sign_package(&source, None).is_err());
+            assert!(verify_package(&source, Some(b"sekretny-klucz")).is_err());
+            std::fs::remove_file(source.join("link")).unwrap();
+        }
+        let installed =
+            install_plugin_opts(&home_s, &source, false, Some(b"sekretny-klucz"), true, true)
+                .unwrap();
+        assert!(installed.dir.join(INTEGRITY_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn large_output_capped_and_net_check() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let home = temp_home("output");
+        let home_s = home.to_string_lossy().to_string();
+        let dir = home.join(".zlom/plugins/glosny");
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let manifest_text = MANIFEST
+            .replace("witaj", "glosny")
+            .replace(
+                "network = false",
+                "network = true\n        network_hosts = [\"example.com\"]",
+            )
+            .replace(
+                "timeout = 10",
+                "timeout = 10\n    limits {\n        max_output_kb = 1\n    }",
+            );
+        write600(&dir.join("plugin.rdza"), &manifest_text);
+        write600(
+            &dir.join("glosny.py"),
+            "import zlom_plugin\n\n@zlom_plugin.command\ndef run(args, host):\n    ok = host.net_check('example.com')\n    nie = host.net_check('evil.pl')\n    return (0, f'net={ok}/{nie} ' + 'x' * 5000)\n\nzlom_plugin.main()\n",
+        );
+        let manifest = load_manifest(&dir).unwrap();
+        let shell = Shell::new(false);
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let code = run_manifest(
+            &shell,
+            &home_s,
+            &manifest,
+            &[],
+            false,
+            false,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(out.len() <= 1024 + 1, "wyjście {} B", out.len());
+        assert!(String::from_utf8_lossy(&out).starts_with("net=True/False"));
         let _ = std::fs::remove_dir_all(&home);
     }
 }

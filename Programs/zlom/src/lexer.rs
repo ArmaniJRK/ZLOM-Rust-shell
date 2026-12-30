@@ -118,7 +118,7 @@ pub enum RedirKind {
     ReadWrite,  // <>
     Herestring, // <<<
     /// `2>&1`, `>&2`, `>&-` (None = zamknij).
-    Dup(Option<u8>),
+    Dup(Option<i32>),
     /// `>&${COPROC[1]}`, `<&$fd` — numer fd z ekspansji słowa-celu
     /// (słowo stoi w Redirect.target, parser je dokleja).
     DupWord,
@@ -134,7 +134,10 @@ pub enum RedirKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RedirOp {
-    pub fd: Option<u8>,
+    pub fd: Option<i32>,
+    /// `{nazwa}>plik` — bash przydziela wolny fd >= 10 i zapisuje
+    /// jego numer do zmiennej `nazwa`. Wtedy `fd` jest None.
+    pub fd_var: Option<String>,
     pub kind: RedirKind,
 }
 
@@ -162,58 +165,155 @@ pub enum Token {
     Redirect(RedirOp),
 }
 
+/// Pozycja w źródle (1-based): linia i kolumna początku tokenu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pos {
+    pub line: usize,
+    pub col: usize,
+}
+
+impl Pos {
+    /// Przesuwa pozycję o początek segmentu w całym źródle
+    /// (segment zaczyna się w linii `base_line`, kolumnie `base_col`).
+    pub fn shifted(self, base_line: usize, base_col: usize) -> Pos {
+        if self.line == 1 {
+            Pos {
+                line: base_line,
+                col: base_col + self.col - 1,
+            }
+        } else {
+            Pos {
+                line: base_line + self.line - 1,
+                col: self.col,
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Pos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "linia {}, kolumna {}", self.line, self.col)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LexError {
     /// Wejście urwane w środku konstrukcji — można dokleić kolejną linię.
-    Incomplete(String),
-    Syntax(String),
+    Incomplete(String, Option<Pos>),
+    Syntax(String, Option<Pos>),
 }
 
 impl LexError {
     pub fn message(&self) -> &str {
         match self {
-            LexError::Incomplete(m) | LexError::Syntax(m) => m,
+            LexError::Incomplete(m, _) | LexError::Syntax(m, _) => m,
         }
     }
     pub fn is_incomplete(&self) -> bool {
-        matches!(self, LexError::Incomplete(_))
+        matches!(self, LexError::Incomplete(_, _))
+    }
+    pub fn pos(&self) -> Option<Pos> {
+        match self {
+            LexError::Incomplete(_, pos) | LexError::Syntax(_, pos) => *pos,
+        }
+    }
+    /// Dokleja pozycję, jeśli błąd jeszcze jej nie ma (pozycja
+    /// początku słowa/operatora, w którym błąd wystąpił).
+    pub fn with_pos(mut self, pos: Pos) -> LexError {
+        match &mut self {
+            LexError::Incomplete(_, slot) | LexError::Syntax(_, slot) => {
+                if slot.is_none() {
+                    *slot = Some(pos);
+                }
+            }
+        }
+        self
+    }
+    /// Ten sam błąd z pozycją przesuniętą o początek segmentu.
+    pub fn shifted(mut self, base_line: usize, base_col: usize) -> LexError {
+        match &mut self {
+            LexError::Incomplete(_, slot) | LexError::Syntax(_, slot) => {
+                if let Some(pos) = slot {
+                    *pos = pos.shifted(base_line, base_col);
+                }
+            }
+        }
+        self
     }
 }
 
 impl std::fmt::Display for LexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message())
+        match self.pos() {
+            Some(pos) => write!(f, "{pos}: {}", self.message()),
+            None => write!(f, "{}", self.message()),
+        }
     }
 }
 
 fn incomplete(msg: &str) -> LexError {
-    LexError::Incomplete(msg.to_string())
+    LexError::Incomplete(msg.to_string(), None)
 }
 
 pub fn tokenize(line: &str) -> Result<Vec<Token>, LexError> {
+    Ok(tokenize_pos(line)?
+        .into_iter()
+        .map(|(token, _)| token)
+        .collect())
+}
+
+/// Jak [`tokenize`], ale każdy token niesie pozycję (linia/kolumna)
+/// swojego początku — do komunikatów błędów składni.
+pub fn tokenize_pos(line: &str) -> Result<Vec<(Token, Pos)>, LexError> {
     let chars: Vec<char> = line.chars().collect();
-    let mut tokens: Vec<Token> = Vec::new();
+    // Pozycja każdego znaku (i pozycji za ostatnim).
+    let mut positions: Vec<Pos> = Vec::with_capacity(chars.len() + 1);
+    let (mut pos_line, mut pos_col) = (1usize, 1usize);
+    for c in &chars {
+        positions.push(Pos {
+            line: pos_line,
+            col: pos_col,
+        });
+        if *c == '\n' {
+            pos_line += 1;
+            pos_col = 1;
+        } else {
+            pos_col += 1;
+        }
+    }
+    positions.push(Pos {
+        line: pos_line,
+        col: pos_col,
+    });
+    let mut tokens: Vec<(Token, Pos)> = Vec::new();
     // Indeksy tokenów heredoc czekających na treść po znaku nowej linii,
-    // wraz z delimiterem i flagą <<- (ucinanie tabulatorów).
-    let mut pending_heredocs: Vec<(usize, String, bool)> = Vec::new();
+    // wraz z delimiterem, flagą <<- (ucinanie tabulatorów) i pozycją.
+    let mut pending_heredocs: Vec<(usize, String, bool, Pos)> = Vec::new();
     let mut in_cond = false;
     let mut expect_regex = false;
     let mut i = 0usize;
 
+    macro_rules! push_tok {
+        ($start:expr, $token:expr) => {
+            tokens.push(($token, positions[$start]))
+        };
+    }
     while i < chars.len() {
         let c = chars[i];
+        let start = i;
         if c == ' ' || c == '\t' || c == '\r' {
             i += 1;
             continue;
         }
         if c == '\n' {
-            tokens.push(Token::Newline);
+            push_tok!(start, Token::Newline);
             i += 1;
             // Treści heredoców stoją po końcu linii z operatorem <<.
-            for (idx, delim, strip_tabs) in std::mem::take(&mut pending_heredocs) {
-                let (body, next) = read_heredoc_body(&chars, i, &delim, strip_tabs)?;
+            for (idx, delim, strip_tabs, heredoc_pos) in std::mem::take(&mut pending_heredocs) {
+                let (body, next) = read_heredoc_body(&chars, i, &delim, strip_tabs)
+                    .map_err(|e| e.with_pos(heredoc_pos))?;
                 i = next;
-                if let Token::Redirect(op) = &mut tokens[idx] {
+                if let Token::Redirect(op) = &mut tokens[idx].0 {
                     if let RedirKind::Heredoc { body: slot, .. } = &mut op.kind {
                         *slot = body;
                     }
@@ -231,11 +331,26 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, LexError> {
         // Regex po =~ w [[ ]]: jedno słowo, też gdy zaczyna się od
         // ( | cyfry itd. (operatory w środku są literalne).
         if expect_regex {
-            let (word, next) = lex_word(&chars, i, Mode::Regex)?;
+            let (word, next) =
+                lex_word(&chars, i, Mode::Regex).map_err(|e| e.with_pos(positions[start]))?;
             expect_regex = false;
-            tokens.push(Token::Word(word));
+            push_tok!(start, Token::Word(word));
             i = next;
             continue;
+        }
+        // Przekierowanie z przydziałem fd: {nazwa}>plik, {nazwa}<plik,
+        // {nazwa}>&- (zamknij fd spod zmiennej) itd. jak w bashu.
+        if c == '{' && !in_cond {
+            if let Some((name, op_at)) = scan_fd_var(&chars, i) {
+                let (op, next, heredoc) = lex_redirect(&chars, op_at, None, Some(name))
+                    .map_err(|e| e.with_pos(positions[start]))?;
+                if let Some((delim, strip)) = heredoc {
+                    pending_heredocs.push((tokens.len(), delim, strip, positions[start]));
+                }
+                push_tok!(start, Token::Redirect(op));
+                i = next;
+                continue;
+            }
         }
         // Przekierowanie z numerem fd: 2> 0< 2>> 2>&1 ...
         if c.is_ascii_digit() {
@@ -244,16 +359,17 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, LexError> {
                 j += 1;
             }
             if j < chars.len() && (chars[j] == '>' || chars[j] == '<') {
-                let fd: u8 = chars[i..j]
+                let fd: i32 = chars[i..j]
                     .iter()
                     .collect::<String>()
                     .parse()
-                    .map_err(|_| LexError::Syntax("zły numer fd".to_string()))?;
-                let (op, next, heredoc) = lex_redirect(&chars, j, Some(fd))?;
+                    .map_err(|_| LexError::Syntax("zły numer fd".to_string(), None))?;
+                let (op, next, heredoc) = lex_redirect(&chars, j, Some(fd), None)
+                    .map_err(|e| e.with_pos(positions[start]))?;
                 if let Some((delim, strip)) = heredoc {
-                    pending_heredocs.push((tokens.len(), delim, strip));
+                    pending_heredocs.push((tokens.len(), delim, strip, positions[start]));
                 }
-                tokens.push(Token::Redirect(op));
+                push_tok!(start, Token::Redirect(op));
                 i = next;
                 continue;
             }
@@ -261,106 +377,116 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, LexError> {
         match c {
             '|' => {
                 if chars.get(i + 1) == Some(&'|') {
-                    tokens.push(Token::Or);
+                    push_tok!(start, Token::Or);
                     i += 2;
                 } else if chars.get(i + 1) == Some(&'&') {
-                    tokens.push(Token::PipeBoth);
+                    push_tok!(start, Token::PipeBoth);
                     i += 2;
                 } else {
-                    tokens.push(Token::Pipe);
+                    push_tok!(start, Token::Pipe);
                     i += 1;
                 }
             }
             '&' => {
                 if chars.get(i + 1) == Some(&'&') {
-                    tokens.push(Token::And);
+                    push_tok!(start, Token::And);
                     i += 2;
                 } else if chars.get(i + 1) == Some(&'>') {
                     if chars.get(i + 2) == Some(&'>') {
-                        tokens.push(Token::Redirect(RedirOp {
-                            fd: None,
-                            kind: RedirKind::AppendBoth,
-                        }));
+                        push_tok!(
+                            start,
+                            Token::Redirect(RedirOp {
+                                fd: None,
+                                fd_var: None,
+                                kind: RedirKind::AppendBoth,
+                            })
+                        );
                         i += 3;
                     } else {
-                        tokens.push(Token::Redirect(RedirOp {
-                            fd: None,
-                            kind: RedirKind::WriteBoth,
-                        }));
+                        push_tok!(
+                            start,
+                            Token::Redirect(RedirOp {
+                                fd: None,
+                                fd_var: None,
+                                kind: RedirKind::WriteBoth,
+                            })
+                        );
                         i += 2;
                     }
                 } else {
-                    tokens.push(Token::Amp);
+                    push_tok!(start, Token::Amp);
                     i += 1;
                 }
             }
             ';' => {
                 if chars.get(i + 1) == Some(&';') && chars.get(i + 2) == Some(&'&') {
-                    tokens.push(Token::DSemiAmp);
+                    push_tok!(start, Token::DSemiAmp);
                     i += 3;
                 } else if chars.get(i + 1) == Some(&';') {
-                    tokens.push(Token::DSemi);
+                    push_tok!(start, Token::DSemi);
                     i += 2;
                 } else if chars.get(i + 1) == Some(&'&') {
-                    tokens.push(Token::SemiAmp);
+                    push_tok!(start, Token::SemiAmp);
                     i += 2;
                 } else {
-                    tokens.push(Token::Semi);
+                    push_tok!(start, Token::Semi);
                     i += 1;
                 }
             }
             '<' | '>' if chars.get(i + 1) == Some(&'(') && !in_cond => {
-                let (word, next) = lex_word(&chars, i, Mode::Normal)?;
-                tokens.push(Token::Word(word));
+                let (word, next) =
+                    lex_word(&chars, i, Mode::Normal).map_err(|e| e.with_pos(positions[start]))?;
+                push_tok!(start, Token::Word(word));
                 i = next;
             }
             '<' | '>' => {
-                let (op, next, heredoc) = lex_redirect(&chars, i, None)?;
+                let (op, next, heredoc) = lex_redirect(&chars, i, None, None)
+                    .map_err(|e| e.with_pos(positions[start]))?;
                 if let Some((delim, strip)) = heredoc {
-                    pending_heredocs.push((tokens.len(), delim, strip));
+                    pending_heredocs.push((tokens.len(), delim, strip, positions[start]));
                 }
-                tokens.push(Token::Redirect(op));
+                push_tok!(start, Token::Redirect(op));
                 i = next;
             }
             '(' => {
                 if chars.get(i + 1) == Some(&'(') {
                     match scan_arith(&chars, i + 2) {
                         Ok(Some((expr, next))) => {
-                            tokens.push(Token::ArithCmd(expr));
+                            push_tok!(start, Token::ArithCmd(expr));
                             i = next;
                             continue;
                         }
                         Ok(None) => {
                             // To nie arytmetyka, tylko zagnieżdżone podpowłoki.
-                            tokens.push(Token::LParen);
+                            push_tok!(start, Token::LParen);
                             i += 1;
                             continue;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => return Err(e.with_pos(positions[start])),
                     }
                 }
-                tokens.push(Token::LParen);
+                push_tok!(start, Token::LParen);
                 i += 1;
             }
             ')' => {
-                tokens.push(Token::RParen);
+                push_tok!(start, Token::RParen);
                 i += 1;
             }
             '{' if is_delimiter(chars.get(i + 1)) => {
-                tokens.push(Token::LBrace);
+                push_tok!(start, Token::LBrace);
                 i += 1;
             }
             '}' if is_delimiter(chars.get(i + 1)) => {
-                tokens.push(Token::RBrace);
+                push_tok!(start, Token::RBrace);
                 i += 1;
             }
             '[' if chars.get(i + 1) == Some(&'[') && is_delimiter(chars.get(i + 2)) => {
-                tokens.push(Token::CondStart);
+                push_tok!(start, Token::CondStart);
                 in_cond = true;
                 i += 2;
             }
             ']' if chars.get(i + 1) == Some(&']') && is_delimiter(chars.get(i + 2)) => {
-                tokens.push(Token::CondEnd);
+                push_tok!(start, Token::CondEnd);
                 in_cond = false;
                 expect_regex = false;
                 i += 2;
@@ -371,17 +497,43 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, LexError> {
                 } else {
                     Mode::Normal
                 };
-                let (word, next) = lex_word(&chars, i, mode)?;
+                let (word, next) =
+                    lex_word(&chars, i, mode).map_err(|e| e.with_pos(positions[start]))?;
                 expect_regex = in_cond && word.as_unquoted_literal().as_deref() == Some("=~");
-                tokens.push(Token::Word(word));
+                push_tok!(start, Token::Word(word));
                 i = next;
             }
         }
     }
-    if !pending_heredocs.is_empty() {
-        return Err(incomplete("brak końca heredoca"));
+    if let Some((_, _, _, heredoc_pos)) = pending_heredocs.first() {
+        return Err(incomplete("brak końca heredoca").with_pos(*heredoc_pos));
     }
     Ok(tokens)
+}
+
+/// `{nazwa}` tuż przed operatorem przekierowania `<`/`>`:
+/// zwraca nazwę zmiennej i pozycję operatora. Inaczej None
+/// (zwykłe słowo albo grupa `{ ...; }`).
+fn scan_fd_var(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let mut j = i + 1;
+    if j >= chars.len() || !(chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+        return None;
+    }
+    let name_start = j;
+    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'}') {
+        return None;
+    }
+    let op_at = j + 1;
+    match chars.get(op_at) {
+        Some('<') | Some('>') => {
+            let name: String = chars[name_start..j].iter().collect();
+            Some((name, op_at))
+        }
+        _ => None,
+    }
 }
 
 fn is_delimiter(c: Option<&char>) -> bool {
@@ -399,7 +551,9 @@ fn is_delimiter(c: Option<&char>) -> bool {
 /// którego treść wczyta `tokenize` po końcu linii.
 type LexRedirect = Result<(RedirOp, usize, Option<(String, bool)>), LexError>;
 
-fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
+fn lex_redirect(chars: &[char], i: usize, fd: Option<i32>, fd_var: Option<String>) -> LexRedirect {
+    // Przy {nazwa}>... numer fd przydziela wykonawca, nie lekser.
+    let fd = if fd_var.is_some() { None } else { fd };
     let c = chars[i];
     let next = chars.get(i + 1).copied();
     if c == '>' {
@@ -407,6 +561,7 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
             Some('>') => Ok((
                 RedirOp {
                     fd,
+                    fd_var: fd_var.clone(),
                     kind: RedirKind::Append,
                 },
                 i + 2,
@@ -418,7 +573,12 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
                 if chars.get(j) == Some(&'-') {
                     return Ok((
                         RedirOp {
-                            fd: fd.or(Some(1)),
+                            fd: if fd_var.is_some() {
+                                None
+                            } else {
+                                fd.or(Some(1))
+                            },
+                            fd_var: fd_var.clone(),
                             kind: RedirKind::Dup(None),
                         },
                         j + 1,
@@ -429,7 +589,12 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
                     // >&${COPROC[1]} / >&$fd — cel dokleja parser.
                     return Ok((
                         RedirOp {
-                            fd: fd.or(Some(1)),
+                            fd: if fd_var.is_some() {
+                                None
+                            } else {
+                                fd.or(Some(1))
+                            },
+                            fd_var: fd_var.clone(),
                             kind: RedirKind::DupWord,
                         },
                         j,
@@ -445,20 +610,26 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
                     return Ok((
                         RedirOp {
                             fd,
+                            fd_var: fd_var.clone(),
                             kind: RedirKind::WriteBoth,
                         },
                         i + 2,
                         None,
                     ));
                 }
-                let target: u8 = chars[start..j]
+                let target: i32 = chars[start..j]
                     .iter()
                     .collect::<String>()
                     .parse()
-                    .map_err(|_| LexError::Syntax("zły numer fd".to_string()))?;
+                    .map_err(|_| LexError::Syntax("zły numer fd".to_string(), None))?;
                 Ok((
                     RedirOp {
-                        fd: fd.or(Some(1)),
+                        fd: if fd_var.is_some() {
+                            None
+                        } else {
+                            fd.or(Some(1))
+                        },
+                        fd_var: fd_var.clone(),
                         kind: RedirKind::Dup(Some(target)),
                     },
                     j,
@@ -468,6 +639,7 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
             Some('|') => Ok((
                 RedirOp {
                     fd,
+                    fd_var: fd_var.clone(),
                     kind: RedirKind::Write,
                 },
                 i + 2,
@@ -476,6 +648,7 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
             _ => Ok((
                 RedirOp {
                     fd,
+                    fd_var: fd_var.clone(),
                     kind: RedirKind::Write,
                 },
                 i + 1,
@@ -489,6 +662,7 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
                     return Ok((
                         RedirOp {
                             fd,
+                            fd_var: fd_var.clone(),
                             kind: RedirKind::Herestring,
                         },
                         i + 3,
@@ -539,11 +713,15 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
                     }
                 }
                 if delim.is_empty() {
-                    return Err(LexError::Syntax("brak delimitera heredoca".to_string()));
+                    return Err(LexError::Syntax(
+                        "brak delimitera heredoca".to_string(),
+                        None,
+                    ));
                 }
                 Ok((
                     RedirOp {
                         fd,
+                        fd_var: fd_var.clone(),
                         kind: RedirKind::Heredoc {
                             body: String::new(),
                             expand: !quoted,
@@ -558,7 +736,12 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
                 if chars.get(j) == Some(&'-') {
                     return Ok((
                         RedirOp {
-                            fd: fd.or(Some(0)),
+                            fd: if fd_var.is_some() {
+                                None
+                            } else {
+                                fd.or(Some(0))
+                            },
+                            fd_var: fd_var.clone(),
                             kind: RedirKind::Dup(None),
                         },
                         j + 1,
@@ -568,7 +751,12 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
                 if chars.get(j) == Some(&'$') {
                     return Ok((
                         RedirOp {
-                            fd: fd.or(Some(0)),
+                            fd: if fd_var.is_some() {
+                                None
+                            } else {
+                                fd.or(Some(0))
+                            },
+                            fd_var: fd_var.clone(),
                             kind: RedirKind::DupWord,
                         },
                         j,
@@ -580,16 +768,21 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
                     j += 1;
                 }
                 if start == j {
-                    return Err(LexError::Syntax("brak fd po <&".to_string()));
+                    return Err(LexError::Syntax("brak fd po <&".to_string(), None));
                 }
-                let target: u8 = chars[start..j]
+                let target: i32 = chars[start..j]
                     .iter()
                     .collect::<String>()
                     .parse()
-                    .map_err(|_| LexError::Syntax("zły numer fd".to_string()))?;
+                    .map_err(|_| LexError::Syntax("zły numer fd".to_string(), None))?;
                 Ok((
                     RedirOp {
-                        fd: fd.or(Some(0)),
+                        fd: if fd_var.is_some() {
+                            None
+                        } else {
+                            fd.or(Some(0))
+                        },
+                        fd_var: fd_var.clone(),
                         kind: RedirKind::Dup(Some(target)),
                     },
                     j,
@@ -599,6 +792,7 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
             Some('>') => Ok((
                 RedirOp {
                     fd,
+                    fd_var: fd_var.clone(),
                     kind: RedirKind::ReadWrite,
                 },
                 i + 2,
@@ -607,6 +801,7 @@ fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
             _ => Ok((
                 RedirOp {
                     fd,
+                    fd_var: fd_var.clone(),
                     kind: RedirKind::Read,
                 },
                 i + 1,
@@ -854,10 +1049,10 @@ fn lex_array_literal(chars: &[char], start: usize) -> Result<(Vec<Word>, usize),
         }
         let (word, next) = lex_word(chars, i, Mode::Normal)?;
         if next == i {
-            return Err(LexError::Syntax(format!(
-                "nieoczekiwany znak w tablicy: {}",
-                chars[i]
-            )));
+            return Err(LexError::Syntax(
+                format!("nieoczekiwany znak w tablicy: {}", chars[i]),
+                None,
+            ));
         }
         elems.push(word);
         i = next;
@@ -1489,6 +1684,24 @@ mod tests {
         let toks = tokenize("echo hi >&${COPROC[1]}; read x <&${COPROC[0]}").unwrap();
         assert!(matches!(&toks[2], Token::Redirect(op) if op.kind == RedirKind::DupWord));
         assert!(matches!(&toks[7], Token::Redirect(op) if op.kind == RedirKind::DupWord));
+    }
+
+    #[test]
+    fn token_positions_and_fd_var() {
+        let toks = tokenize_pos("echo a\n  echo b | cat").unwrap();
+        assert_eq!(toks[0].1, Pos { line: 1, col: 1 });
+        assert_eq!(toks[3].1, Pos { line: 2, col: 3 });
+        assert_eq!(toks[5].1, Pos { line: 2, col: 10 });
+        // Błąd leksera niesie pozycję początku słowa.
+        let err = tokenize("echo \"abc").unwrap_err();
+        assert_eq!(err.pos(), Some(Pos { line: 1, col: 6 }));
+        // {fd}>plik to przekierowanie z przydziałem, nie grupa.
+        let toks = tokenize("exec {fd}>out {in}<in.txt").unwrap();
+        assert!(matches!(&toks[1], Token::Redirect(op) if op.fd_var.as_deref() == Some("fd")));
+        assert!(matches!(&toks[3], Token::Redirect(op) if op.fd_var.as_deref() == Some("in")));
+        // Zwykła grupa i słowo {fd} bez operatora zostają jak były.
+        let toks = tokenize("{ echo hi; }").unwrap();
+        assert_eq!(toks[0], Token::LBrace);
     }
 
     #[test]

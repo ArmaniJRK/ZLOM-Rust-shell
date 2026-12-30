@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- ZLOM: dokładniejsze parsowanie i zgodność z bash. `trap` dla
+  wszystkich łapalnych sygnałów + EXIT/ERR (nazwy, SIG-prefiks,
+  numery; `trap ''` ignoruje, `trap -` zdejmuje, `trap -p/-l`),
+  reset trapów w podpowłokach jak w bashu (ignorowane zostają,
+  `kill $$` z podpowłoki trafia do rodzica, `kill $BASHPID` tylko
+  do podpowłoki), `wait` przerywany trapem (kod 128+sygnał).
+  Błędy składni z linią i kolumną (tokeny niosą pozycje, segmenty
+  źródła znają swój początek). Deskryptory: `exec {fd}>plik`
+  (przydział fd >= 10), `exec {fd}>&-`, naprawione `exec N<plik` /
+  `read -u N` / `<&N` (plik lądujący na docelowym fd był zamykany),
+  dup z zamkniętego fd to błąd, fd > 255. Do tego `PIPESTATUS`,
+  `$BASHPID`, cichy `shift` za duży (kod 1 bez komunikatu),
+  powiadomienia `[1] pid` tylko interaktywnie, `printf %q` jak bash
+  i korpus zgodności z bash (tests/conformance.rs, 48 skryptów:
+  stdout + kod wyjścia pod obiema powłokami).
+
+- Pomoc i man: `-h`/`--help` we wszystkich programach (zlom,
+  rdza, cola, swapsrv, translate, mouldc, 56 programów
+  język2język), 62 strony man w man/*.1 (scripts/gen-man.py),
+  instalacja scripts/install-man.sh, builtin `man` w ZLOM-ie.
+
+- ZLOM cross-platform: platformy windows-x86_64, macos-aarch64
+  i macos-x86_64 (przygotowane, compile-only) obok testowanych
+  linux-x86_64 i termux-aarch64; warstwa src/os.rs w ZLOM-ie,
+  macierz CI windows/macos (workflow nadal wyłączony).
+  Szczegóły: Programs/zlom/docs/platforms.md.
+
+- MOULD 0.1.1: nawiasy kwadratowe zamiast okrągłych (fn main[],
+  print[x]), mouldc fmt i mouldc suggest (podpowiedzi jak w ZLOM-ie,
+  tabele mouldc/słów MOULD w suggest ZLOM-a), czyste
+  permissions = fs_read, hardening parsera i testy fuzz.
+
+- MOULD 0.1.0: nowy język programowania (Programs/mould, pliki
+  .mould, mouldc build/run/check/emit do Rusta przez IR Translations),
+  kształty mould sprawdzane w kompilacji, capability w kodzie,
+  manifest .rdza w źródle, integracja COLA/RDZA/ZLOM.
+
 - COLA native: zależności SWAPSRV z wymaganiem semver
   (`swapsrv:nazwa@^1.2`, `~`, zakresy, `1.x`, `latest`; gołe x.y.z
   nadal dokładne), rozwiązywanie z `GET /module/<nazwa>`, `--offline`

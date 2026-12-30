@@ -90,6 +90,23 @@ Ed25519 (`key add <plik.pub>`, trust full/marginal), `audit
 <profil.rdza>`, `verify` i dziennik transakcji `~/.rdza/audit.log`
 (0600) pod `rdza history`. Szczegóły: `Programs/rdza/README.md`.
 
+## Pomoc i strony man
+
+Każdy program ma krótką pomoc `-h` / `--help` (kod wyjścia 0):
+`zlom`, `rdza`, `cola`, `swapsrv`, `translate`, `mouldc` oraz
+56 programów język2język (`py2rust`, `mould2py`, ...).
+Strony man (sekcja 1) dla wszystkich 62 programów są w `man/*.1`,
+generowane przez `scripts/gen-man.py`. Instalacja:
+
+```sh
+scripts/install-man.sh        # ~/.local/share/man/man1 albo $PREFIX/share/man/man1 w Termuxie
+man zlom
+man py2rust
+```
+
+W powłoce ZLOM działa też builtin `man <program>` i `man --list`
+(bez zainstalowanych stron pokazuje wbudowany opis).
+
 ## Budowanie i uruchamianie
 
 W Termuxie albo na dowolnym Linuxie:
@@ -146,7 +163,7 @@ cargo test
   kill (wbudowany, kill(2), też %zadanie = cała grupa), disown,
   pushd/popd/dirs, local/declare/typeset/readonly, shift, return,
   break/continue, let, read, printf, mapfile, umask, eval, exec,
-  command, builtin, time, hash, trap (EXIT/INT), translate.
+  command, builtin, time, hash, trap, translate.
   Builtiny działają też w potoku i z przekierowaniem.
 - `translate`: tłumaczenie kodu Rust/Python/Kotlin/JavaScript/C/
   C++/Ruby przez crate `Translations`:
@@ -161,7 +178,9 @@ cargo test
   strzałka w prawo akceptuje, `ZLOM_NO_SUGGEST=1` wyłącza),
   podświetlanie składni na żywo (komenda istnieje = zielona,
   `ZLOM_NO_COLOR`/`NO_COLOR` wyłącza), motywy promptu
-  `ZLOM_THEME=plain|color|minimal`, prawy prompt z godziną
+  `ZLOM_THEME=plain|color|minimal|atom` (atom = Atom One Dark:
+  prompt, składnia, duch podpowiedzi, mux, TUI; truecolor albo
+  256 kolorów, `NO_COLOR` wyłącza), prawy prompt z godziną
   i gałęzią gita (`ZLOM_NO_RPROMPT=1` wyłącza), Ctrl-R wyszukuje
   w historii przyrostowo.
 - Inteligentne podpowiedzi (Unreleased, `src/suggest.rs`): Tab
@@ -319,8 +338,15 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 - Regex `[[ =~ ]]`: własny silnik podzbioru, semantyka POSIX
   (najdłuższe dopasowanie), bez backreferencji i lookaheadów;
   patologiczne wzorce mają limit kroków.
-- `trap` tylko EXIT i INT; alias przesłaniający istniejącą komendę
+- `trap` obsługuje wszystkie łapalne sygnały oraz EXIT i ERR
+  (`trap '' SYGNAŁ` ignoruje, `trap - SYGNAŁ` zdejmuje, `trap -p`
+  listuje); w podpowłoce trapy resetują się jak w bashu, ignorowane
+  zostają ignorowane. Alias przesłaniający istniejącą komendę
   zdefiniowany wewnątrz konstrukcji złożonej nie zadziała tam.
+- Błędy składni wskazują linię i kolumnę (`linia 3, kolumna 10: ...`),
+  też w skryptach wielolinijkowych. Przekierowania: `exec {fd}>plik`
+  (przydział wolnego fd >= 10 do zmiennej), `read -u N`, `<&N`/`>&N`
+  z walidacją fd, `PIPESTATUS`, `$BASHPID`.
 - Coproc: jeden o danej nazwie, fd CLOEXEC (numer fd przekazany
   jako argument do programu zewnętrznego nie odziedziczy fd).
 - Sandbox to limity zasobów i timeout, nie izolacja: brak
@@ -425,6 +451,9 @@ wymaga tokenu. Szczegóły: `Programs/swapsrv/README.md`,
 | termux-aarch64 | android termux | aarch64-linux-android | testowana (telefon Armaniego, Moto G54) |
 | linux-x86_64 | Linux amd64 | x86_64-unknown-linux-gnu | testowana |
 | linux-i386 | i686 | i686-unknown-linux-gnu | deklarowana |
+| windows-x86_64 | win64 | x86_64-pc-windows-gnu | przygotowana (compile-only, ZLOM) |
+| macos-aarch64 | macos-arm64 | aarch64-apple-darwin | przygotowana (compile-only, ZLOM) |
+| macos-x86_64 | darwin | x86_64-apple-darwin | przygotowana (compile-only, ZLOM) |
 
 Wspólny moduł: `Programs/common/platform.rs`, kopia w każdym
 programie. `zlom --platform` pokazuje wykrytą platformę,

@@ -6,8 +6,7 @@ z tego repozytorium. Sygnały, grupy procesów i termios idą przez
 własne FFI, buduje się offline (Linux, Termux).
 
 Funkcje: job control (Ctrl-C/Ctrl-Z, jobs/bg/fg), edytor linii
-z podpowiedziami z historii i podświetlaniem składni, motywy
-promptu, Ctrl-R, funkcje, pętle, if/case, tablice i tablice
+z podpowiedziami z historii i podświetlaniem składni, motywy promptu (plain/color/minimal/atom), Ctrl-R, funkcje, pętle, if/case, tablice i tablice
 asocjacyjne, coproc, extglob, podstawianie komend i arytmetyka,
 heredoki, wtyczki `~/.zlom/plugins`, config `~/.zlom/config.rdza`
 w formacie .rdza, TUI (`tui`: historia/pliki/zadania), i18n PL/EN,
@@ -30,22 +29,33 @@ z tabel. Literówka komendy dostaje propozycję poprawki
 („czy chodziło o `git`?”). Wyłączenie: `ZLOM_NO_SUGGEST=1`
 albo `suggest = false` w configu.
 
-Multiplekser: `zlom mux new <nazwa> [katalog]`, `mux attach`,
-`mux list`, `mux windows <nazwa>`, `mux kill` — sesje projektów
-z oknami i panelami na PTY, daemon i socket w `~/.zlom/mux/`,
-detach/reattach bez utraty procesów. Kolory SGR (fg/bg 16/256/RGB,
-bold/dim/italic/underline/reverse) są trzymane per komórka
-i odtwarzane w klatce. Scrollback panelu (domyślnie 1000 linii,
-`ZLOM_MUX_SCROLLBACK`, 0 wyłącza): Ctrl-B [ tryb kopiowania
-(k/j, strzałki, PgUp/PgDn, g/G, q wyjście). W sesji prefix Ctrl-B:
-% podział pionowy, " poziomy, o następny panel, x zamknij panel,
-c nowe okno, n/p następne/poprzednie okno, 0-9 wybór okna,
-, nazwa okna, & zamknij okno, l poprzednie okno, d detach.
-Limity wobec tmux: minimalny emulator (brak ekranu alternatywnego,
-więc programy pełnoekranowe rysują w głównym buforze; znaki szerokie
-liczone jako 1; brak myszy i kopiowania zaznaczenia do schowka —
-tryb kopiowania tylko przewija), jeden klient na sesję, okna bez
-automatycznych nazw i bez przesuwania/łączenia.
+Motyw Atom: `ZLOM_THEME=atom` albo `theme = "atom"` w configu
+włącza kolorowy interfejs w stylu Atom One Dark — prompt
+(fiolet/niebieski/zielony, status czerwony), podświetlanie
+składni (komenda niebieska, słowo kluczowe fioletowe, napis
+zielony, zmienna czerwona, liczba pomarańczowa, komentarz szary
+kursywą), duch podpowiedzi, pasek statusu mux i zakładki TUI.
+Truecolor przy `COLORTERM=truecolor`, inaczej przybliżenie do
+256 kolorów; `NO_COLOR`/`ZLOM_NO_COLOR` wyłącza kolory.
+
+Multiplekser: `zlom mux new <nazwa> [katalog] [-d] [--restore]`,
+`mux attach <nazwa> [--guest] [--token T]`, `mux list`,
+`mux windows|clients <nazwa>`, `mux share <nazwa> [--rw]`,
+`mux unshare`, `mux save-layout|layout <nazwa>`, `mux clipboard`,
+`mux new-window <nazwa>`, `mux kill` — wiele niezależnych sesji
+projektów, wielu klientów na jedną sesję, daemon przeżywa
+zamknięcie aplikacji, układ paneli autosave i restore.
+Udostępnianie innemu użytkownikowi tokenem: gość read-only,
+właściciel po UID socketa. Okna i panele na PTY, kolory SGR
+per komórka, scrollback (1000 linii, `ZLOM_MUX_SCROLLBACK`),
+tryb kopiowania Ctrl-B [ (k/j/h/l, v zaznacz, y kopiuj OSC 52,
+PgUp/PgDn, g/G, q), wklejanie Ctrl-B ], mysz SGR (klik fokus,
+kółko scroll, przeciąganie zaznacza), ekran alternatywny dla
+programów pełnoekranowych, znaki szerokie Unicode. Prefix
+Ctrl-B: %/" podział, o następny panel, x zamknij, c nowe okno,
+n/p, 0-9, , nazwa, & zamknij okno, </> przesuń okno, d detach.
+Limity: znaki łączące pomijane, restore nie odtwarza procesów
+ani scrollbacku, rozmiar pod najmniejszego klienta właściciela.
 
 Pluginy API 2.0: `plugin list|search|install|enable|disable|info|run`,
 rejestr przez SWAPSRV: `plugin search [zapytanie]` listuje paczki
@@ -61,6 +71,15 @@ Uprawnienia w manifeście: fs_read/fs_write, network, exec, env;
 izolacja per plugin `sandbox = "full|limits|off"` (full = bubblewrap
 albo jasny błąd). Szczegóły: [docs/plugins.md](docs/plugins.md),
 przykłady w `examples/plugins/`.
+
+Platformy: testowane Linux x86_64 i Termux aarch64 (Moto G54);
+deklarowane android-arm/arm64, termux-arm, linux-i386;
+przygotowane (compile-only, `cargo check`) Windows x86_64
+i macOS aarch64/x86_64 — funkcje POSIX (job control, mux,
+sandbox limits/full) degradują się tam do jasnego błędu.
+Warstwa abstrakcji: `src/os.rs`; macierz i szczegóły:
+[docs/platforms.md](docs/platforms.md). `zlom --platform`
+pokazuje platformę i możliwości.
 
 Budowanie i testy:
 
