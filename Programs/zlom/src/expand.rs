@@ -53,7 +53,11 @@ pub fn expand_word_single(shell: &mut Shell, word: &Word) -> String {
     let mut out = String::new();
     for (idx, part) in word.parts.iter().enumerate() {
         if idx == 0 {
-            if let Part::Lit { text, quoted: false } = part {
+            if let Part::Lit {
+                text,
+                quoted: false,
+            } = part
+            {
                 out.push_str(&expand_tilde(shell, text, true));
                 continue;
             }
@@ -109,7 +113,10 @@ fn part_quoted(part: &Part) -> bool {
 fn escape_pattern(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '@' | '!' | '+') {
+        if matches!(
+            c,
+            '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '@' | '!' | '+'
+        ) {
             out.push('\\');
         }
         out.push(c);
@@ -182,8 +189,7 @@ impl FieldBuilder {
                 let field = self.ensure_current();
                 field.text.push(c);
                 if matches!(c, '*' | '?' | '[')
-                    || (matches!(c, '@' | '!' | '+')
-                        && text_chars.get(idx + 1) == Some(&'('))
+                    || (matches!(c, '@' | '!' | '+') && text_chars.get(idx + 1) == Some(&'('))
                 {
                     field.glob = true;
                 }
@@ -240,7 +246,11 @@ fn expand_fields(shell: &mut Shell, word: &Word) -> Vec<Field> {
     let mut builder = FieldBuilder::new();
     for (idx, part) in word.parts.iter().enumerate() {
         if idx == 0 {
-            if let Part::Lit { text, quoted: false } = part {
+            if let Part::Lit {
+                text,
+                quoted: false,
+            } = part
+            {
                 if let Some((home, rest)) = split_tilde(shell, text) {
                     builder.push_quoted(&home);
                     if !rest.is_empty() {
@@ -268,7 +278,11 @@ pub fn ifs_chars(shell: &Shell) -> Vec<char> {
 /// pusty IFS = łączenie bez separatora.
 fn ifs_joiner(shell: &Shell) -> String {
     match shell.vars.get("IFS") {
-        Some(ifs) => ifs.chars().next().map(|c| c.to_string()).unwrap_or_default(),
+        Some(ifs) => ifs
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
         None => " ".to_string(),
     }
 }
@@ -277,10 +291,9 @@ fn split_tilde(shell: &Shell, text: &str) -> Option<(String, String)> {
     let home = shell.get_var("HOME")?.to_string();
     if text == "~" {
         Some((home, String::new()))
-    } else if let Some(rest) = text.strip_prefix("~/") {
-        Some((home, format!("/{rest}")))
     } else {
-        None
+        text.strip_prefix("~/")
+            .map(|rest| (home, format!("/{rest}")))
     }
 }
 
@@ -311,9 +324,7 @@ fn eval_part(shell: &mut Shell, part: &Part) -> Expanded {
         }
         Part::Special { kind, .. } => eval_special(shell, *kind),
         Part::Param { raw, .. } => eval_param(shell, raw),
-        Part::CmdSub { script, .. } => {
-            Expanded::Single(crate::exec::run_cmdsub(shell, script))
-        }
+        Part::CmdSub { script, .. } => Expanded::Single(crate::exec::run_cmdsub(shell, script)),
         Part::Arith { expr, .. } => match crate::arith::eval(shell, expr) {
             Ok(value) => Expanded::Single(value.to_string()),
             Err(msg) => {
@@ -326,10 +337,7 @@ fn eval_part(shell: &mut Shell, part: &Part) -> Expanded {
         }
         Part::ArrayLit { elems } => {
             // Poza przypisaniem tablicy (np. jako argument) łączymy spacją.
-            let values: Vec<String> = elems
-                .iter()
-                .map(|e| expand_word_single(shell, e))
-                .collect();
+            let values: Vec<String> = elems.iter().map(|e| expand_word_single(shell, e)).collect();
             Expanded::Single(values.join(" "))
         }
     }
@@ -403,9 +411,7 @@ fn eval_param(shell: &mut Shell, raw: &str) -> Expanded {
         "#" => return Expanded::Single(shell.positional().len().to_string()),
         "@" => return Expanded::Multi(shell.positional().to_vec()),
         "*" => return Expanded::Single(shell.positional().join(&ifs_joiner(shell))),
-        "?" | "$" | "!" | "-" | "_" => {
-            return eval_special(shell, raw.chars().next().unwrap())
-        }
+        "?" | "$" | "!" | "-" | "_" => return eval_special(shell, raw.chars().next().unwrap()),
         _ => {}
     }
     // ${#nazwa}, ${#arr[@]}, ${#@} — długość / liczba elementów.
@@ -622,8 +628,9 @@ fn eval_indirect(shell: &mut Shell, rest: &str) -> Option<Expanded> {
     if let Some((name, subscript, tail)) = parse_param_head(rest) {
         if tail.is_empty() && matches!(subscript.as_deref(), Some("@") | Some("*")) {
             if name == "@" || name == "*" {
-                let indices: Vec<String> =
-                    (1..=shell.positional().len()).map(|i| i.to_string()).collect();
+                let indices: Vec<String> = (1..=shell.positional().len())
+                    .map(|i| i.to_string())
+                    .collect();
                 return Some(if subscript.as_deref() == Some("*") {
                     Expanded::Single(indices.join(&ifs_joiner(shell)))
                 } else {
@@ -817,7 +824,11 @@ fn base_value(shell: &mut Shell, name: &str, subscript: Option<&str>) -> BaseVal
                 expanded: Expanded::Multi(map.values().cloned().collect()),
             },
             Some("*") => {
-                let joined = map.values().cloned().collect::<Vec<_>>().join(&ifs_joiner(shell));
+                let joined = map
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(&ifs_joiner(shell));
                 BaseVal {
                     is_set: true,
                     is_null: joined.is_empty(),
@@ -902,13 +913,11 @@ fn base_value(shell: &mut Shell, name: &str, subscript: Option<&str>) -> BaseVal
                 None => String::new(),
             };
             let is_set = match index {
-                Some(idx) => {
-                    shell
-                        .arrays
-                        .get(name)
-                        .map(|a| a.contains_key(&idx))
-                        .unwrap_or(idx == 0 && shell.vars.contains_key(name))
-                }
+                Some(idx) => shell
+                    .arrays
+                    .get(name)
+                    .map(|a| a.contains_key(&idx))
+                    .unwrap_or(idx == 0 && shell.vars.contains_key(name)),
                 None => false,
             };
             BaseVal {
@@ -1090,10 +1099,7 @@ fn split_unescaped_slash(text: &str) -> (String, String) {
             continue;
         }
         if chars[i] == '/' {
-            return (
-                chars[..i].iter().collect(),
-                chars[i + 1..].iter().collect(),
-            );
+            return (chars[..i].iter().collect(), chars[i + 1..].iter().collect());
         }
         i += 1;
     }
@@ -1214,7 +1220,11 @@ fn brace_expand_depth(word: &Word, depth: usize) -> Vec<Word> {
     }
     // Znajdź pierwszy niecytowany literał z poprawną grupą {...}.
     for (part_idx, part) in word.parts.iter().enumerate() {
-        if let Part::Lit { text, quoted: false } = part {
+        if let Part::Lit {
+            text,
+            quoted: false,
+        } = part
+        {
             if let Some((start, end, alternatives)) = find_brace_group(text) {
                 let mut variants = Vec::new();
                 for alternative in alternatives {
@@ -1316,7 +1326,12 @@ fn parse_brace_range(inner: &str) -> Option<Vec<String>> {
     }
     let step: i64 = if parts.len() == 3 {
         // unsigned_abs: abs() na i64::MIN panikuje w debug.
-        (parts[2].parse::<i64>().ok()?.unsigned_abs().min(i64::MAX as u64) as i64).max(1)
+        (parts[2]
+            .parse::<i64>()
+            .ok()?
+            .unsigned_abs()
+            .min(i64::MAX as u64) as i64)
+            .max(1)
     } else {
         1
     };
@@ -1353,7 +1368,11 @@ fn parse_brace_range(inner: &str) -> Option<Vec<String>> {
     // Zakres znakowy: {a..z}.
     let from: Vec<char> = parts[0].chars().collect();
     let to: Vec<char> = parts[1].chars().collect();
-    if from.len() == 1 && to.len() == 1 && from[0].is_ascii_alphabetic() && to[0].is_ascii_alphabetic() {
+    if from.len() == 1
+        && to.len() == 1
+        && from[0].is_ascii_alphabetic()
+        && to[0].is_ascii_alphabetic()
+    {
         let mut out = Vec::new();
         let mut value = from[0] as i64;
         let target = to[0] as i64;
@@ -1446,9 +1465,7 @@ fn glob_walk(
         return;
     }
     if components.is_empty() {
-        if std::fs::symlink_metadata(path).is_ok()
-            && (!dirs_only || path.is_dir())
-        {
+        if std::fs::symlink_metadata(path).is_ok() && (!dirs_only || path.is_dir()) {
             if let Some(display) = display {
                 out.push(display);
             }
@@ -1495,8 +1512,7 @@ fn glob_walk(
         let child_path = path.join(component);
         if rest.is_empty() {
             // Ostatni komponent literalny musi istnieć, żeby był dopasowaniem.
-            if std::fs::symlink_metadata(&child_path).is_ok()
-                && (!dirs_only || child_path.is_dir())
+            if std::fs::symlink_metadata(&child_path).is_ok() && (!dirs_only || child_path.is_dir())
             {
                 out.push(join_display(&display, component));
             }
@@ -1594,9 +1610,7 @@ fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize, depth: usize
         // extglob: ?(...) *(...) +(...) @(...) !(...) z alternatywami |.
         // Działa w globie, case i [[ == ]] (wszystkie idą przez ten
         // matcher). Zagnieżdżenie i klasy [...] w środku są obsługiwane.
-        if matches!(p[pi], '?' | '*' | '+' | '@' | '!')
-            && p.get(pi + 1) == Some(&'(')
-        {
+        if matches!(p[pi], '?' | '*' | '+' | '@' | '!') && p.get(pi + 1) == Some(&'(') {
             if let Some((alternatives, next_pi)) = parse_extglob(p, pi) {
                 return match_extglob(p[pi], &alternatives, p, next_pi, t, ti, depth);
             }
@@ -1731,7 +1745,13 @@ fn parse_extglob(p: &[char], pi: usize) -> Option<(Vec<Vec<char>>, usize)> {
 }
 
 /// Czy któraś alternatywa extgloba pasuje w całości do t[ti..end].
-fn extglob_alt_matches(alternatives: &[Vec<char>], t: &[char], ti: usize, end: usize, depth: usize) -> bool {
+fn extglob_alt_matches(
+    alternatives: &[Vec<char>],
+    t: &[char],
+    ti: usize,
+    end: usize,
+    depth: usize,
+) -> bool {
     alternatives
         .iter()
         .any(|alt| match_here(alt, 0, &t[ti..end], 0, depth + 1))
@@ -1824,7 +1844,6 @@ fn match_extglob_repeat(
     }
     count >= min && match_here(p, rest_pi, t, ti, depth + 1)
 }
-
 
 /// Klasa znaków `[...]` od pozycji `pi` (znak `[`), z klasami POSIX
 /// `[:alpha:]` itd. Zwraca (czy pasuje, pozycja za `]`).
@@ -1949,7 +1968,10 @@ mod tests {
         assert_eq!(expand(&mut shell, "\"${arr[*]}\""), vec!["a b c "]);
         assert_eq!(expand(&mut shell, "${#arr[@]}"), vec!["3"]);
         assert_eq!(expand(&mut shell, "${#arr[0]}"), vec!["3"]);
-        assert_eq!(expand(&mut shell, "\"pre${arr[@]}post\""), vec!["prea b", "c", "post"]);
+        assert_eq!(
+            expand(&mut shell, "\"pre${arr[@]}post\""),
+            vec!["prea b", "c", "post"]
+        );
         assert_eq!(expand(&mut shell, "\"$@\""), vec!["x y", "z"]);
         assert_eq!(expand(&mut shell, "$#"), vec!["2"]);
         assert_eq!(expand(&mut shell, "\"$1\""), vec!["x y"]);
@@ -1979,7 +2001,10 @@ mod tests {
     #[test]
     fn brace_expansion() {
         let mut shell = Shell::new(false);
-        assert_eq!(expand(&mut shell, "{a,b}{1,2}"), vec!["a1", "a2", "b1", "b2"]);
+        assert_eq!(
+            expand(&mut shell, "{a,b}{1,2}"),
+            vec!["a1", "a2", "b1", "b2"]
+        );
         assert_eq!(expand(&mut shell, "{1..5}"), vec!["1", "2", "3", "4", "5"]);
         assert_eq!(expand(&mut shell, "{5..1..2}"), vec!["5", "3", "1"]);
         assert_eq!(expand(&mut shell, "{a..e..2}"), vec!["a", "c", "e"]);
@@ -2028,9 +2053,12 @@ mod tests {
         let mut shell = Shell::new(false);
         shell.assoc.insert(
             "map".to_string(),
-            [("b".to_string(), "2".to_string()), ("a".to_string(), "1".to_string())]
-                .into_iter()
-                .collect(),
+            [
+                ("b".to_string(), "2".to_string()),
+                ("a".to_string(), "1".to_string()),
+            ]
+            .into_iter()
+            .collect(),
         );
         assert_eq!(expand(&mut shell, "${map[a]}"), vec!["1"]);
         assert_eq!(expand(&mut shell, "${map[@]}"), vec!["1", "2"]);

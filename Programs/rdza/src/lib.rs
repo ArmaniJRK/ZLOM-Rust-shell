@@ -3,14 +3,15 @@
 //! Binarki `rdza` i `cola` korzystają z tych modułów; `cola` jest
 //! samodzielnym programem (`cola <akcja>`), nie podkomendą rdza.
 
-pub mod autopsy;
 pub mod auto_translate;
+pub mod autopsy;
 pub mod cola;
 pub mod descriptor;
 pub mod ffi;
-pub mod module_registry;
 pub mod format;
 pub mod meth;
+pub mod module_registry;
+pub mod mould_core;
 pub mod native;
 pub mod platform;
 pub mod release;

@@ -66,7 +66,7 @@ impl Attr {
     }
 
     /// Sekwencja SGR odtwarzająca atrybuty (od resetu), np. `\x1b[0;1;31m`.
-    pub fn to_sgr(&self) -> String {
+    pub fn to_sgr(self) -> String {
         let mut codes: Vec<String> = vec!["0".to_string()];
         if self.bold {
             codes.push("1".into());
@@ -110,7 +110,10 @@ pub struct Cell {
 
 impl Default for Cell {
     fn default() -> Cell {
-        Cell { ch: ' ', attr: Attr::default() }
+        Cell {
+            ch: ' ',
+            attr: Attr::default(),
+        }
     }
 }
 
@@ -209,7 +212,13 @@ impl Grid {
         if self.scroll_offset > 0 {
             self.scroll_offset = (self.scroll_offset + 1).min(self.scrollback.len());
         }
-        let blank = Cell { ch: ' ', attr: Attr { bg: self.cur.bg, ..Attr::default() } };
+        let blank = Cell {
+            ch: ' ',
+            attr: Attr {
+                bg: self.cur.bg,
+                ..Attr::default()
+            },
+        };
         self.cells.push(vec![blank; self.cols]);
     }
 
@@ -226,7 +235,10 @@ impl Grid {
         if self.cx >= self.cols {
             self.newline();
         }
-        self.cells[self.cy][self.cx] = Cell { ch: c, attr: self.cur };
+        self.cells[self.cy][self.cx] = Cell {
+            ch: c,
+            attr: self.cur,
+        };
         self.cx += 1;
     }
 
@@ -423,10 +435,7 @@ impl Grid {
             .filter(|b| b.is_ascii_digit() || **b == b';' || **b == b':')
             .map(|b| if *b == b':' { ';' } else { *b as char })
             .collect();
-        let nums: Vec<usize> = params
-            .split(';')
-            .map(|p| p.parse().unwrap_or(0))
-            .collect();
+        let nums: Vec<usize> = params.split(';').map(|p| p.parse().unwrap_or(0)).collect();
         let n = nums.first().copied().unwrap_or(0).max(1);
         match final_byte {
             b'A' => self.cy = self.cy.saturating_sub(n),
@@ -443,13 +452,29 @@ impl Grid {
             }
             b'G' => self.cx = n.saturating_sub(1).min(self.cols - 1),
             b'H' | b'f' => {
-                self.cy = nums.first().copied().unwrap_or(1).saturating_sub(1).min(self.rows - 1);
-                self.cx = nums.get(1).copied().unwrap_or(1).saturating_sub(1).min(self.cols - 1);
+                self.cy = nums
+                    .first()
+                    .copied()
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    .min(self.rows - 1);
+                self.cx = nums
+                    .get(1)
+                    .copied()
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    .min(self.cols - 1);
             }
             b'm' => self.apply_sgr(&nums),
             b'J' => {
                 let mode = nums.first().copied().unwrap_or(0);
-                let blank = Cell { ch: ' ', attr: Attr { bg: self.cur.bg, ..Attr::default() } };
+                let blank = Cell {
+                    ch: ' ',
+                    attr: Attr {
+                        bg: self.cur.bg,
+                        ..Attr::default()
+                    },
+                };
                 if mode == 2 {
                     self.cells = vec![vec![blank; self.cols]; self.rows];
                 } else if mode == 3 {
@@ -468,7 +493,13 @@ impl Grid {
             }
             b'K' => {
                 let mode = nums.first().copied().unwrap_or(0);
-                let blank = Cell { ch: ' ', attr: Attr { bg: self.cur.bg, ..Attr::default() } };
+                let blank = Cell {
+                    ch: ' ',
+                    attr: Attr {
+                        bg: self.cur.bg,
+                        ..Attr::default()
+                    },
+                };
                 let (from, to) = match mode {
                     1 => (0, self.cx + 1),
                     2 => (0, self.cols),
@@ -486,7 +517,13 @@ impl Grid {
     pub fn line(&self, y: usize) -> String {
         self.cells
             .get(y)
-            .map(|row| row.iter().map(|c| c.ch).collect::<String>().trim_end().to_string())
+            .map(|row| {
+                row.iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
             .unwrap_or_default()
     }
 
@@ -495,7 +532,13 @@ impl Grid {
     pub fn view_line(&self, y: usize) -> String {
         self.view_rows()
             .get(y)
-            .map(|row| row.iter().map(|c| c.ch).collect::<String>().trim_end().to_string())
+            .map(|row| {
+                row.iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
             .unwrap_or_default()
     }
 }
@@ -644,7 +687,8 @@ mod ffi {
     extern "C" {
         pub fn ioctl(fd: c_int, request: usize, arg: *mut c_void) -> c_int;
         pub fn setsid() -> c_int;
-        pub fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+        #[link_name = "poll"]
+        pub fn poll_ffi(fds: *mut c_void, nfds: u64, timeout: c_int) -> c_int;
     }
     #[repr(C)]
     pub struct PollFd {
@@ -662,7 +706,11 @@ const TIOCSWINSZ: usize = 0x5414;
 fn set_winsize(fd: i32, cols: usize, rows: usize) {
     let winsize = [rows as u16, cols as u16, 0u16, 0u16];
     unsafe {
-        ffi::ioctl(fd, TIOCSWINSZ, winsize.as_ptr() as *mut std::os::raw::c_void);
+        ffi::ioctl(
+            fd,
+            TIOCSWINSZ,
+            winsize.as_ptr() as *mut std::os::raw::c_void,
+        );
     }
 }
 
@@ -702,7 +750,10 @@ fn spawn_pane(cwd: &Path, cols: usize, rows: usize, session: &str) -> Result<Pan
     command
         .current_dir(cwd)
         .env("ZLOM_MUX_SESSION", session)
-        .env("TERM", std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()))
+        .env(
+            "TERM",
+            std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
+        )
         .stdin(Stdio::from(slave.try_clone().map_err(|e| e.to_string())?))
         .stdout(Stdio::from(slave.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(slave));
@@ -851,10 +902,18 @@ fn attach(name: &str) -> i32 {
     let mut stdout = std::io::stdout();
     let result = loop {
         let mut fds = [
-            ffi::PollFd { fd: 0, events: 1, revents: 0 },
-            ffi::PollFd { fd: stream.as_raw_fd(), events: 1, revents: 0 },
+            ffi::PollFd {
+                fd: 0,
+                events: 1,
+                revents: 0,
+            },
+            ffi::PollFd {
+                fd: stream.as_raw_fd(),
+                events: 1,
+                revents: 0,
+            },
         ];
-        let ready = unsafe { ffi::poll(fds.as_mut_ptr(), 2, 200) };
+        let ready = unsafe { ffi::poll_ffi(fds.as_mut_ptr() as *mut std::os::raw::c_void, 2, 200) };
         if ready < 0 {
             break 1;
         }
@@ -900,9 +959,8 @@ fn attach(name: &str) -> i32 {
 
 fn terminal_height() -> Option<usize> {
     let mut winsize = [0u16; 4];
-    let result = unsafe {
-        ffi::ioctl(1, 0x5413, winsize.as_mut_ptr() as *mut std::os::raw::c_void)
-    };
+    let result =
+        unsafe { ffi::ioctl(1, 0x5413, winsize.as_mut_ptr() as *mut std::os::raw::c_void) };
     if result == 0 && winsize[0] > 0 {
         Some(winsize[0] as usize)
     } else {
@@ -1091,7 +1149,12 @@ impl Session {
         let mut out = HashMap::new();
         if let Some(layout) = self.window().and_then(|w| w.layout.as_ref()) {
             layout.rects(
-                Rect { x: 0, y: 0, w: self.cols, h: self.rows.saturating_sub(1) },
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: self.cols,
+                    h: self.rows.saturating_sub(1),
+                },
                 &mut out,
             );
         }
@@ -1101,7 +1164,12 @@ impl Session {
     fn resize_panes(&mut self) {
         // Panele wszystkich okien dostają rozmiar swojego układu,
         // żeby po przełączeniu okna proces miał poprawny winsize.
-        let area = Rect { x: 0, y: 0, w: self.cols, h: self.rows.saturating_sub(1) };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: self.cols,
+            h: self.rows.saturating_sub(1),
+        };
         let mut all = HashMap::new();
         for window in &self.windows {
             if let Some(layout) = &window.layout {
@@ -1208,7 +1276,9 @@ impl Session {
 
     /// Zamknięcie całego bieżącego okna (Ctrl-B &).
     fn close_window(&mut self) {
-        let Some(window) = self.window().cloned() else { return };
+        let Some(window) = self.window().cloned() else {
+            return;
+        };
         for id in window.leaves() {
             if let Some(pane) = self.panes.remove(&id) {
                 crate::sys::kill(pane.child_pid as i32, 1).ok();
@@ -1239,6 +1309,7 @@ impl Session {
         out
     }
 
+    #[allow(clippy::needless_range_loop)] // indeksy prostokatow paneli na siatce ekranu
     fn frame(&self) -> String {
         let rects = self.rects();
         let mut screen = vec![vec![Cell::default(); self.cols]; self.rows];
@@ -1258,23 +1329,34 @@ impl Session {
         }
         // Separatory paneli.
         if rects.len() > 1 {
-            let sep = Attr { dim: true, ..Attr::default() };
+            let sep = Attr {
+                dim: true,
+                ..Attr::default()
+            };
             for rect in rects.values() {
                 if rect.x > 0 {
                     for y in rect.y..(rect.y + rect.h).min(self.rows) {
-                        screen[y][rect.x - 1] = Cell { ch: '│', attr: sep };
+                        screen[y][rect.x - 1] = Cell {
+                            ch: '│', attr: sep
+                        };
                     }
                 }
                 if rect.y > 0 {
                     for x in rect.x..(rect.x + rect.w).min(self.cols) {
-                        screen[rect.y - 1][x] = Cell { ch: '─', attr: sep };
+                        screen[rect.y - 1][x] = Cell {
+                            ch: '─', attr: sep
+                        };
                     }
                 }
             }
         }
         let mut out = String::from("\x1b[H");
         for y in 0..self.rows.saturating_sub(1) {
-            out.push_str(&format!("\x1b[{};1H{}\x1b[K", y + 1, render_row(&screen[y])));
+            out.push_str(&format!(
+                "\x1b[{};1H{}\x1b[K",
+                y + 1,
+                render_row(&screen[y])
+            ));
         }
         let windows: Vec<String> = self
             .windows
@@ -1302,7 +1384,10 @@ impl Session {
             .map(|p| (p.grid.scroll_offset, p.grid.scrollback.len()))
             .unwrap_or((0, 0));
         let status = if let Some(buf) = &self.rename {
-            format!(" nazwa okna: {}_ (Enter=ok, Esc=anuluj) ", String::from_utf8_lossy(buf))
+            format!(
+                " nazwa okna: {}_ (Enter=ok, Esc=anuluj) ",
+                String::from_utf8_lossy(buf)
+            )
         } else if self.copy_mode {
             format!(
                 " mux:{} {} [copy -{}/{}] k/j PgUp/PgDn g/G q=wyjście ",
@@ -1357,19 +1442,27 @@ impl Session {
                 [0x1b] => false,
                 [0x1b, b'['] => false,
                 [0x1b, b'[', b'A'] => {
-                    if let Some(g) = self.active_grid() { g.scroll_view(1); }
+                    if let Some(g) = self.active_grid() {
+                        g.scroll_view(1);
+                    }
                     true
                 }
                 [0x1b, b'[', b'B'] => {
-                    if let Some(g) = self.active_grid() { g.scroll_view(-1); }
+                    if let Some(g) = self.active_grid() {
+                        g.scroll_view(-1);
+                    }
                     true
                 }
                 [0x1b, b'[', b'5', b'~'] => {
-                    if let Some(g) = self.active_grid() { g.scroll_view(page); }
+                    if let Some(g) = self.active_grid() {
+                        g.scroll_view(page);
+                    }
                     true
                 }
                 [0x1b, b'[', b'6', b'~'] => {
-                    if let Some(g) = self.active_grid() { g.scroll_view(-page); }
+                    if let Some(g) = self.active_grid() {
+                        g.scroll_view(-page);
+                    }
                     true
                 }
                 [0x1b, b'[', ..] if esc.len() >= 4 => true,
@@ -1389,25 +1482,39 @@ impl Session {
         match byte {
             b'q' => self.exit_copy(),
             b'k' => {
-                if let Some(g) = self.active_grid() { g.scroll_view(1); }
+                if let Some(g) = self.active_grid() {
+                    g.scroll_view(1);
+                }
             }
             b'j' => {
-                if let Some(g) = self.active_grid() { g.scroll_view(-1); }
+                if let Some(g) = self.active_grid() {
+                    g.scroll_view(-1);
+                }
             }
             0x15 | b'u' => {
-                if let Some(g) = self.active_grid() { g.scroll_view(half); }
+                if let Some(g) = self.active_grid() {
+                    g.scroll_view(half);
+                }
             }
             0x04 | b'd' | b' ' => {
-                if let Some(g) = self.active_grid() { g.scroll_view(-half); }
+                if let Some(g) = self.active_grid() {
+                    g.scroll_view(-half);
+                }
             }
             b'b' => {
-                if let Some(g) = self.active_grid() { g.scroll_view(page); }
+                if let Some(g) = self.active_grid() {
+                    g.scroll_view(page);
+                }
             }
             b'g' => {
-                if let Some(g) = self.active_grid() { g.scroll_to_top(); }
+                if let Some(g) = self.active_grid() {
+                    g.scroll_to_top();
+                }
             }
             b'G' => {
-                if let Some(g) = self.active_grid() { g.scroll_to_bottom(); }
+                if let Some(g) = self.active_grid() {
+                    g.scroll_to_bottom();
+                }
             }
             _ => {}
         }
@@ -1603,7 +1710,11 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
         // Zbuduj listę fd do poll: listener, klient, panele.
         let pane_ids: Vec<usize> = session.panes.keys().copied().collect();
         let mut fds: Vec<ffi::PollFd> = Vec::new();
-        fds.push(ffi::PollFd { fd: listener.as_raw_fd(), events: 1, revents: 0 });
+        fds.push(ffi::PollFd {
+            fd: listener.as_raw_fd(),
+            events: 1,
+            revents: 0,
+        });
         fds.push(ffi::PollFd {
             fd: client.as_ref().map(|c| c.as_raw_fd()).unwrap_or(-1),
             events: 1,
@@ -1616,7 +1727,13 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
                 revents: 0,
             });
         }
-        let ready = unsafe { ffi::poll(fds.as_mut_ptr(), fds.len(), 100) };
+        let ready = unsafe {
+            ffi::poll_ffi(
+                fds.as_mut_ptr() as *mut std::os::raw::c_void,
+                fds.len() as u64,
+                100,
+            )
+        };
         if ready < 0 {
             break;
         }
@@ -1674,14 +1791,17 @@ pub fn run_daemon(name: &str, cwd: &Path) -> i32 {
                 if client_buf[i] == 0 {
                     // \0RESIZE cols rows\n
                     if let Some(end) = client_buf[i..].iter().position(|b| *b == b'\n') {
-                        let text =
-                            String::from_utf8_lossy(&client_buf[i + 1..i + end]).to_string();
+                        let text = String::from_utf8_lossy(&client_buf[i + 1..i + end]).to_string();
                         let parts: Vec<&str> = text.split_whitespace().collect();
                         if parts.first() == Some(&"RESIZE") {
-                            session.cols =
-                                parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(session.cols);
-                            session.rows =
-                                parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(session.rows);
+                            session.cols = parts
+                                .get(1)
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(session.cols);
+                            session.rows = parts
+                                .get(2)
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(session.rows);
                             session.resize_panes();
                         }
                         i += end + 1;
@@ -1761,7 +1881,15 @@ mod tests {
         assert!(layout.split(0, 1, true));
         assert!(layout.split(1, 2, false));
         let mut rects = HashMap::new();
-        layout.rects(Rect { x: 0, y: 0, w: 81, h: 23 }, &mut rects);
+        layout.rects(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 81,
+                h: 23,
+            },
+            &mut rects,
+        );
         assert_eq!(rects[&0].w, 40);
         assert_eq!(rects[&1].x, 41);
         assert_eq!(rects[&2].y, 12);
@@ -1847,8 +1975,16 @@ mod tests {
             name: "test".into(),
             panes,
             windows: vec![
-                Window { name: "jeden".into(), layout: Some(Layout::Leaf(0)), active: 0 },
-                Window { name: "dwa".into(), layout: Some(Layout::Leaf(1)), active: 1 },
+                Window {
+                    name: "jeden".into(),
+                    layout: Some(Layout::Leaf(0)),
+                    active: 0,
+                },
+                Window {
+                    name: "dwa".into(),
+                    layout: Some(Layout::Leaf(1)),
+                    active: 1,
+                },
             ],
             active_window: 0,
             last_window: 0,

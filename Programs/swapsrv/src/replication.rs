@@ -84,8 +84,7 @@ pub fn local_manifest(root: &Path) -> Vec<ManifestEntry> {
 fn esc(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('\n', " ")
-        .replace('\r', " ")
+        .replace(['\n', '\r'], " ")
 }
 
 /// Manifest jako tekst .rdza (format endpointu i zapisu na dysk).
@@ -107,9 +106,9 @@ pub fn parse_manifest(text: &str) -> Result<Vec<ManifestEntry>, String> {
     let mut out = Vec::new();
     for b in doc.blocks_named("artifact") {
         let size = match b.get("size") {
-            Some(crate::format::Value::Number(n)) => {
-                n.parse::<u64>().map_err(|_| "manifest: zły size".to_string())?
-            }
+            Some(crate::format::Value::Number(n)) => n
+                .parse::<u64>()
+                .map_err(|_| "manifest: zły size".to_string())?,
             _ => 0,
         };
         let entry = ManifestEntry {
@@ -178,7 +177,10 @@ impl SyncReport {
         let mut s = format!(
             "{}pobrano {}, wysłano {}, pominięto {} (identyczne), {} B",
             if self.dry_run { "dry-run: " } else { "" },
-            self.downloaded, self.uploaded, self.skipped, self.bytes
+            self.downloaded,
+            self.uploaded,
+            self.skipped,
+            self.bytes
         );
         for c in &self.conflicts {
             s.push_str(&format!("\nkonflikt (inna zawartość, użyj --force): {c}"));
@@ -207,7 +209,11 @@ fn local_path(root: &Path, e: &ManifestEntry) -> PathBuf {
 }
 
 fn existing_sha(path: &Path) -> Option<String> {
-    if path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+    if path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
         return None;
     }
     fs::read(path).ok().map(|d| sha256::sha256_hex(&d))
@@ -223,11 +229,19 @@ fn store_local(root: &Path, e: &ManifestEntry, data: &[u8]) -> Result<(), String
         }
     }
     let target = dir.join(&e.file);
-    if target.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+    if target
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
         return Err(format!("{}: symlink odrzucony", e.label()));
     }
     fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-    let tmp = dir.join(format!(".replication-{}-{}", std::process::id(), &e.sha256[..12]));
+    let tmp = dir.join(format!(
+        ".replication-{}-{}",
+        std::process::id(),
+        &e.sha256[..12]
+    ));
     fs::write(&tmp, data).map_err(|err| err.to_string())?;
     fs::rename(&tmp, &target).map_err(|err| {
         let _ = fs::remove_file(&tmp);
@@ -262,7 +276,10 @@ pub fn replicate_pull(
     opts: &SyncOptions,
 ) -> Result<SyncReport, String> {
     let remote = fetch_manifest(server, token)?;
-    let mut report = SyncReport { dry_run: opts.dry_run, ..SyncReport::default() };
+    let mut report = SyncReport {
+        dry_run: opts.dry_run,
+        ..SyncReport::default()
+    };
     for e in remote.iter().filter(|e| wanted(opts, &e.name)) {
         let path = local_path(root, e);
         match existing_sha(&path) {
@@ -289,7 +306,9 @@ pub fn replicate_pull(
                 if actual != e.sha256 || !header_ok || r.body.len() as u64 != e.size {
                     report.failed.push(format!(
                         "{}: checksum niezgodny (manifest {}, pobrano {})",
-                        e.label(), e.sha256, actual
+                        e.label(),
+                        e.sha256,
+                        actual
                     ));
                     continue;
                 }
@@ -309,7 +328,9 @@ pub fn replicate_pull(
             }
             Ok(r) => report.failed.push(format!(
                 "{}: HTTP {}: {}",
-                e.label(), r.status, String::from_utf8_lossy(&r.body).trim()
+                e.label(),
+                r.status,
+                String::from_utf8_lossy(&r.body).trim()
             )),
             Err(err) => report.failed.push(format!("{}: {err}", e.label())),
         }
@@ -329,8 +350,14 @@ pub fn replicate_push(
     let remote = fetch_manifest(server, token)?;
     let remote_map: HashMap<(String, String, String), &ManifestEntry> =
         remote.iter().map(|e| (e.key(), e)).collect();
-    let mut report = SyncReport { dry_run: opts.dry_run, ..SyncReport::default() };
-    for e in local_manifest(root).iter().filter(|e| wanted(opts, &e.name)) {
+    let mut report = SyncReport {
+        dry_run: opts.dry_run,
+        ..SyncReport::default()
+    };
+    for e in local_manifest(root)
+        .iter()
+        .filter(|e| wanted(opts, &e.name))
+    {
         match remote_map.get(&e.key()) {
             Some(r) if r.sha256 == e.sha256 => {
                 report.skipped += 1;
@@ -355,7 +382,10 @@ pub fn replicate_push(
             }
         };
         if sha256::sha256_hex(&data) != e.sha256 {
-            report.failed.push(format!("{}: lokalny checksum zmienił się w trakcie", e.label()));
+            report.failed.push(format!(
+                "{}: lokalny checksum zmienił się w trakcie",
+                e.label()
+            ));
             continue;
         }
         let mut headers = vec![
@@ -395,7 +425,9 @@ pub fn replicate_push(
             }
             Ok(r) => report.failed.push(format!(
                 "{}: HTTP {}: {}",
-                e.label(), r.status, String::from_utf8_lossy(&r.body).trim()
+                e.label(),
+                r.status,
+                String::from_utf8_lossy(&r.body).trim()
             )),
             Err(err) => report.failed.push(format!("{}: {err}", e.label())),
         }

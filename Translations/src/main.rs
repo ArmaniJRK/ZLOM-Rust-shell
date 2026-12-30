@@ -45,7 +45,11 @@ fn main() -> ExitCode {
     let mut only_positional = false;
     let mut i = 0;
     while i < args.len() {
-        let arg = if only_positional { None } else { args[i].to_str() };
+        let arg = if only_positional {
+            None
+        } else {
+            args[i].to_str()
+        };
         match arg {
             Some("--help" | "-h") => return write_stdout(&help()),
             Some("--version" | "-V") => {
@@ -60,7 +64,11 @@ fn main() -> ExitCode {
             }
             Some("--from" | "-f") => {
                 i += 1;
-                match args.get(i).and_then(|s| s.to_str()).and_then(Language::from_name) {
+                match args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .and_then(Language::from_name)
+                {
                     Some(lang) => from = Some(lang),
                     None => {
                         err_line(&format!(
@@ -73,7 +81,11 @@ fn main() -> ExitCode {
             }
             Some("--to" | "-t") => {
                 i += 1;
-                match args.get(i).and_then(|s| s.to_str()).and_then(Language::from_name) {
+                match args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .and_then(Language::from_name)
+                {
                     Some(lang) => to = Some(lang),
                     None => {
                         err_line(&format!(
@@ -103,7 +115,9 @@ fn main() -> ExitCode {
                 seen_input = true;
             }
             _ if !only_positional
-                && args[i].to_str().is_some_and(|s| s.len() > 1 && s.starts_with('-')) =>
+                && args[i]
+                    .to_str()
+                    .is_some_and(|s| s.len() > 1 && s.starts_with('-')) =>
             {
                 err_line(&format!(
                     "translate: nieznana opcja {} (zobacz --help)",
@@ -155,7 +169,10 @@ fn main() -> ExitCode {
             Some(path) => match write_output(&path, &result) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    err_line(&format!("translate: nie mogę zapisać {}: {e}", path.display()));
+                    err_line(&format!(
+                        "translate: nie mogę zapisać {}: {e}",
+                        path.display()
+                    ));
                     ExitCode::FAILURE
                 }
             },

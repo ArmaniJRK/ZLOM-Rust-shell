@@ -139,9 +139,11 @@ pub fn validate_repo_url(url: &str) -> Result<(), String> {
     };
     let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
     let onion = host.ends_with(".onion");
-    if clean && !has_userinfo && url.starts_with("https://") && !host.is_empty() {
-        Ok(())
-    } else if clean && !has_userinfo && url.starts_with("http://") && (onion || loopback) {
+    if clean
+        && !has_userinfo
+        && ((url.starts_with("https://") && !host.is_empty())
+            || (url.starts_with("http://") && (onion || loopback)))
+    {
         Ok(())
     } else {
         Err(format!(
@@ -174,8 +176,9 @@ fn repo_from_block(block: &Block) -> Result<Repository, String> {
         _ => 500,
     };
     let transport = match block.get_str("transport") {
-        Some(text) => RepoTransport::parse(text)
-            .map_err(|e| format!("repository '{name}': {e}"))?,
+        Some(text) => {
+            RepoTransport::parse(text).map_err(|e| format!("repository '{name}': {e}"))?
+        }
         None => RepoTransport::Auto,
     };
     Ok(Repository {
@@ -242,13 +245,16 @@ pub fn repositories_from_config(config: &Document) -> Result<Vec<Repository>, St
 }
 
 pub fn sort_repositories(repos: &mut [Repository]) {
-    repos.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.name.cmp(&b.name)));
+    repos.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 /// Aktywne repozytoria w kolejności fallbacku (priorytet malejąco).
 pub fn active_repositories(repos: &[Repository]) -> Vec<Repository> {
-    let mut active: Vec<Repository> =
-        repos.iter().filter(|r| r.is_active()).cloned().collect();
+    let mut active: Vec<Repository> = repos.iter().filter(|r| r.is_active()).cloned().collect();
     sort_repositories(&mut active);
     active
 }

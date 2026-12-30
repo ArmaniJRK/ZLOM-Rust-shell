@@ -411,3 +411,15 @@ program. `zlom --platform` shows the detected platform,
 `cola build --target android-arm64` maps the name to a triple,
 an RDZA package declares `platforms = [...]` in `rdza.rdza`,
 a SWAPSRV module the `platform` field in `module.rdza`.
+
+
+## Two cores: Rust and MOULD
+
+Every application has a Rust core and, beside it, a MOULD core
+(`src/mould_core.rs`): embedded MOULD parser/compiler, `mould`
+shapes, capabilities, running `.mould`. Integration points:
+ZLOM builtin `mould check|info|emit|run`, RDZA/COLA command
+`rdza mould ...` and `language = "mould"` packages, SWAPSRV
+command `swapsrv mould ...` (validating .mould modules before
+publishing), Translations MOULD frontend/backend and 14
+language-to-language programs with MOULD (56 total).

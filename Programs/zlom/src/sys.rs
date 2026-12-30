@@ -54,7 +54,8 @@ mod ffi {
         pub fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
         pub fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
         pub fn ioctl(fd: c_int, request: usize, arg: *mut c_void) -> c_int;
-        pub fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+        #[link_name = "poll"]
+        pub fn poll_ffi(fds: *mut c_void, nfds: u64, timeout: c_int) -> c_int;
         pub fn time(t: *mut i64) -> i64;
         pub fn localtime_r(timep: *const i64, result: *mut u8) -> *mut u8;
     }
@@ -240,13 +241,8 @@ pub fn read_chunk(fd: i32, buf: &mut [u8]) -> usize {
     #[cfg(unix)]
     {
         loop {
-            let n = unsafe {
-                ffi::read(
-                    fd,
-                    buf.as_mut_ptr() as *mut std::os::raw::c_void,
-                    buf.len(),
-                )
-            };
+            let n =
+                unsafe { ffi::read(fd, buf.as_mut_ptr() as *mut std::os::raw::c_void, buf.len()) };
             if n > 0 {
                 return n as usize;
             }
@@ -339,7 +335,7 @@ extern "C" fn on_sigint(_sig: i32) {
 pub fn install_sigint_trap() {
     #[cfg(unix)]
     unsafe {
-        ffi::signal(SIGINT, on_sigint as usize);
+        ffi::signal(SIGINT, on_sigint as *const () as usize);
     }
 }
 
@@ -395,7 +391,12 @@ impl TermiosGuard {
             }
             let mut raw = AlignedBuf(original.0);
             let read_flag = |buf: &[u8; 128], offset: usize| -> u32 {
-                u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+                u32::from_ne_bytes([
+                    buf[offset],
+                    buf[offset + 1],
+                    buf[offset + 2],
+                    buf[offset + 3],
+                ])
             };
             let write_flag = |buf: &mut [u8; 128], offset: usize, value: u32| {
                 buf[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
@@ -452,7 +453,7 @@ extern "C" fn on_sigterm(_sig: i32) {
 pub fn install_sigterm_trap() {
     #[cfg(unix)]
     unsafe {
-        ffi::signal(SIGTERM, on_sigterm as usize);
+        ffi::signal(SIGTERM, on_sigterm as *const () as usize);
     }
 }
 
@@ -572,7 +573,14 @@ pub fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
             events: POLLIN,
             revents: 0,
         };
-        unsafe { ffi::poll(&mut pfd, 1, timeout_ms) > 0 && pfd.revents & POLLIN != 0 }
+        unsafe {
+            ffi::poll_ffi(
+                &mut pfd as *mut ffi::PollFd as *mut std::os::raw::c_void,
+                1,
+                timeout_ms,
+            ) > 0
+                && pfd.revents & POLLIN != 0
+        }
     }
     #[cfg(not(unix))]
     {

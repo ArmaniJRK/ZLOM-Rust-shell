@@ -1,5 +1,5 @@
 //! Translations — dwukierunkowe tłumacze kodu między Rustem, Pythonem,
-//! Kotlinem, JavaScriptem (Node.js), C, C++ i Ruby.
+//! Kotlinem, JavaScriptem (Node.js), C, C++, Ruby i MOULD.
 //!
 //! Architektura: wspólna reprezentacja pośrednia (IR) obsługiwanego
 //! podzbioru języków. Każdy język ma frontend (źródło -> IR) i backend
@@ -20,6 +20,7 @@ mod brace;
 mod emit;
 mod ir;
 mod lexer;
+pub(crate) mod mould;
 mod parser;
 mod python;
 mod ruby;
@@ -50,10 +51,11 @@ pub enum Language {
     C,
     Cpp,
     Ruby,
+    Mould,
 }
 
 impl Language {
-    pub fn all() -> [Language; 7] {
+    pub fn all() -> [Language; 8] {
         [
             Language::Rust,
             Language::Python,
@@ -62,6 +64,7 @@ impl Language {
             Language::C,
             Language::Cpp,
             Language::Ruby,
+            Language::Mould,
         ]
     }
 
@@ -74,6 +77,7 @@ impl Language {
             Language::C => "c",
             Language::Cpp => "cpp",
             Language::Ruby => "ruby",
+            Language::Mould => "mould",
         }
     }
 
@@ -86,6 +90,7 @@ impl Language {
             Language::C => "c",
             Language::Cpp => "cpp",
             Language::Ruby => "rb",
+            Language::Mould => "mould",
         }
     }
 
@@ -98,6 +103,7 @@ impl Language {
             "c" => Language::C,
             "cpp" | "c++" | "cxx" | "cc" => Language::Cpp,
             "ruby" | "rb" => Language::Ruby,
+            "mould" => Language::Mould,
             _ => return None,
         })
     }
@@ -124,16 +130,36 @@ pub struct Error {
 
 impl Error {
     pub fn at(line: usize, message: &str) -> Self {
-        Error { line: Some(line), col: None, construct: None, message: message.to_string() }
+        Error {
+            line: Some(line),
+            col: None,
+            construct: None,
+            message: message.to_string(),
+        }
     }
     pub fn at_col(line: usize, col: usize, message: &str) -> Self {
-        Error { line: Some(line), col: Some(col), construct: None, message: message.to_string() }
+        Error {
+            line: Some(line),
+            col: Some(col),
+            construct: None,
+            message: message.to_string(),
+        }
     }
     pub fn construct(line: usize, col: usize, construct: &str, message: &str) -> Self {
-        Error { line: Some(line), col: Some(col), construct: Some(construct.to_string()), message: message.to_string() }
+        Error {
+            line: Some(line),
+            col: Some(col),
+            construct: Some(construct.to_string()),
+            message: message.to_string(),
+        }
     }
     pub fn msg(message: &str) -> Self {
-        Error { line: None, col: None, construct: None, message: message.to_string() }
+        Error {
+            line: None,
+            col: None,
+            construct: None,
+            message: message.to_string(),
+        }
     }
 }
 
@@ -160,12 +186,16 @@ pub fn parse(source: &str, from: Language) -> Result<Program, Error> {
     match from {
         Language::Python => python::parse(source),
         Language::Ruby => ruby::parse(source),
+        Language::Mould => mould::parse_program(source),
         lang => brace::parse(source, lang),
     }
 }
 
 /// Generuje kod w języku docelowym z reprezentacji pośredniej.
 pub fn generate(program: &Program, to: Language) -> Result<String, Error> {
+    if to == Language::Mould {
+        return mould::emit_mould(program);
+    }
     emit::emit(program, to)
 }
 
@@ -250,17 +280,11 @@ mod tests {
 
     #[test]
     fn unsupported_construct_is_clear_error() {
-        let err = translate("import os\nprint(1)\n", Language::Python, Language::Rust)
-            .unwrap_err();
+        let err = translate("import os\nprint(1)\n", Language::Python, Language::Rust).unwrap_err();
         assert!(err.to_string().contains("import"), "{err}");
         assert!(err.line.is_some());
         // klasa podstawowa jest obsługiwana od 0.4.0
-        let out = translate(
-            "class Foo:\n    pass\n",
-            Language::Python,
-            Language::Rust,
-        )
-        .unwrap();
+        let out = translate("class Foo:\n    pass\n", Language::Python, Language::Rust).unwrap();
         assert!(out.contains("struct Foo"), "{out}");
     }
 

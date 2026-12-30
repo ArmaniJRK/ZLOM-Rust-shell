@@ -223,7 +223,7 @@ pub fn tr_lang<'a>(lang: &str, key: &'a str) -> &'a str {
 /// Look up `key` in the environment-selected language.
 /// Unknown keys return the key itself.
 #[allow(dead_code)]
-pub fn tr<'a>(key: &'a str) -> &'a str {
+pub fn tr(key: &str) -> &str {
     tr_lang(language(), key)
 }
 
@@ -254,6 +254,16 @@ pub fn trf_lang(lang: &str, key: &str, args: &[&str]) -> String {
 /// (same rules as [`trf_lang`]).
 pub fn trf(key: &str, args: &[&str]) -> String {
     trf_lang(language(), key, args)
+}
+
+/// Język z zmiennych powłoki (ZLOM_LANG/LANG mogą być nieeksportowane).
+pub fn shell_lang(shell: &crate::shell::Shell) -> &'static str {
+    language_from(shell.get_var("ZLOM_LANG"), shell.get_var("LANG"))
+}
+
+/// Komunikat z katalogu w języku powłoki, z placeholderami.
+pub fn tr_shell(shell: &crate::shell::Shell, key: &str, args: &[&str]) -> String {
+    trf_lang(shell_lang(shell), key, args)
 }
 
 #[cfg(test)]
@@ -311,9 +321,15 @@ mod tests {
             "zlom {} — a bash/sh-style shell, entirely in Rust"
         );
         // Locale spellings and the empty/C default work as `lang` too.
-        assert_eq!(tr_lang("pl_PL.UTF-8", "history_empty"), "zlom: historia jest pusta");
+        assert_eq!(
+            tr_lang("pl_PL.UTF-8", "history_empty"),
+            "zlom: historia jest pusta"
+        );
         assert_eq!(tr_lang("", "history_empty"), "zlom: historia jest pusta");
-        assert_eq!(tr_lang("de_DE.UTF-8", "history_empty"), "zlom: history is empty");
+        assert_eq!(
+            tr_lang("de_DE.UTF-8", "history_empty"),
+            "zlom: history is empty"
+        );
     }
 
     #[test]
@@ -342,10 +358,7 @@ mod tests {
             "zlom: syntax error: {}"
         );
         // Missing arg leaves a visible {}; extra args are ignored.
-        assert_eq!(
-            trf_lang("en", "job_done", &["1"]),
-            "[1] Done ({}) {}"
-        );
+        assert_eq!(trf_lang("en", "job_done", &["1"]), "[1] Done ({}) {}");
         assert_eq!(
             trf_lang("en", "history_empty", &["ignored"]),
             "zlom: history is empty"
@@ -378,14 +391,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Język z zmiennych powłoki (ZLOM_LANG/LANG mogą być nieeksportowane).
-pub fn shell_lang(shell: &crate::shell::Shell) -> &'static str {
-    language_from(shell.get_var("ZLOM_LANG"), shell.get_var("LANG"))
-}
-
-/// Komunikat z katalogu w języku powłoki, z placeholderami.
-pub fn tr_shell(shell: &crate::shell::Shell, key: &str, args: &[&str]) -> String {
-    trf_lang(shell_lang(shell), key, args)
 }

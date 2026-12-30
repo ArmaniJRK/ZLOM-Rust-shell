@@ -1,0 +1,21 @@
+class Licznik {
+    wartosc: int;
+    fn new[start: int] {
+        self.wartosc = start;
+    }
+    fn zwieksz[] {
+        self.wartosc += 1;
+    }
+    fn pokaz[] -> int {
+        return self.wartosc;
+    }
+}
+
+fn main[] {
+    let l = Licznik[41];
+    l.zwieksz[];
+    print[l.pokaz[]];
+    let dane = {"klucz": 42};
+    print[dane["klucz"]];
+    print["mould".upper[]];
+}

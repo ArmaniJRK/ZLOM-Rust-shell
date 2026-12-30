@@ -19,6 +19,10 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 - `Programs/rdza` — RDZA 0.7.0, menedżer pakietów jak apt/pkg,
   archiwa .deb/.tar.*/.zip/.rpm/.apk i inne, autopsy i meth
   (analiza metadata), program COLA w miejscu cargo/make.
+- `Programs/mould` — MOULD 0.1.0, język programowania środowiska:
+  pliki `.mould`, kompilator `mouldc` do Rusta przez IR Translations,
+  kształty `mould` formowane w structy/klasy, capability deklarowane
+  w kodzie, manifest `.rdza` w źródle
 - `Programs/swapsrv` — SWAPSRV, dwukierunkowy serwer modułów
   (put/get), nikto-audyt i burp proxy-audyt własnego serwera.
 - `SECURITY.md` — audyt bezpieczeństwa wszystkich programów
@@ -427,3 +431,15 @@ programie. `zlom --platform` pokazuje wykrytą platformę,
 `cola build --target android-arm64` mapuje nazwę na triple,
 pakiet RDZA deklaruje `platforms = [...]` w `rdza.rdza`,
 moduł SWAPSRV pole `platform` w `module.rdza`.
+
+
+## Dwa rdzenie: Rust i MOULD
+
+Każda aplikacja ma rdzeń Rust i obok niego rdzeń MOULD
+(`src/mould_core.rs`): osadzony parser/kompilator MOULD, kształty
+`mould`, capability, uruchamianie `.mould`. Punkty integracji:
+ZLOM builtin `mould check|info|emit|run`, RDZA/COLA komenda
+`rdza mould ...` i pakiety `language = "mould"`, SWAPSRV komenda
+`swapsrv mould ...` (walidacja modułów .mould przed publikacją),
+Translations frontend/backend MOULD i 14 programów język2język
+z MOULD (razem 56).

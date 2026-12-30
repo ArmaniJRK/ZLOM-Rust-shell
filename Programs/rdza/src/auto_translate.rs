@@ -52,9 +52,13 @@ pub fn language_from_shebang(content: &str) -> Option<Language> {
     let rest = first.strip_prefix("#!")?.trim();
     let mut parts = rest.split_whitespace();
     let program = parts.next()?;
-    let base = Path::new(program).file_name()?.to_str()?.to_ascii_lowercase();
+    let base = Path::new(program)
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
     let interp = if base == "env" {
-        parts.find(|part| !part.starts_with('-') && !part.contains('='))?
+        parts
+            .find(|part| !part.starts_with('-') && !part.contains('='))?
             .to_ascii_lowercase()
     } else {
         base
@@ -118,6 +122,64 @@ pub fn needs_translation(manifest_language: &str, entrypoint: Option<&Path>) -> 
     }
 }
 
+/// Czy pakiet/entrypoint jest w języku MOULD (.mould).
+pub fn is_mould(manifest_language: &str, entrypoint: Option<&Path>) -> bool {
+    !disabled()
+        && (manifest_language.eq_ignore_ascii_case("mould")
+            || entrypoint
+                .and_then(|p| p.extension())
+                .and_then(|e| e.to_str())
+                == Some("mould"))
+}
+
+/// Kompiluje entrypoint MOULD przez mould (IR -> Rust -> rustc).
+pub fn translate_and_build_mould(
+    package_dir: &Path,
+    entrypoint: &Path,
+    bin_name: &str,
+) -> Result<PathBuf, String> {
+    let source = fs::read_to_string(entrypoint)
+        .map_err(|e| format!("cannot read {}: {e}", entrypoint.display()))?;
+    eprintln!("rdza: pakiet MOULD, kompiluję mouldc -> Rust");
+    let rust =
+        mould::compile_to_rust(&source).map_err(|e| format!("mould compilation failed: {e}"))?;
+    let translated_dir = package_dir.join("translated");
+    fs::create_dir_all(&translated_dir).map_err(|e| e.to_string())?;
+    let rs_path = translated_dir.join("main.rs");
+    fs::write(&rs_path, rust).map_err(|e| e.to_string())?;
+    let binary = translated_binary(package_dir, bin_name);
+    if let Some(parent) = binary.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let spec = crate::sandbox::SandboxSpec::new(
+        mode,
+        package_dir,
+        Some(std::time::Duration::from_secs(300)),
+    );
+    let args: Vec<String> = vec![
+        "--edition=2021".into(),
+        "-O".into(),
+        rs_path.to_string_lossy().into_owned(),
+        "-o".into(),
+        binary.to_string_lossy().into_owned(),
+    ];
+    let status = crate::sandbox::run(
+        &spec,
+        Path::new("rustc"),
+        &args,
+        package_dir,
+        &[],
+        "rustc (mould)",
+    )
+    .map_err(|e| format!("cannot start rustc (needed for mould): {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_file(&binary);
+        return Err("rustc failed compiling MOULD program".into());
+    }
+    Ok(binary)
+}
+
 pub fn translated_binary(package_dir: &Path, bin_name: &str) -> PathBuf {
     package_dir.join("target").join("release").join(bin_name)
 }
@@ -149,7 +211,7 @@ pub fn translate_and_build(
     );
     let source = source
         .strip_prefix("#!")
-        .map(|rest| rest.splitn(2, '\n').nth(1).unwrap_or(""))
+        .map(|rest| rest.split_once('\n').map(|x| x.1).unwrap_or(""))
         .unwrap_or(&source);
     let rust = translations::translate(source, from, Language::Rust)
         .map_err(|e| format!("auto-translation {} -> rust failed: {e}", from.name()))?;
@@ -204,6 +266,7 @@ fn short_name(lang: Language) -> &'static str {
         Language::Cpp => "cpp",
         Language::Ruby => "ruby",
         Language::Rust => "rust",
+        Language::Mould => "mould",
     }
 }
 
@@ -221,15 +284,13 @@ pub fn translate_command(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let name = args.get(i).ok_or("usage: rdza translate --from <LANG>")?;
                 from = Some(
-                    language_from_name(name)
-                        .ok_or_else(|| format!("unknown language: {name}"))?,
+                    language_from_name(name).ok_or_else(|| format!("unknown language: {name}"))?,
                 );
             }
             "--to" => {
                 i += 1;
                 let name = args.get(i).ok_or("usage: rdza translate --to <LANG>")?;
-                to = language_from_name(name)
-                    .ok_or_else(|| format!("unknown language: {name}"))?;
+                to = language_from_name(name).ok_or_else(|| format!("unknown language: {name}"))?;
             }
             "-o" | "--output" => {
                 i += 1;
@@ -303,11 +364,26 @@ mod tests {
 
     #[test]
     fn shebang_detection_all_languages() {
-        assert_eq!(language_from_shebang("#!/usr/bin/env python3\n"), Some(Language::Python));
-        assert_eq!(language_from_shebang("#!/usr/bin/env ruby\n"), Some(Language::Ruby));
-        assert_eq!(language_from_shebang("#!/usr/bin/env node\n"), Some(Language::JavaScript));
-        assert_eq!(language_from_shebang("#!/usr/bin/env kotlin\n"), Some(Language::Kotlin));
-        assert_eq!(language_from_shebang("#!/usr/bin/tcc -run\n"), Some(Language::C));
+        assert_eq!(
+            language_from_shebang("#!/usr/bin/env python3\n"),
+            Some(Language::Python)
+        );
+        assert_eq!(
+            language_from_shebang("#!/usr/bin/env ruby\n"),
+            Some(Language::Ruby)
+        );
+        assert_eq!(
+            language_from_shebang("#!/usr/bin/env node\n"),
+            Some(Language::JavaScript)
+        );
+        assert_eq!(
+            language_from_shebang("#!/usr/bin/env kotlin\n"),
+            Some(Language::Kotlin)
+        );
+        assert_eq!(
+            language_from_shebang("#!/usr/bin/tcc -run\n"),
+            Some(Language::C)
+        );
         assert_eq!(language_from_shebang("print(1)\n"), None);
         // Rozszerzenia wszystkich sześciu języków.
         for (file, lang) in [
@@ -327,12 +403,9 @@ mod tests {
 
     #[test]
     fn translates_python_source() {
-        let rust = translations::translate(
-            "x = 40 + 2\nprint(x)\n",
-            Language::Python,
-            Language::Rust,
-        )
-        .unwrap();
+        let rust =
+            translations::translate("x = 40 + 2\nprint(x)\n", Language::Python, Language::Rust)
+                .unwrap();
         assert!(rust.contains("println!"));
     }
 }

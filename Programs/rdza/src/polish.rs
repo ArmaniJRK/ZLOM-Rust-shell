@@ -27,14 +27,14 @@ use crate::{
     append_history, cached_index, confirm, download, ensure_private_dir, fetch_index, installed,
     load_config, load_status, package_dir, read_manifest, remove_transaction, resolve_plan, root,
     save_config, save_status, sha256, spec_parse, status_path, sync_status, temp_dir,
-    unpack_archive, valid_name, validate_archive, validate_registry_package,
-    write_private_atomic, AptOpts, RegistryIndex, RegistryPackage, StatusEntry,
+    unpack_archive, valid_name, validate_archive, validate_registry_package, write_private_atomic,
+    AptOpts, RegistryIndex, RegistryPackage, StatusEntry,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::fs;
 
 // === PURE-BEGIN ===
 // Pure, dependency-free logic (std only, plus the crate `sha256` helper).
@@ -82,8 +82,7 @@ pub fn required_by(nodes: &[PkgNode], target: &str) -> Vec<String> {
             continue;
         }
         let hit = node.depends.iter().any(|dep| {
-            dep == target
-                || provider_of(nodes, dep).map(|p| p.name.as_str()) == Some(target)
+            dep == target || provider_of(nodes, dep).map(|p| p.name.as_str()) == Some(target)
         });
         if hit {
             out.push(node.name.clone());
@@ -357,6 +356,7 @@ pub fn parse_snapshot_meta(text: &str) -> Result<SnapshotMeta, String> {
 
 /// Diff two installed sets (`name@version`): (to_install, to_remove,
 /// version_changes as (name, from, to)).
+#[allow(clippy::type_complexity)]
 pub fn snapshot_diff(
     current: &BTreeSet<String>,
     target: &BTreeSet<String>,
@@ -367,8 +367,7 @@ pub fn snapshot_diff(
             None => (id.to_string(), String::new()),
         }
     };
-    let current_map: BTreeMap<String, String> =
-        current.iter().map(|id| split(id)).collect();
+    let current_map: BTreeMap<String, String> = current.iter().map(|id| split(id)).collect();
     let target_map: BTreeMap<String, String> = target.iter().map(|id| split(id)).collect();
     let mut install = Vec::new();
     let mut changes = Vec::new();
@@ -405,10 +404,7 @@ pub fn bundle_manifest_text(entries: &[BundleEntry], created: u64) -> String {
         "# RDZA offline bundle manifest; verify SHA-256 before installing.\n{}",
         flat_block_text(
             "bundle",
-            &[
-                ("created", &created.to_string()),
-                ("rdza", "0.5.0"),
-            ],
+            &[("created", &created.to_string()), ("rdza", "0.5.0"),],
             &[],
             &[],
         )
@@ -471,8 +467,8 @@ pub fn parse_bundle_manifest(text: &str) -> Result<Vec<BundleEntry>, String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-+.".contains(&b))
             && !entry.version.contains("..");
-        let sha_ok = entry.sha256.len() == 64
-            && entry.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        let sha_ok =
+            entry.sha256.len() == 64 && entry.sha256.bytes().all(|b| b.is_ascii_hexdigit());
         if !file_ok || !name_ok || !version_ok || !sha_ok {
             return Err(format!(
                 "bundle manifest: invalid package entry '{}' '{}' file '{}'",
@@ -496,12 +492,10 @@ pub fn verify_bundle_entries(
     for entry in entries {
         match hashes.get(&entry.file) {
             None => problems.push(format!("missing file {} for {}", entry.file, entry.name)),
-            Some(actual) if actual.to_ascii_lowercase() != entry.sha256.to_ascii_lowercase() => {
-                problems.push(format!(
-                    "SHA-256 mismatch for {} ({}): manifest {}, actual {}",
-                    entry.name, entry.file, entry.sha256, actual
-                ))
-            }
+            Some(actual) if !actual.eq_ignore_ascii_case(&entry.sha256) => problems.push(format!(
+                "SHA-256 mismatch for {} ({}): manifest {}, actual {}",
+                entry.name, entry.file, entry.sha256, actual
+            )),
             _ => {}
         }
     }
@@ -531,8 +525,7 @@ pub fn key_fingerprint(key_bytes: &[u8]) -> String {
 }
 
 pub fn keyring_text(keys: &[KeyEntry]) -> String {
-    let mut out =
-        String::from("# RDZA Ed25519 keyring; trust = full | marginal.\n");
+    let mut out = String::from("# RDZA Ed25519 keyring; trust = full | marginal.\n");
     for key in keys {
         out.push_str(&flat_block_text(
             "key",
@@ -572,8 +565,7 @@ pub fn parse_keyring(text: &str) -> Result<Vec<KeyEntry>, String> {
     Ok(keys)
 }
 
-const B64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn b64_encode(bytes: &[u8]) -> String {
     let mut out = String::new();
@@ -601,10 +593,7 @@ pub fn b64_encode(bytes: &[u8]) -> String {
 }
 
 pub fn b64_decode(text: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = text
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let value = |byte: u8| -> Result<u32, String> {
         B64_ALPHABET
             .iter()
@@ -766,7 +755,10 @@ fn spec_satisfied(spec: &str, installed: &[(String, String)]) -> bool {
     installed.iter().any(|(have_name, have_version)| {
         have_name == name
             && (req == "*"
-                || req.strip_prefix('=').map(|v| v == have_version).unwrap_or(true))
+                || req
+                    .strip_prefix('=')
+                    .map(|v| v == have_version)
+                    .unwrap_or(true))
     })
 }
 
@@ -786,14 +778,21 @@ pub fn apply_diff(
         remove: profile
             .remove
             .iter()
-            .filter(|name| installed.iter().any(|(have, _)| have.as_str() == name.as_str()))
+            .filter(|name| {
+                installed
+                    .iter()
+                    .any(|(have, _)| have.as_str() == name.as_str())
+            })
             .cloned()
             .collect(),
         hold: profile
             .hold
             .iter()
             .filter(|name| {
-                installed.iter().any(|(have, _)| have.as_str() == name.as_str()) && !held.contains(*name)
+                installed
+                    .iter()
+                    .any(|(have, _)| have.as_str() == name.as_str())
+                    && !held.contains(*name)
             })
             .cloned()
             .collect(),
@@ -818,7 +817,10 @@ pub fn parse_apply_profile(text: &str) -> Result<ApplyProfile, String> {
             });
         }
     }
-    Err("apply profile: missing packages { install = [...] remove = [...] hold = [...] } block".into())
+    Err(
+        "apply profile: missing packages { install = [...] remove = [...] hold = [...] } block"
+            .into(),
+    )
 }
 
 // --- audit log sanitizing (telemetry allowlist) ---
@@ -1024,7 +1026,10 @@ pub fn history_command() -> Result<(), String> {
         if shown {
             println!("# legacy history.log");
         }
-        print!("{}", fs::read_to_string(&legacy).map_err(|e| e.to_string())?);
+        print!(
+            "{}",
+            fs::read_to_string(&legacy).map_err(|e| e.to_string())?
+        );
         shown = true;
     }
     if !shown {
@@ -1043,11 +1048,7 @@ pub(crate) fn installed_nodes() -> Vec<PkgNode> {
             version: e.version,
             manual: e.manual,
             depends: e.depends.iter().map(|d| spec_parse(d).0).collect(),
-            provides: e
-                .provides
-                .iter()
-                .map(|p| spec_parse(p).0)
-                .collect(),
+            provides: e.provides.iter().map(|p| spec_parse(p).0).collect(),
         })
         .collect()
 }
@@ -1077,7 +1078,12 @@ fn snapshots_dir() -> PathBuf {
 }
 
 fn snapshot_name_ok(name: &str) -> bool {
-    valid_name(name) || (name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.') && !name.contains(".."))
+    valid_name(name)
+        || (name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+            && !name.contains(".."))
 }
 
 fn read_status_file(path: &Path) -> Vec<StatusEntry> {
@@ -1265,10 +1271,7 @@ fn snapshot_restore(args: &[String]) -> Result<(), String> {
     }
     // Preflight: every needed package must be obtainable offline from
     // cache / already-installed version dir, or from the index.
-    let mut needed: Vec<(String, String)> = install
-        .iter()
-        .map(|id| spec_parse(id))
-        .collect();
+    let mut needed: Vec<(String, String)> = install.iter().map(|id| spec_parse(id)).collect();
     for (pkg, _from, to) in &changes {
         needed.push((pkg.clone(), to.clone()));
     }
@@ -1358,7 +1361,7 @@ fn snapshot_restore(args: &[String]) -> Result<(), String> {
     match result {
         Ok(()) => {
             let _ = fs::remove_file(&journal);
-            let _ = append_history("snapshot-restore", &[name.clone()]);
+            let _ = append_history("snapshot-restore", std::slice::from_ref(name));
             println!("Snapshot '{name}' restored.");
             Ok(())
         }
@@ -1384,7 +1387,10 @@ pub fn why_command(args: &[String]) -> Result<(), String> {
                 .map(|p| format!("{} {}", p.name, p.version))
                 .collect();
             if !owners.is_empty() {
-                println!("In the cached index it is required by: {}", owners.join(", "));
+                println!(
+                    "In the cached index it is required by: {}",
+                    owners.join(", ")
+                );
             }
         }
         return Ok(());
@@ -1439,9 +1445,14 @@ pub fn size_command(args: &[String]) -> Result<(), String> {
                 sized.push((meta.len(), file.clone()));
             }
         }
-        rows.push((entry.name.clone(), entry.version.clone(), total, files.len()));
-        if args.first().is_some() {
-            sized.sort_by(|a, b| b.0.cmp(&a.0));
+        rows.push((
+            entry.name.clone(),
+            entry.version.clone(),
+            total,
+            files.len(),
+        ));
+        if !args.is_empty() {
+            sized.sort_by_key(|a| std::cmp::Reverse(a.0));
             println!("Largest files in {} {}:", entry.name, entry.version);
             for (size, file) in sized.iter().take(10) {
                 println!("  {:>10}  {file}", human_size(*size));
@@ -1454,12 +1465,19 @@ pub fn size_command(args: &[String]) -> Result<(), String> {
             None => "no packages installed".into(),
         });
     }
-    rows.sort_by(|a, b| b.2.cmp(&a.2));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.2));
     let total: u64 = rows.iter().map(|r| r.2).sum();
     for (name, version, size, count) in &rows {
-        println!("{:>10}  {name} {version} ({count} files)", human_size(*size));
+        println!(
+            "{:>10}  {name} {version} ({count} files)",
+            human_size(*size)
+        );
     }
-    println!("{:>10}  total ({} package(s))", human_size(total), rows.len());
+    println!(
+        "{:>10}  total ({} package(s))",
+        human_size(total),
+        rows.len()
+    );
     Ok(())
 }
 
@@ -1480,11 +1498,7 @@ pub fn graph_command(args: &[String]) -> Result<(), String> {
                     version: p.version.clone(),
                     manual: &p.name == name,
                     depends: p.depends.keys().cloned().collect(),
-                    provides: p
-                        .provides
-                        .iter()
-                        .map(|v| spec_parse(v).0)
-                        .collect(),
+                    provides: p.provides.iter().map(|v| spec_parse(v).0).collect(),
                 })
                 .collect();
             if !nodes.iter().any(|n| &n.name == name) {
@@ -1498,7 +1512,12 @@ pub fn graph_command(args: &[String]) -> Result<(), String> {
     }
     match &root_pkg {
         Some(name) => {
-            fn print_tree(nodes: &[PkgNode], name: &str, prefix: &str, seen: &mut BTreeSet<String>) {
+            fn print_tree(
+                nodes: &[PkgNode],
+                name: &str,
+                prefix: &str,
+                seen: &mut BTreeSet<String>,
+            ) {
                 let Some(node) = nodes.iter().find(|n| n.name == name) else {
                     println!("{prefix}{name} (missing)");
                     return;
@@ -1545,7 +1564,10 @@ pub fn bundle_command(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("export") => bundle_export(&args[1..]),
         Some("import") => bundle_import(&args[1..]),
-        _ => Err("usage: rdza bundle export <FILE.tar.gz> [PACKAGE...] | rdza bundle import <FILE> [-y]".into()),
+        _ => Err(
+            "usage: rdza bundle export <FILE.tar.gz> [PACKAGE...] | rdza bundle import <FILE> [-y]"
+                .into(),
+        ),
     }
 }
 
@@ -1595,7 +1617,10 @@ fn bundle_export(args: &[String]) -> Result<(), String> {
         let release = index.as_ref().and_then(|idx| {
             idx.packages
                 .iter()
-                .filter(|p| &p.name == name && (version.is_empty() || &p.version == version || version == "*"))
+                .filter(|p| {
+                    &p.name == name
+                        && (version.is_empty() || &p.version == version || version == "*")
+                })
                 .max_by(|a, b| a.version.cmp(&b.version))
                 .cloned()
         });
@@ -1731,7 +1756,7 @@ fn bundle_import(args: &[String]) -> Result<(), String> {
                     .find(|e| e.name == release.name && e.version == release.version)
                 {
                     if release.sha256.len() == 64
-                        && release.sha256.to_ascii_lowercase() != entry.sha256.to_ascii_lowercase()
+                        && !release.sha256.eq_ignore_ascii_case(&entry.sha256)
                     {
                         return Err(format!(
                             "bundle index/manifest SHA-256 disagree for {} {}; nothing installed",
@@ -1789,8 +1814,8 @@ fn bundle_import(args: &[String]) -> Result<(), String> {
             no_recommends: true,
             ..Default::default()
         };
-        let plan = resolve_plan(&index, &requests, &opts)
-            .unwrap_or_else(|_| index.packages.clone());
+        let plan =
+            resolve_plan(&index, &requests, &opts).unwrap_or_else(|_| index.packages.clone());
         crate::install_transaction(|| {
             for release in &plan {
                 crate::install_registry_release(release, &mut BTreeSet::new(), &index)?;
@@ -1823,7 +1848,10 @@ fn keyring_path() -> PathBuf {
 
 pub fn load_keyring() -> Vec<KeyEntry> {
     let path = keyring_path();
-    if fs::metadata(&path).map(|meta| meta.len() > 1024 * 1024).unwrap_or(false) {
+    if fs::metadata(&path)
+        .map(|meta| meta.len() > 1024 * 1024)
+        .unwrap_or(false)
+    {
         eprintln!("rdza: warning: keyring exceeds the 1 MiB limit; ignoring it");
         return Vec::new();
     }
@@ -1892,10 +1920,7 @@ pub fn key_command_polish(args: &[String]) -> Result<(), String> {
                 match args[i].as_str() {
                     "--trust" => {
                         i += 1;
-                        trust = args
-                            .get(i)
-                            .ok_or("--trust requires full|marginal")?
-                            .clone();
+                        trust = args.get(i).ok_or("--trust requires full|marginal")?.clone();
                     }
                     "--id" => {
                         i += 1;
@@ -1924,11 +1949,14 @@ pub fn key_command_polish(args: &[String]) -> Result<(), String> {
                 let file = positional
                     .first()
                     .ok_or("usage: rdza key add <FILE.pub> [--trust full|marginal] [--id ID]")?;
-                if fs::metadata(file).map(|meta| meta.len() > 64 * 1024).unwrap_or(false) {
+                if fs::metadata(file)
+                    .map(|meta| meta.len() > 64 * 1024)
+                    .unwrap_or(false)
+                {
                     return Err(format!("key file {file} exceeds the 64 KiB limit"));
                 }
-                let bytes = fs::read(file)
-                    .map_err(|e| format!("cannot read key file {file}: {e}"))?;
+                let bytes =
+                    fs::read(file).map_err(|e| format!("cannot read key file {file}: {e}"))?;
                 let key_bytes = parse_public_key_bytes(&bytes)?;
                 let stem = Path::new(file)
                     .file_stem()
@@ -2057,7 +2085,9 @@ fn audit_network() -> Result<(), String> {
         println!("  - disable units you do not use (systemctl disable --now <unit> / remove the package)");
         println!("  - bind services to 127.0.0.1 unless they must be reachable from the LAN");
         println!("  - firewall the ports above; prefer key-only auth (e.g. sshd) and keep packages updated");
-        println!("  - this audit is static metadata only; verify what actually listens with: ss -tulpn");
+        println!(
+            "  - this audit is static metadata only; verify what actually listens with: ss -tulpn"
+        );
     }
     Ok(())
 }
@@ -2071,7 +2101,11 @@ fn detect_license(entry: &StatusEntry) -> String {
     }
     for candidate in ["LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", "NOTICE"] {
         if let Ok(text) = fs::read_to_string(base.join(candidate)) {
-            let head: String = text.chars().take(2048).collect::<String>().to_ascii_lowercase();
+            let head: String = text
+                .chars()
+                .take(2048)
+                .collect::<String>()
+                .to_ascii_lowercase();
             let known = [
                 ("mit license", "MIT"),
                 ("apache license", "Apache-2.0"),
@@ -2121,7 +2155,9 @@ fn audit_licenses() -> Result<(), String> {
 // --- gc ---
 
 pub fn gc_command(args: &[String]) -> Result<(), String> {
-    let dry_run = args.iter().any(|a| a == "--dry-run" || a == "-s" || a == "--simulate");
+    let dry_run = args
+        .iter()
+        .any(|a| a == "--dry-run" || a == "-s" || a == "--simulate");
     let (yes, _) = yes_flag(args);
     let cache = cache_dir();
     if !cache.exists() {
@@ -2148,7 +2184,9 @@ pub fn gc_command(args: &[String]) -> Result<(), String> {
                         .into(),
                 );
             }
-            eprintln!("rdza: warning: no index available; dry-run selection uses installed status only");
+            eprintln!(
+                "rdza: warning: no index available; dry-run selection uses installed status only"
+            );
         }
     }
     let mut files: Vec<CacheFile> = Vec::new();
@@ -2168,10 +2206,17 @@ pub fn gc_command(args: &[String]) -> Result<(), String> {
     files.sort_by(|a, b| a.name.cmp(&b.name));
     let (remove, duplicates) = gc_select(&files, &keep);
     for (hash, names) in &duplicates {
-        println!("duplicate content sha256 {}: {}", &hash[..16.min(hash.len())], names.join(", "));
+        println!(
+            "duplicate content sha256 {}: {}",
+            &hash[..16.min(hash.len())],
+            names.join(", ")
+        );
     }
     if remove.is_empty() {
-        println!("Cache is clean: {} archive(s), nothing to collect.", files.len());
+        println!(
+            "Cache is clean: {} archive(s), nothing to collect.",
+            files.len()
+        );
         return Ok(());
     }
     let reclaim: u64 = files
@@ -2290,7 +2335,10 @@ pub fn verify_command(args: &[String]) -> Result<(), String> {
     for entry in &entries {
         let base = package_dir(&entry.name, &entry.version);
         if !base.exists() {
-            problems.push(format!("{} {}: package directory missing", entry.name, entry.version));
+            problems.push(format!(
+                "{} {}: package directory missing",
+                entry.name, entry.version
+            ));
             continue;
         }
         let mut missing = 0usize;
@@ -2298,7 +2346,10 @@ pub fn verify_command(args: &[String]) -> Result<(), String> {
             if !base.join(file).exists() {
                 missing += 1;
                 if missing <= 5 {
-                    problems.push(format!("{} {}: missing file {file}", entry.name, entry.version));
+                    problems.push(format!(
+                        "{} {}: missing file {file}",
+                        entry.name, entry.version
+                    ));
                 }
             }
         }
@@ -2335,7 +2386,12 @@ pub fn verify_command(args: &[String]) -> Result<(), String> {
             );
         }
         if missing == 0 {
-            println!("[ok] {} {} ({} tracked files)", entry.name, entry.version, entry.files.len());
+            println!(
+                "[ok] {} {} ({} tracked files)",
+                entry.name,
+                entry.version,
+                entry.files.len()
+            );
         }
     }
     if problems.is_empty() {
@@ -2348,7 +2404,6 @@ pub fn verify_command(args: &[String]) -> Result<(), String> {
         ))
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -2413,11 +2468,9 @@ mod tests {
         }];
         let parsed = parse_bundle_manifest(&bundle_manifest_text(&entries, 42)).unwrap();
         assert_eq!(parsed, entries);
-        let good: BTreeMap<String, String> =
-            [("core-1.2.0.tar.gz".into(), "a".repeat(64))].into();
+        let good: BTreeMap<String, String> = [("core-1.2.0.tar.gz".into(), "a".repeat(64))].into();
         assert!(verify_bundle_entries(&entries, &good).is_empty());
-        let bad: BTreeMap<String, String> =
-            [("core-1.2.0.tar.gz".into(), "b".repeat(64))].into();
+        let bad: BTreeMap<String, String> = [("core-1.2.0.tar.gz".into(), "b".repeat(64))].into();
         assert_eq!(verify_bundle_entries(&entries, &bad).len(), 1);
         assert_eq!(verify_bundle_entries(&entries, &BTreeMap::new()).len(), 1);
     }
@@ -2426,7 +2479,8 @@ mod tests {
     fn bundle_manifest_rejects_path_traversal() {
         let evil = "bundle {\n    created = \"1\"\n}\npackage {\n    name = \"core\"\n    version = \"1.0.0\"\n    file = \"../../config.rdza\"\n    sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n    manual = true\n}\n";
         assert!(parse_bundle_manifest(evil).is_err());
-        let evil_name = evil.replace("../../config.rdza", "core-1.0.0.tar.gz")
+        let evil_name = evil
+            .replace("../../config.rdza", "core-1.0.0.tar.gz")
             .replace("name = \"core\"", "name = \"../core\"");
         assert!(parse_bundle_manifest(&evil_name).is_err());
     }
@@ -2445,16 +2499,25 @@ mod tests {
         assert_eq!(parse_keyring(&keyring_text(&keys)).unwrap(), keys);
         assert_eq!(b64_decode(&b64_encode(&key)).unwrap(), key.to_vec());
         // base64, hex and OpenSSH forms of the same key parse equally.
-        assert_eq!(parse_public_key_bytes(b64_encode(&key).as_bytes()).unwrap(), key.to_vec());
+        assert_eq!(
+            parse_public_key_bytes(b64_encode(&key).as_bytes()).unwrap(),
+            key.to_vec()
+        );
         let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(parse_public_key_bytes(hex.as_bytes()).unwrap(), key.to_vec());
+        assert_eq!(
+            parse_public_key_bytes(hex.as_bytes()).unwrap(),
+            key.to_vec()
+        );
         let mut blob = Vec::new();
         blob.extend_from_slice(&11u32.to_be_bytes());
         blob.extend_from_slice(b"ssh-ed25519");
         blob.extend_from_slice(&32u32.to_be_bytes());
         blob.extend_from_slice(&key);
         let line = format!("ssh-ed25519 {} comment", b64_encode(&blob));
-        assert_eq!(parse_public_key_bytes(line.as_bytes()).unwrap(), key.to_vec());
+        assert_eq!(
+            parse_public_key_bytes(line.as_bytes()).unwrap(),
+            key.to_vec()
+        );
     }
 
     #[test]
@@ -2503,7 +2566,10 @@ mod tests {
             ("core".to_string(), "1.2.0".to_string()),
         ];
         let held_after: BTreeSet<String> = ["app".into(), "core".into()].into();
-        assert_eq!(apply_diff(&profile, &after, &held_after), ApplyDiff::default());
+        assert_eq!(
+            apply_diff(&profile, &after, &held_after),
+            ApplyDiff::default()
+        );
     }
 
     #[test]
@@ -2545,8 +2611,14 @@ mod tests {
             classify_exposure("etc/systemd/system/app.socket"),
             Some(("systemd-socket", 0))
         );
-        assert_eq!(classify_exposure("etc/init.d/nginx"), Some(("init-script", 0)));
-        assert_eq!(classify_exposure("usr/sbin/sshd"), Some(("server-binary", 22)));
+        assert_eq!(
+            classify_exposure("etc/init.d/nginx"),
+            Some(("init-script", 0))
+        );
+        assert_eq!(
+            classify_exposure("usr/sbin/sshd"),
+            Some(("server-binary", 22))
+        );
         assert_eq!(classify_exposure("usr/bin/hello"), None);
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2048), "2.0 KiB");

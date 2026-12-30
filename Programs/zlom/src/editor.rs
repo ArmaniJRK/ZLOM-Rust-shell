@@ -333,17 +333,17 @@ impl Editor {
             }
             Key::Down => {
                 match self.history_index {
-                Some(i) if i + 1 < history.len() => {
-                    self.history_index = Some(i + 1);
-                    let entry = history[i + 1].clone();
-                    self.set_line(&entry);
-                }
-                Some(_) => {
-                    self.history_index = None;
-                    let saved = std::mem::take(&mut self.saved_line);
-                    self.set_line(&saved);
-                }
-                None => {}
+                    Some(i) if i + 1 < history.len() => {
+                        self.history_index = Some(i + 1);
+                        let entry = history[i + 1].clone();
+                        self.set_line(&entry);
+                    }
+                    Some(_) => {
+                        self.history_index = None;
+                        let saved = std::mem::take(&mut self.saved_line);
+                        self.set_line(&saved);
+                    }
+                    None => {}
                 }
                 Action::None
             }
@@ -373,10 +373,7 @@ impl Editor {
             }
             Key::CtrlR => {
                 // Starsze dopasowanie niż bieżące (bez zawijania, jak bash).
-                let before = self
-                    .reverse
-                    .as_ref()
-                    .and_then(|search| search.match_index);
+                let before = self.reverse.as_ref().and_then(|search| search.match_index);
                 self.reverse_research(history, before);
                 Action::None
             }
@@ -402,8 +399,15 @@ impl Editor {
                 }
                 Action::None
             }
-            Key::Left | Key::Right | Key::Home | Key::End | Key::CtrlA | Key::CtrlE
-            | Key::Up | Key::Down | Key::Tab => {
+            Key::Left
+            | Key::Right
+            | Key::Home
+            | Key::End
+            | Key::CtrlA
+            | Key::CtrlE
+            | Key::Up
+            | Key::Down
+            | Key::Tab => {
                 // Przyjmij dopasowanie do edycji (albo oryginał, gdy brak).
                 if let Some(search) = self.reverse.take() {
                     let line = search
@@ -413,8 +417,9 @@ impl Editor {
                     self.set_line(&line);
                 }
                 match key {
-                    Key::Left | Key::Right | Key::Home | Key::End | Key::CtrlA
-                    | Key::CtrlE => self.handle(key, history),
+                    Key::Left | Key::Right | Key::Home | Key::End | Key::CtrlA | Key::CtrlE => {
+                        self.handle(key, history)
+                    }
                     _ => Action::None,
                 }
             }
@@ -464,11 +469,7 @@ pub fn compute_suggestion(line: &str, history: &[String]) -> Option<String> {
     history
         .iter()
         .rev()
-        .find(|entry| {
-            entry.len() > line.len()
-                && entry.starts_with(line)
-                && !entry.contains('\n')
-        })
+        .find(|entry| entry.len() > line.len() && entry.starts_with(line) && !entry.contains('\n'))
         .map(|entry| entry[line.len()..].to_string())
 }
 
@@ -523,9 +524,7 @@ impl CompletionContext {
         variables.dedup();
         let packages = shell
             .get_var("HOME")
-            .and_then(|home| {
-                std::fs::read_to_string(format!("{home}/.rdza/status.rdza")).ok()
-            })
+            .and_then(|home| std::fs::read_to_string(format!("{home}/.rdza/status.rdza")).ok())
             .map(|text| crate::suggest::package_names_from_status(&text))
             .unwrap_or_default();
         CompletionContext {
@@ -600,12 +599,15 @@ pub fn complete(line: &str, pos: usize, ctx: &CompletionContext) -> Completion {
     // Czy to pierwsze słowo segmentu?
     let before: String = chars[..start].iter().collect();
     let segment = before
-        .rsplit(|c| matches!(c, '|' | ';' | '&' | '('))
+        .rsplit(['|', ';', '&', '('])
         .next()
         .unwrap_or("")
         .trim();
     let first_word = segment.is_empty()
-        || matches!(segment, "then" | "do" | "else" | "!" | "time" | "command" | "builtin");
+        || matches!(
+            segment,
+            "then" | "do" | "else" | "!" | "time" | "command" | "builtin"
+        );
 
     let mut candidates: Vec<String> = Vec::new();
     if let Some(var_prefix) = word.strip_prefix('$') {
@@ -702,10 +704,7 @@ fn complete_path(word: &str, home: Option<&str>) -> Vec<String> {
                 .file_type()
                 .map(|t| t.is_dir())
                 .unwrap_or_else(|_| entry.path().is_dir());
-            out.push(format!(
-                "{dir_part}{name}{}",
-                if is_dir { "/" } else { "" }
-            ));
+            out.push(format!("{dir_part}{name}{}", if is_dir { "/" } else { "" }));
         }
     }
     out
@@ -714,10 +713,7 @@ fn complete_path(word: &str, home: Option<&str>) -> Vec<String> {
 /// Stosuje dopełnienie do edytora. Zwraca listę kandydatów do
 /// wyświetlenia, gdy drugi Tab ma je pokazać; None, gdy linia
 /// została uzupełniona (albo brak kandydatów).
-pub fn apply_completion(
-    editor: &mut Editor,
-    ctx: &CompletionContext,
-) -> Option<Vec<String>> {
+pub fn apply_completion(editor: &mut Editor, ctx: &CompletionContext) -> Option<Vec<String>> {
     let line = editor.line();
     let completion = complete(&line, editor.pos, ctx);
     if completion.candidates.is_empty() {
@@ -810,9 +806,9 @@ fn command_exists(name: &str, ctx: &CompletionContext) -> bool {
     if name.contains('/') {
         return is_executable_file(std::path::Path::new(name));
     }
-    ctx.path_dirs.iter().any(|dir| {
-        is_executable_file(&std::path::Path::new(dir).join(name))
-    })
+    ctx.path_dirs
+        .iter()
+        .any(|dir| is_executable_file(&std::path::Path::new(dir).join(name)))
 }
 
 /// Czy słowo to przypisanie `NAZWA=...` (w pozycji komendy nie kończy
@@ -840,6 +836,7 @@ fn is_assignment(word: &str) -> bool {
 /// - `$zmienne`, `${...}`, `$?` itd.: cyjan,
 /// - operatory (`|`, `&&`, `;`, `>`, ...): magenta,
 /// - komentarz `#...`: przygaszony.
+///
 /// Funkcja jest czysta poza sprawdzaniem plików wykonywalnych w PATH
 /// (jak dopełnianie). `strip_ansi(highlight(line)) == line` zawsze.
 pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
@@ -937,7 +934,10 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
         while i < chars.len() {
             let c = chars[i];
             if c.is_whitespace()
-                || matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '\'' | '"' | '$')
+                || matches!(
+                    c,
+                    '|' | '&' | ';' | '<' | '>' | '(' | ')' | '\'' | '"' | '$'
+                )
             {
                 break;
             }
@@ -990,8 +990,7 @@ pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
                 // time/command/builtin/exec/sudo: komenda jeszcze przed nami.
                 expect_command = matches!(
                     word.as_str(),
-                    "time" | "command" | "builtin" | "exec" | "sudo" | "if" | "while"
-                        | "until"
+                    "time" | "command" | "builtin" | "exec" | "sudo" | "if" | "while" | "until"
                 );
             }
         } else {
@@ -1133,11 +1132,7 @@ pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
 /// działają w trybie kanonicznym, Ctrl-C/Ctrl-Z znów są sygnałami).
 /// Zmienne sterujące czytamy z powłoki: ZLOM_NO_SUGGEST=1,
 /// ZLOM_NO_COLOR / NO_COLOR (obecność wyłącza podświetlanie).
-pub fn read_line_raw_rprompt(
-    prompt: &str,
-    rprompt: Option<&str>,
-    shell: &Shell,
-) -> ReadResult {
+pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell) -> ReadResult {
     let Some(_guard) = sys::TermiosGuard::raw(0) else {
         // Nie udało się ustawić raw: zwykłe czytanie linii.
         return match crate::exec::read_stdin_line() {
@@ -1358,11 +1353,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                dir.join("program"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            std::fs::set_permissions(dir.join("program"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
         }
         let ctx = test_ctx(&dir);
 
@@ -1424,7 +1416,10 @@ mod tests {
             compute_suggestion("echo ", &history).as_deref(),
             Some("nowy swiat")
         );
-        assert_eq!(compute_suggestion("git st", &history).as_deref(), Some("atus"));
+        assert_eq!(
+            compute_suggestion("git st", &history).as_deref(),
+            Some("atus")
+        );
         assert_eq!(compute_suggestion("", &history), None);
         assert_eq!(compute_suggestion("echo nowy swiat", &history), None);
         assert_eq!(compute_suggestion("nie-ma", &history), None);
@@ -1470,11 +1465,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                dir.join("program"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
+            std::fs::set_permissions(dir.join("program"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
         }
         let ctx = test_ctx(&dir);
 
@@ -1491,7 +1483,10 @@ mod tests {
         // Napisy żółte, zmienne cyjan (też w podwójnym cudzysłowie).
         let out = highlight("echo 'tekst' \"a $HOME b\" $PATH ${HOME}/x $?", &ctx);
         assert!(out.contains("\x1b[33m'tekst'\x1b[0m"), "{out:?}");
-        assert!(out.contains("\x1b[36m$HOME\x1b[0m") || out.contains("\x1b[36m$HOME\x1b[33m"), "{out:?}");
+        assert!(
+            out.contains("\x1b[36m$HOME\x1b[0m") || out.contains("\x1b[36m$HOME\x1b[33m"),
+            "{out:?}"
+        );
         assert!(out.contains("\x1b[36m$PATH\x1b[0m"), "{out:?}");
         assert!(out.contains("\x1b[36m${HOME}\x1b[0m"), "{out:?}");
         assert!(out.contains("\x1b[36m$?\x1b[0m"), "{out:?}");

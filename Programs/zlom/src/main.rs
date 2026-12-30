@@ -18,6 +18,7 @@ mod guard;
 mod history_file;
 mod i18n;
 mod lexer;
+mod mould_core;
 mod mux;
 mod parser;
 mod platform;
@@ -29,8 +30,8 @@ mod sandbox;
 mod shell;
 mod suggest;
 mod sys;
-mod translate_cmd;
 mod tools;
+mod translate_cmd;
 mod tui;
 
 use shell::Shell;
@@ -65,7 +66,11 @@ fn real_main(args: &[String]) -> i32 {
         Some("--platform") => {
             match platform::Platform::detect() {
                 Some(p) => println!("{p} ({})", p.rust_triple()),
-                None => println!("niezadeklarowana ({}-{})", std::env::consts::OS, std::env::consts::ARCH),
+                None => println!(
+                    "niezadeklarowana ({}-{})",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
             }
             0
         }
@@ -121,11 +126,7 @@ fn real_main(args: &[String]) -> i32 {
                     shell.arg0 = name.clone();
                     shell.positional = args[3..].to_vec();
                 }
-                audit::maybe_log(
-                    shell.get_var("ZLOM_AUDIT"),
-                    shell.get_var("HOME"),
-                    command,
-                );
+                audit::maybe_log(shell.get_var("ZLOM_AUDIT"), shell.get_var("HOME"), command);
                 exec::run_line_expanded(&mut shell, command);
                 exec::run_exit_trap(&mut shell);
                 shell.should_exit.unwrap_or(shell.last_status)
@@ -160,13 +161,9 @@ fn run_script_file(path: &str, script_args: &[String], unsafe_flag: bool) -> i32
     shell.arg0 = path.to_string();
     shell.positional = script_args.to_vec();
     // zlom skrypt.py: konflikt języka — auto-tłumaczenie X2rust --run.
-    if translate_cmd::foreign_language(path).is_some()
-        && std::path::Path::new(path).is_file()
-    {
+    if translate_cmd::foreign_language(path).is_some() && std::path::Path::new(path).is_file() {
         let mut err = std::io::stderr();
-        if let Some(status) =
-            translate_cmd::try_auto_run(&mut shell, path, script_args, &mut err)
-        {
+        if let Some(status) = translate_cmd::try_auto_run(&mut shell, path, script_args, &mut err) {
             return status;
         }
     }
@@ -290,7 +287,9 @@ fn repl(unsafe_flag: bool) -> i32 {
             let rc = format!("{home}/.zlomrc");
             if std::path::Path::new(&rc).exists() {
                 match plugins::read_trusted_file(std::path::Path::new(&rc)) {
-                    Some(content) => { exec::run_script(&mut shell, &content); }
+                    Some(content) => {
+                        exec::run_script(&mut shell, &content);
+                    }
                     None => eprintln!(
                         "zlom: UWAGA: pomijam {rc}: właściciel inny niż Ty, \
                          zapis dla grupy/innych albo niezaufany katalog HOME \
@@ -307,9 +306,7 @@ fn repl(unsafe_flag: bool) -> i32 {
     // Trwała historia: wczytaj przy starcie REPL, dopisuj po każdej
     // komendzie (0600, limit ZLOM_HISTSIZE).
     let history_cap = history_file::histsize(shell.get_var("ZLOM_HISTSIZE"));
-    let history_path = shell
-        .get_var("HOME")
-        .map(|home| history_file::history_path(home));
+    let history_path = shell.get_var("HOME").map(history_file::history_path);
     if let Some(path) = &history_path {
         shell.history = history_file::load(path, history_cap);
     }
@@ -372,11 +369,7 @@ fn repl(unsafe_flag: bool) -> i32 {
                     // Urwane wejście na EOF: wykonaj, parser zgłosi błąd.
                     let line = std::mem::take(&mut buffer);
                     record_history(&mut shell, &line.clone());
-                    audit::maybe_log(
-                        shell.get_var("ZLOM_AUDIT"),
-                        shell.get_var("HOME"),
-                        &line,
-                    );
+                    audit::maybe_log(shell.get_var("ZLOM_AUDIT"), shell.get_var("HOME"), &line);
                     exec::run_line_expanded(&mut shell, &line);
                 }
                 exec::run_exit_trap(&mut shell);

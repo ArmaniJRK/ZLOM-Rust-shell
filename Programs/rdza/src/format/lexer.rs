@@ -136,8 +136,7 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
             continue;
         }
 
-        if c.is_ascii_digit()
-            || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
+        if c.is_ascii_digit() || (c == '-' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
         {
             let mut value = String::new();
             if c == '-' {

@@ -1,5 +1,14 @@
 # CHANGELOG — Translations
 
+## Unreleased
+
+- MOULD as the eighth language: `.mould` -> IR frontend (square
+  brackets, `mould` shapes, manifest/capabilities, validation)
+  and IR -> `.mould` backend; 14 new language-to-language programs
+  (mould2rust/py/kotlin/node/c/cpp/ruby and reverse), 56 total.
+  Pair tests for 56 directions and mould->rust, py->mould->rust
+  conformance tests.
+
 ## 0.4.0 — 2026-12-30
 
 - IR: basic classes (fields with defaults, one constructor,

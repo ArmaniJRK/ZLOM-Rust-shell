@@ -18,8 +18,14 @@ pub enum Platform {
 
 impl Platform {
     pub fn all() -> [Platform; 6] {
-        [Platform::AndroidArm, Platform::AndroidArm64, Platform::TermuxArm,
-         Platform::TermuxAarch64, Platform::LinuxX86_64, Platform::LinuxI386]
+        [
+            Platform::AndroidArm,
+            Platform::AndroidArm64,
+            Platform::TermuxArm,
+            Platform::TermuxAarch64,
+            Platform::LinuxX86_64,
+            Platform::LinuxI386,
+        ]
     }
     /// Nazwa kanoniczna.
     pub fn name(self) -> &'static str {
@@ -46,9 +52,15 @@ impl Platform {
         let n = s.trim().to_ascii_lowercase().replace([' ', '_'], "-");
         Some(match n.as_str() {
             "android-arm" | "android-armv7" | "arm-android" => Platform::AndroidArm,
-            "android-arm64" | "android-aarch64" | "arm64-android" | "aarch64-android" => Platform::AndroidArm64,
+            "android-arm64" | "android-aarch64" | "arm64-android" | "aarch64-android" => {
+                Platform::AndroidArm64
+            }
             "termux-arm" | "android-termux-arm" | "termux-armv7" => Platform::TermuxArm,
-            "termux" | "termux-aarch64" | "termux-arm64" | "android-termux" | "android-termux-aarch64" => Platform::TermuxAarch64,
+            "termux"
+            | "termux-aarch64"
+            | "termux-arm64"
+            | "android-termux"
+            | "android-termux-aarch64" => Platform::TermuxAarch64,
             "linux-x86-64" | "linux-amd64" | "amd64" | "x86-64-linux" => Platform::LinuxX86_64,
             "linux-i386" | "linux-i686" | "i386" | "i686-linux" => Platform::LinuxI386,
             _ => return None,
@@ -60,14 +72,18 @@ impl Platform {
     /// z prefixem Termuxa). amd64=x86_64 i i386=i686 to ta sama platforma.
     pub fn runs_on(self, host: Platform) -> bool {
         self == host
-            || matches!((self, host),
+            || matches!(
+                (self, host),
                 (Platform::AndroidArm, Platform::TermuxArm)
-                | (Platform::AndroidArm64, Platform::TermuxAarch64))
+                    | (Platform::AndroidArm64, Platform::TermuxAarch64)
+            )
     }
     /// Wykrycie platformy hosta (cfg + środowisko Termuxa).
     pub fn detect() -> Option<Platform> {
         let termux = std::env::var_os("TERMUX_VERSION").is_some()
-            || std::env::var("PREFIX").map(|p| p.contains("com.termux")).unwrap_or(false);
+            || std::env::var("PREFIX")
+                .map(|p| p.contains("com.termux"))
+                .unwrap_or(false);
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("android", "aarch64") if termux => Some(Platform::TermuxAarch64),
             ("android", "aarch64") => Some(Platform::AndroidArm64),
@@ -91,22 +107,36 @@ mod tests {
     use super::*;
     #[test]
     fn aliases() {
-        assert_eq!(Platform::parse("android aarch64"), Some(Platform::AndroidArm64));
-        assert_eq!(Platform::parse("android-arm64"), Some(Platform::AndroidArm64));
+        assert_eq!(
+            Platform::parse("android aarch64"),
+            Some(Platform::AndroidArm64)
+        );
+        assert_eq!(
+            Platform::parse("android-arm64"),
+            Some(Platform::AndroidArm64)
+        );
         assert_eq!(Platform::parse("Linux amd64"), Some(Platform::LinuxX86_64));
         assert_eq!(Platform::parse("linux-x86_64"), Some(Platform::LinuxX86_64));
         assert_eq!(Platform::parse("linux-i686"), Some(Platform::LinuxI386));
-        assert_eq!(Platform::parse("android termux"), Some(Platform::TermuxAarch64));
+        assert_eq!(
+            Platform::parse("android termux"),
+            Some(Platform::TermuxAarch64)
+        );
         assert_eq!(Platform::parse("termux-arm"), Some(Platform::TermuxArm));
         assert_eq!(Platform::parse("windows-x86_64"), None);
     }
     #[test]
     fn triples_and_compat() {
-        assert_eq!(Platform::TermuxAarch64.rust_triple(), "aarch64-linux-android");
+        assert_eq!(
+            Platform::TermuxAarch64.rust_triple(),
+            "aarch64-linux-android"
+        );
         assert_eq!(Platform::LinuxI386.rust_triple(), "i686-unknown-linux-gnu");
         assert!(Platform::AndroidArm64.runs_on(Platform::TermuxAarch64));
         assert!(!Platform::TermuxAarch64.runs_on(Platform::AndroidArm64));
         assert!(!Platform::LinuxX86_64.runs_on(Platform::LinuxI386));
-        for p in Platform::all() { assert_eq!(Platform::parse(p.name()), Some(p)); }
+        for p in Platform::all() {
+            assert_eq!(Platform::parse(p.name()), Some(p));
+        }
     }
 }

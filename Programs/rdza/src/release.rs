@@ -139,9 +139,7 @@ pub fn parse_releases(text: &str) -> Result<Vec<Release>, String> {
             created: num("created"),
         };
         release.semver()?;
-        if release.sha256.len() != 64
-            || !release.sha256.bytes().all(|c| c.is_ascii_hexdigit())
-        {
+        if release.sha256.len() != 64 || !release.sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("rdza release: sha256 w manifeście nie jest 64-znakowym hex".into());
         }
         out.push(release);
@@ -291,9 +289,10 @@ pub fn release_command(args: &[String], current_default: &str) -> Result<(), Str
                 .ok_or_else(|| USAGE.to_string())?;
             let path = PathBuf::from(&file);
             let data = fs::read(&path).map_err(|e| format!("rdza release: {file}: {e}"))?;
-            let version = opt(rest, "--version")
-                .ok_or("rdza release sign: --version X wymagane (semver)")?;
-            let channel = Channel::parse(&opt(rest, "--channel").unwrap_or_else(|| "stable".into()))?;
+            let version =
+                opt(rest, "--version").ok_or("rdza release sign: --version X wymagane (semver)")?;
+            let channel =
+                Channel::parse(&opt(rest, "--channel").unwrap_or_else(|| "stable".into()))?;
             let mut release = Release {
                 name: opt(rest, "--name").unwrap_or_else(|| {
                     path.file_stem()
@@ -317,13 +316,18 @@ pub fn release_command(args: &[String], current_default: &str) -> Result<(), Str
             if channel == Channel::Stable && !release.semver()?.pre.is_empty() {
                 return Err("rdza release: wersja prerelease nie może iść do kanału stable (użyj beta/nightly)".into());
             }
-            match (opt(rest, "--key-file"), rest.iter().any(|a| a == "--unsigned")) {
+            match (
+                opt(rest, "--key-file"),
+                rest.iter().any(|a| a == "--unsigned"),
+            ) {
                 (Some(key), _) => sign_release(&mut release, Path::new(&key))?,
                 (None, true) => {
                     eprintln!("rdza release: UWAGA manifest bez podpisu (--unsigned)")
                 }
                 (None, false) => {
-                    return Err("rdza release sign: --key-file K wymagane (albo jawne --unsigned)".into())
+                    return Err(
+                        "rdza release sign: --key-file K wymagane (albo jawne --unsigned)".into(),
+                    )
                 }
             }
             let out = opt(rest, "-o").unwrap_or_else(|| format!("{}.release.rdza", release.file));
@@ -334,7 +338,11 @@ pub fn release_command(args: &[String], current_default: &str) -> Result<(), Str
                 release.version,
                 release.channel.name(),
                 release.sha256,
-                if release.signature.is_empty() { "brak" } else { "tak" }
+                if release.signature.is_empty() {
+                    "brak"
+                } else {
+                    "tak"
+                }
             );
             Ok(())
         }
@@ -471,12 +479,22 @@ mod tests {
             UpdateStatus::UpToDate
         );
         assert_eq!(
-            check_update(&[rel("1.0.0-beta.1", Channel::Beta)], Channel::Stable, "0.1.0").unwrap(),
+            check_update(
+                &[rel("1.0.0-beta.1", Channel::Beta)],
+                Channel::Stable,
+                "0.1.0"
+            )
+            .unwrap(),
             UpdateStatus::NotInChannel
         );
         // prerelease oznaczony stable jest ignorowany
         assert_eq!(
-            check_update(&[rel("9.0.0-rc.1", Channel::Stable)], Channel::Nightly, "0.1.0").unwrap(),
+            check_update(
+                &[rel("9.0.0-rc.1", Channel::Stable)],
+                Channel::Nightly,
+                "0.1.0"
+            )
+            .unwrap(),
             UpdateStatus::NotInChannel
         );
     }
@@ -545,7 +563,7 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         release_command(&check, "0.7.0").unwrap(); // beta niewidoczna dla stable
-        // Podmiana artefaktu wykrywana przez SHA-256.
+                                                   // Podmiana artefaktu wykrywana przez SHA-256.
         fs::write(&artifact, b"podmieniona").unwrap();
         assert!(release_command(&verify, "0.7.0").is_err());
         // Bez klucza i bez --unsigned: błąd; prerelease do stable: błąd.

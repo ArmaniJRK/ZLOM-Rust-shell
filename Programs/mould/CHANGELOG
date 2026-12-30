@@ -1,0 +1,22 @@
+# Changelog MOULD
+
+## 0.1.1
+- Nawiasy kwadratowe zamiast okrągłych: fn main[] { }, print[x],
+  Punkt[20, 22]; legacy () przyjmowane, formatter zamienia na [].
+  [a, b] lista, [a] grupowanie, [a,] lista jednoelementowa.
+- mouldc fmt: formatter źródeł (idempotentny, --check, komentarze
+  i shebang zachowane), permissions = [fs_read] zamieniane na
+  czyste permissions = fs_read.
+- mouldc suggest: podpowiedzi jak w ZLOM-ie (słowa kluczowe, kształty
+  i pola, capability, stdlib, typy, metody, literówki did-you-mean,
+  wskazówki reguł), --file/--json; tabele mouldc i słów MOULD
+  w podpowiedziach ZLOM-a (Tab, duch, literówki).
+- Hardening: guardy głębokości wyrażeń, walidacja capability,
+  duplikaty klas/pól/metod/parametrów, sygnatura main, net_fetch,
+  helpery capability tylko dla faktycznie wołanych funkcji,
+  polskie znaki w nazwach transliterowane do ASCII.
+- Testy: korpus poprawnych programów, błędne programy z jasnymi
+  błędami bez paniki, fuzz parsera i formattera.
+
+## 0.1.0
+- Język MOULD: frontend do IR Translations, mouldc build/run/check/emit, klasy, domknięcia, typy podstawowe, stdlib, integracja COLA/RDZA/ZLOM.

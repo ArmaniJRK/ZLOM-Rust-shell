@@ -21,7 +21,7 @@ para działa, także Python -> Ruby bez udziału Rusta.
   (brace obsługuje Rust/Kotlin/JS/C/C++).
 - `src/emit.rs` — backendy wszystkich języków.
 - `src/lib.rs` — API biblioteki, `src/main.rs` — CLI `translate`,
-  `src/cli.rs` — wspólny CLI programów język2język, `src/bin/` — 42 programy.
+  `src/cli.rs` — wspólny CLI programów język2język, `src/bin/` — 56 programów.
 
 ## CLI
 
@@ -126,8 +126,8 @@ wykonują korpus programów po tłumaczeniu i porównują stdout.
 
 ## Programy język2język
 
-Oprócz `translate` crate buduje 42 osobne programy, po jednym na
-każdą uporządkowaną parę języków (7 języków, każdą stronę). Nazwa to
+Oprócz `translate` crate buduje 56 osobnych programów, po jednym na
+każdą uporządkowaną parę języków (8 języków, każdą stronę). Nazwa to
 `<z>2<na>` w krótkich nazwach: `py` = Python, `node` = JavaScript,
 reszta bez skrótów (`rust`, `kotlin`, `c`, `cpp`, `ruby`).
 Aliasów `python2rust`/`js2rust` nie ma — kanoniczne są `py` i `node`.
@@ -223,3 +223,18 @@ wykonuje kod z prawami użytkownika — to nie jest sandbox.
 
 cd Translations
 cargo test
+
+
+## MOULD
+
+MOULD jest ósmym językiem Translations: frontend `.mould` -> IR
+(składnia nawiasów kwadratowych, kształty `mould`, manifest
+i capability w źródle, walidacja typów i uprawnień) oraz backend
+IR -> `.mould` (klasy bez metod emitowane jako kształty `mould`,
+capability wykryte z wywołań trafiają do manifestu w źródle).
+14 nowych programów: `mould2rust`, `mould2py`, `mould2kotlin`,
+`mould2node`, `mould2c`, `mould2cpp`, `mould2ruby` i odwrotnie
+`rust2mould`, `py2mould`, `kotlin2mould`, `node2mould`, `c2mould`,
+`cpp2mould`, `ruby2mould`. Razem 56 programów język2język.
+Ograniczenia celu C (listy/słowniki/for-each) dotyczą też
+`mould2c`; `--run` dla celu MOULD woła `mouldc run`.

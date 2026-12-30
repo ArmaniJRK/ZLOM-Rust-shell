@@ -1,5 +1,13 @@
 # CHANGELOG — Translations
 
+## Unreleased
+
+- MOULD jako ósmy język: frontend `.mould` -> IR (nawiasy
+  kwadratowe, kształty `mould`, manifest/capability, walidacja)
+  i backend IR -> `.mould`; 14 nowych programów język2język
+  (mould2rust/py/kotlin/node/c/cpp/ruby i odwrotnie), razem 56.
+  Testy par 56 kierunków i zgodności mould->rust, py->mould->rust.
+
 ## 0.4.0 — 2026-12-30
 
 - IR: klasy podstawowe (pola z wartościami domyślnymi, jeden

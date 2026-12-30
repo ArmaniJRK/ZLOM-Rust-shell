@@ -85,8 +85,8 @@ fn normalize_path(path: &str) -> String {
 }
 
 const SYSTEM_TREES: &[&str] = &[
-    "/", "/home", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot",
-    "/root", "/sys", "/proc", "/dev", "/opt", "/srv",
+    "/", "/home", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/root",
+    "/sys", "/proc", "/dev", "/opt", "/srv",
 ];
 
 /// Czy cel jest korzeniem, drzewem systemowym, domem użytkownika
@@ -153,7 +153,7 @@ fn has_flag(args: &[String], short: char, long: &str) -> bool {
     false
 }
 
-fn non_flag_args<'a>(args: &'a [String]) -> Vec<&'a str> {
+fn non_flag_args(args: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
     let mut after_dashdash = false;
     for arg in args {
@@ -175,7 +175,9 @@ fn non_flag_args<'a>(args: &'a [String]) -> Vec<&'a str> {
 fn unwrap_wrappers(words: &[String]) -> &[String] {
     let mut rest = words;
     loop {
-        let Some(first) = rest.first() else { return rest };
+        let Some(first) = rest.first() else {
+            return rest;
+        };
         let name = basename(first);
         let args = &rest[1..];
         let skip = match name {
@@ -225,17 +227,12 @@ fn unwrap_wrappers(words: &[String]) -> &[String] {
                         "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
                     ) {
                         i += 2;
-                    } else if a.starts_with('-') && a.len() > 1 {
-                        i += 1;
-                    } else if a.contains('=')
-                        && a.split('=')
-                            .next()
-                            .map(|n| {
+                    } else if (a.starts_with('-') && a.len() > 1)
+                        || (a.contains('=')
+                            && a.split('=').next().is_some_and(|n| {
                                 !n.is_empty()
-                                    && n.chars()
-                                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                            })
-                            .unwrap_or(false)
+                                    && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            }))
                     {
                         i += 1;
                     } else {
@@ -270,9 +267,22 @@ fn unwrap_wrappers(words: &[String]) -> &[String] {
                     let a = &args[i];
                     if matches!(
                         a.as_str(),
-                        "-I" | "-i" | "-L" | "-n" | "-P" | "-s" | "-E" | "-d" | "-a"
-                            | "--replace" | "--max-lines" | "--max-args" | "--max-procs"
-                            | "--max-chars" | "--eof" | "--delimiter" | "--arg-file"
+                        "-I" | "-i"
+                            | "-L"
+                            | "-n"
+                            | "-P"
+                            | "-s"
+                            | "-E"
+                            | "-d"
+                            | "-a"
+                            | "--replace"
+                            | "--max-lines"
+                            | "--max-args"
+                            | "--max-procs"
+                            | "--max-chars"
+                            | "--eof"
+                            | "--delimiter"
+                            | "--arg-file"
                     ) {
                         i += 2;
                     } else if a.starts_with('-') && a.len() > 1 {
@@ -337,9 +347,7 @@ pub fn dangerous_pattern(
                     return Some("rm -rf /*: kasowanie zawartości korzenia".to_string());
                 }
                 if targets.is_empty() && has_flag(args, 'f', "--force") {
-                    return Some(
-                        "rm -rf bez celu (np. przez xargs): cele ze stdin".to_string(),
-                    );
+                    return Some("rm -rf bez celu (np. przez xargs): cele ze stdin".to_string());
                 }
             }
         }
@@ -380,9 +388,9 @@ pub fn dangerous_pattern(
         "find" => {
             let targets = non_flag_args(args);
             let destructive = args.iter().any(|a| a == "-delete")
-                || args.windows(2).any(|w| {
-                    (w[0] == "-exec" || w[0] == "-execdir") && basename(&w[1]) == "rm"
-                });
+                || args
+                    .windows(2)
+                    .any(|w| (w[0] == "-exec" || w[0] == "-execdir") && basename(&w[1]) == "rm");
             if destructive {
                 for target in &targets {
                     if is_catastrophic_target(target, home, cwd) {
@@ -444,8 +452,8 @@ pub fn is_block_device(path: &str) -> bool {
         return false;
     }
     for prefix in [
-        "sd", "hd", "vd", "xvd", "nvme", "mmcblk", "loop", "dm-", "md", "nbd", "ram",
-        "zram", "sr", "fd",
+        "sd", "hd", "vd", "xvd", "nvme", "mmcblk", "loop", "dm-", "md", "nbd", "ram", "zram", "sr",
+        "fd",
     ] {
         if let Some(tail) = rest.strip_prefix(prefix) {
             if !tail.is_empty()
@@ -494,7 +502,7 @@ pub fn is_fork_bomb(text: &str) -> bool {
     if let Some(open) = compact.find("(){") {
         let name = &compact[..open];
         let name = name
-            .rsplit(|c| matches!(c, ';' | '&' | '|' | '(' | '{'))
+            .rsplit([';', '&', '|', '(', '{'])
             .next()
             .unwrap_or(name);
         if !name.is_empty()
@@ -526,12 +534,7 @@ pub fn is_fork_bomb(text: &str) -> bool {
             }
         }
     }
-    if (compact.contains("whiletrue;do") || compact.contains("while:;do"))
-        && compact.contains("&done")
-    {
-        return true;
-    }
-    false
+    (compact.contains("whiletrue;do") || compact.contains("while:;do")) && compact.contains("&done")
 }
 
 /// PATH z pustym wpisem albo `.` = bieżący katalog w ścieżce
@@ -577,7 +580,9 @@ mod tests {
         // rm -rf . tylko w domu/korzeniu.
         assert!(dangerous_pattern(&words(&["rm", "-rf", "."]), &[], home, home).is_some());
         assert!(dangerous_pattern(&words(&["rm", "-rf", "."]), &[], home, Some("/")).is_some());
-        assert!(dangerous_pattern(&words(&["rm", "-rf", "."]), &[], home, Some("/tmp/x")).is_none());
+        assert!(
+            dangerous_pattern(&words(&["rm", "-rf", "."]), &[], home, Some("/tmp/x")).is_none()
+        );
     }
 
     #[test]
@@ -611,17 +616,41 @@ mod tests {
             None
         )
         .is_some());
-        assert!(dangerous_pattern(&words(&["dd", "if=/dev/zero", "of=plik"]), &[], home, None).is_none());
+        assert!(
+            dangerous_pattern(&words(&["dd", "if=/dev/zero", "of=plik"]), &[], home, None)
+                .is_none()
+        );
         assert!(dangerous_pattern(&words(&["dd", "of=/dev/null"]), &[], home, None).is_none());
         assert!(dangerous_pattern(&words(&["chmod", "-R", "777", "/"]), &[], home, None).is_some());
-        assert!(dangerous_pattern(&words(&["chmod", "-R", "755", "/etc"]), &[], home, None).is_some());
-        assert!(dangerous_pattern(&words(&["chmod", "-R", "755", "./projekt"]), &[], home, None).is_none());
+        assert!(
+            dangerous_pattern(&words(&["chmod", "-R", "755", "/etc"]), &[], home, None).is_some()
+        );
+        assert!(dangerous_pattern(
+            &words(&["chmod", "-R", "755", "./projekt"]),
+            &[],
+            home,
+            None
+        )
+        .is_none());
         assert!(dangerous_pattern(&words(&["chmod", "777", "plik"]), &[], home, None).is_none());
         // Przekierowanie na dysk.
-        assert!(dangerous_pattern(&words(&["echo", "x"]), &words(&["/dev/nvme0n1"]), home, None).is_some());
-        assert!(dangerous_pattern(&words(&["echo", "x"]), &words(&["/dev/null"]), home, None).is_none());
-        assert!(dangerous_pattern(&words(&["echo", "x"]), &words(&["/dev/stdout"]), home, None).is_none());
-        assert!(dangerous_pattern(&words(&["echo", "x"]), &words(&["wynik.txt"]), home, None).is_none());
+        assert!(dangerous_pattern(
+            &words(&["echo", "x"]),
+            &words(&["/dev/nvme0n1"]),
+            home,
+            None
+        )
+        .is_some());
+        assert!(
+            dangerous_pattern(&words(&["echo", "x"]), &words(&["/dev/null"]), home, None).is_none()
+        );
+        assert!(
+            dangerous_pattern(&words(&["echo", "x"]), &words(&["/dev/stdout"]), home, None)
+                .is_none()
+        );
+        assert!(
+            dangerous_pattern(&words(&["echo", "x"]), &words(&["wynik.txt"]), home, None).is_none()
+        );
     }
 
     #[test]
@@ -635,17 +664,31 @@ mod tests {
 
     #[test]
     fn decision_matrix() {
-        assert_eq!(guard_decision(false, true, false, false), GuardDecision::Allow);
-        assert_eq!(guard_decision(true, true, true, false), GuardDecision::Allow);
-        assert_eq!(guard_decision(true, true, false, true), GuardDecision::Confirm);
-        assert_eq!(guard_decision(true, false, false, false), GuardDecision::Warn);
-        assert_eq!(guard_decision(true, false, false, true), GuardDecision::Refuse);
+        assert_eq!(
+            guard_decision(false, true, false, false),
+            GuardDecision::Allow
+        );
+        assert_eq!(
+            guard_decision(true, true, true, false),
+            GuardDecision::Allow
+        );
+        assert_eq!(
+            guard_decision(true, true, false, true),
+            GuardDecision::Confirm
+        );
+        assert_eq!(
+            guard_decision(true, false, false, false),
+            GuardDecision::Warn
+        );
+        assert_eq!(
+            guard_decision(true, false, false, true),
+            GuardDecision::Refuse
+        );
         assert!(answer_is_yes("y"));
         assert!(answer_is_yes(" Tak "));
         assert!(!answer_is_yes("n"));
         assert!(!answer_is_yes(""));
     }
-
 
     #[test]
     fn guard_bypass_wrappers_and_normalization() {
@@ -670,9 +713,14 @@ mod tests {
             vec!["chown", "-R", "user", "/usr"],
             vec!["xargs", "rm", "-rf"],
         ] {
-            assert!(dangerous_pattern(&words(&cmd), &[], home, Some("/home/armani/projekt")).is_some(), "{cmd:?}");
+            assert!(
+                dangerous_pattern(&words(&cmd), &[], home, Some("/home/armani/projekt")).is_some(),
+                "{cmd:?}"
+            );
         }
-        assert!(dangerous_pattern(&words(&["rm", "-rf", ".."]), &[], home, Some("/tmp/x/y")).is_none());
+        assert!(
+            dangerous_pattern(&words(&["rm", "-rf", ".."]), &[], home, Some("/tmp/x/y")).is_none()
+        );
         for cmd in [
             vec!["sudo", "ls", "/"],
             vec!["env", "X=1", "echo", "hi"],
@@ -680,7 +728,10 @@ mod tests {
             vec!["cp", "a", "b"],
             vec!["find", ".", "-delete"],
         ] {
-            assert!(dangerous_pattern(&words(&cmd), &[], home, Some("/tmp")).is_none(), "{cmd:?}");
+            assert!(
+                dangerous_pattern(&words(&cmd), &[], home, Some("/tmp")).is_none(),
+                "{cmd:?}"
+            );
         }
         assert!(is_block_device("/dev/disk/by-path/x"));
         assert!(is_block_device("/dev/block/mmcblk0"));

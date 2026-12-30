@@ -53,7 +53,10 @@ impl Word {
         let mut out = String::new();
         for part in &self.parts {
             match part {
-                Part::Lit { text, quoted: false } => out.push_str(text),
+                Part::Lit {
+                    text,
+                    quoted: false,
+                } => out.push_str(text),
                 _ => return None,
             }
         }
@@ -109,10 +112,10 @@ impl Word {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedirKind {
-    Read,      // <
-    Write,     // >
-    Append,    // >>
-    ReadWrite, // <>
+    Read,       // <
+    Write,      // >
+    Append,     // >>
+    ReadWrite,  // <>
     Herestring, // <<<
     /// `2>&1`, `>&2`, `>&-` (None = zamknij).
     Dup(Option<u8>),
@@ -369,8 +372,7 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, LexError> {
                     Mode::Normal
                 };
                 let (word, next) = lex_word(&chars, i, mode)?;
-                expect_regex =
-                    in_cond && word.as_unquoted_literal().as_deref() == Some("=~");
+                expect_regex = in_cond && word.as_unquoted_literal().as_deref() == Some("=~");
                 tokens.push(Token::Word(word));
                 i = next;
             }
@@ -385,24 +387,28 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, LexError> {
 fn is_delimiter(c: Option<&char>) -> bool {
     match c {
         None => true,
-        Some(c) => matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'),
+        Some(c) => matches!(
+            c,
+            ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+        ),
     }
 }
 
 /// Operator przekierowania od pozycji `i` (znak `<` albo `>`).
 /// Zwraca operator, pozycję za nim i ewentualny (delimiter, <<-) heredoca,
 /// którego treść wczyta `tokenize` po końcu linii.
-fn lex_redirect(
-    chars: &[char],
-    i: usize,
-    fd: Option<u8>,
-) -> Result<(RedirOp, usize, Option<(String, bool)>), LexError> {
+type LexRedirect = Result<(RedirOp, usize, Option<(String, bool)>), LexError>;
+
+fn lex_redirect(chars: &[char], i: usize, fd: Option<u8>) -> LexRedirect {
     let c = chars[i];
     let next = chars.get(i + 1).copied();
     if c == '>' {
         match next {
             Some('>') => Ok((
-                RedirOp { fd, kind: RedirKind::Append },
+                RedirOp {
+                    fd,
+                    kind: RedirKind::Append,
+                },
                 i + 2,
                 None,
             )),
@@ -411,7 +417,10 @@ fn lex_redirect(
                 let mut j = i + 2;
                 if chars.get(j) == Some(&'-') {
                     return Ok((
-                        RedirOp { fd: fd.or(Some(1)), kind: RedirKind::Dup(None) },
+                        RedirOp {
+                            fd: fd.or(Some(1)),
+                            kind: RedirKind::Dup(None),
+                        },
                         j + 1,
                         None,
                     ));
@@ -419,7 +428,10 @@ fn lex_redirect(
                 if chars.get(j) == Some(&'$') {
                     // >&${COPROC[1]} / >&$fd — cel dokleja parser.
                     return Ok((
-                        RedirOp { fd: fd.or(Some(1)), kind: RedirKind::DupWord },
+                        RedirOp {
+                            fd: fd.or(Some(1)),
+                            kind: RedirKind::DupWord,
+                        },
                         j,
                         None,
                     ));
@@ -431,7 +443,10 @@ fn lex_redirect(
                 if start == j {
                     // >&plik to w bashu to samo co &>plik.
                     return Ok((
-                        RedirOp { fd, kind: RedirKind::WriteBoth },
+                        RedirOp {
+                            fd,
+                            kind: RedirKind::WriteBoth,
+                        },
                         i + 2,
                         None,
                     ));
@@ -442,20 +457,40 @@ fn lex_redirect(
                     .parse()
                     .map_err(|_| LexError::Syntax("zły numer fd".to_string()))?;
                 Ok((
-                    RedirOp { fd: fd.or(Some(1)), kind: RedirKind::Dup(Some(target)) },
+                    RedirOp {
+                        fd: fd.or(Some(1)),
+                        kind: RedirKind::Dup(Some(target)),
+                    },
                     j,
                     None,
                 ))
             }
-            Some('|') => Ok((RedirOp { fd, kind: RedirKind::Write }, i + 2, None)),
-            _ => Ok((RedirOp { fd, kind: RedirKind::Write }, i + 1, None)),
+            Some('|') => Ok((
+                RedirOp {
+                    fd,
+                    kind: RedirKind::Write,
+                },
+                i + 2,
+                None,
+            )),
+            _ => Ok((
+                RedirOp {
+                    fd,
+                    kind: RedirKind::Write,
+                },
+                i + 1,
+                None,
+            )),
         }
     } else {
         match next {
             Some('<') => {
                 if chars.get(i + 2) == Some(&'<') {
                     return Ok((
-                        RedirOp { fd, kind: RedirKind::Herestring },
+                        RedirOp {
+                            fd,
+                            kind: RedirKind::Herestring,
+                        },
                         i + 3,
                         None,
                     ));
@@ -522,14 +557,20 @@ fn lex_redirect(
                 let mut j = i + 2;
                 if chars.get(j) == Some(&'-') {
                     return Ok((
-                        RedirOp { fd: fd.or(Some(0)), kind: RedirKind::Dup(None) },
+                        RedirOp {
+                            fd: fd.or(Some(0)),
+                            kind: RedirKind::Dup(None),
+                        },
                         j + 1,
                         None,
                     ));
                 }
                 if chars.get(j) == Some(&'$') {
                     return Ok((
-                        RedirOp { fd: fd.or(Some(0)), kind: RedirKind::DupWord },
+                        RedirOp {
+                            fd: fd.or(Some(0)),
+                            kind: RedirKind::DupWord,
+                        },
                         j,
                         None,
                     ));
@@ -547,17 +588,30 @@ fn lex_redirect(
                     .parse()
                     .map_err(|_| LexError::Syntax("zły numer fd".to_string()))?;
                 Ok((
-                    RedirOp { fd: fd.or(Some(0)), kind: RedirKind::Dup(Some(target)) },
+                    RedirOp {
+                        fd: fd.or(Some(0)),
+                        kind: RedirKind::Dup(Some(target)),
+                    },
                     j,
                     None,
                 ))
             }
             Some('>') => Ok((
-                RedirOp { fd, kind: RedirKind::ReadWrite },
+                RedirOp {
+                    fd,
+                    kind: RedirKind::ReadWrite,
+                },
                 i + 2,
                 None,
             )),
-            _ => Ok((RedirOp { fd, kind: RedirKind::Read }, i + 1, None)),
+            _ => Ok((
+                RedirOp {
+                    fd,
+                    kind: RedirKind::Read,
+                },
+                i + 1,
+                None,
+            )),
         }
     }
 }
@@ -677,7 +731,9 @@ fn lex_word(chars: &[char], start: usize, mode: Mode) -> Result<(Word, usize), L
             continue;
         }
         match c {
-            '<' | '>' if mode == Mode::Normal && extglob_depth == 0 && chars.get(i + 1) == Some(&'(') => {
+            '<' | '>'
+                if mode == Mode::Normal && extglob_depth == 0 && chars.get(i + 1) == Some(&'(') =>
+            {
                 flush!(false);
                 // <( i $( mają tę samą długość prefiksu, więc skaner
                 // podstawienia komendy działa bez zmian.
@@ -936,7 +992,9 @@ fn lex_dollar(
             // $"..." — jak zwykły cudzysłów (bez lokalizacji).
             lex_double_quote(chars, i + 1, parts)
         }
-        Some(&n) if matches!(n, '?' | '$' | '#' | '@' | '*' | '!' | '-' | '_') || n.is_ascii_digit() => {
+        Some(&n)
+            if matches!(n, '?' | '$' | '#' | '@' | '*' | '!' | '-' | '_') || n.is_ascii_digit() =>
+        {
             parts.push(Part::Special { kind: n, quoted });
             Ok(i + 2)
         }
@@ -1351,7 +1409,9 @@ mod tests {
         let toks = tokenize("echo x >out 2>>err # komentarz | nie").unwrap();
         assert_eq!(toks.len(), 6);
         assert!(matches!(&toks[2], Token::Redirect(op) if op.kind == RedirKind::Write));
-        assert!(matches!(&toks[4], Token::Redirect(op) if op.fd == Some(2) && op.kind == RedirKind::Append));
+        assert!(
+            matches!(&toks[4], Token::Redirect(op) if op.fd == Some(2) && op.kind == RedirKind::Append)
+        );
     }
 
     #[test]
@@ -1377,12 +1437,16 @@ mod tests {
     #[test]
     fn cmdsub_arith_backtick() {
         let w = words("echo $(echo $(echo x)) $((1 + 2)) `echo y`");
-        assert!(matches!(&w[1].parts[0], Part::CmdSub { script, .. } if script == "echo $(echo x)"));
+        assert!(
+            matches!(&w[1].parts[0], Part::CmdSub { script, .. } if script == "echo $(echo x)")
+        );
         assert!(matches!(&w[2].parts[0], Part::Arith { expr, .. } if expr == "1 + 2"));
         assert!(matches!(&w[3].parts[0], Part::CmdSub { script, .. } if script == "echo y"));
         // $((cmd); ...) to podstawienie komendy z podpowłoką, nie arytmetyka.
         let w = words("echo $((echo hi); echo yo)");
-        assert!(matches!(&w[1].parts[0], Part::CmdSub { script, .. } if script == "(echo hi); echo yo"));
+        assert!(
+            matches!(&w[1].parts[0], Part::CmdSub { script, .. } if script == "(echo hi); echo yo")
+        );
     }
 
     #[test]
@@ -1409,7 +1473,9 @@ mod tests {
         assert_eq!(body, Some(("witaj $HOME\n".to_string(), true)));
         let toks = tokenize("cat <<<'tekst'").unwrap();
         assert!(matches!(&toks[1], Token::Redirect(op) if op.kind == RedirKind::Herestring));
-        assert!(tokenize("cat <<EOF\nbrak konca\n").unwrap_err().is_incomplete());
+        assert!(tokenize("cat <<EOF\nbrak konca\n")
+            .unwrap_err()
+            .is_incomplete());
     }
 
     #[test]
@@ -1428,7 +1494,11 @@ mod tests {
     #[test]
     fn dup_redirects() {
         let toks = tokenize("cmd >out 2>&1 >&2").unwrap();
-        assert!(matches!(&toks[3], Token::Redirect(op) if op.fd == Some(2) && op.kind == RedirKind::Dup(Some(1))));
-        assert!(matches!(&toks[4], Token::Redirect(op) if op.fd == Some(1) && op.kind == RedirKind::Dup(Some(2))));
+        assert!(
+            matches!(&toks[3], Token::Redirect(op) if op.fd == Some(2) && op.kind == RedirKind::Dup(Some(1)))
+        );
+        assert!(
+            matches!(&toks[4], Token::Redirect(op) if op.fd == Some(1) && op.kind == RedirKind::Dup(Some(2)))
+        );
     }
 }

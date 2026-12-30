@@ -20,6 +20,7 @@ use crate::build::{build_with, clean_with, detect_backend, execute, project_root
 pub trait BuildBackend {
     fn name(&self) -> &'static str;
     /// Czy ten backend pasuje do projektu w `root` (plik znacznika).
+    #[allow(dead_code)] // API backendow budowania
     fn detect(&self, root: &Path) -> bool;
     fn build(&self, root: &Path, extra: &[String]) -> Result<(), String>;
     fn test(&self, root: &Path, extra: &[String]) -> Result<(), String>;
@@ -30,6 +31,7 @@ pub trait BuildBackend {
 /// Opakowanie istniejących backendów z `build.rs` w trait.
 pub struct RegisteredBackend(pub Backend);
 
+#[allow(dead_code)] // API backendow budowania
 fn marker(backend: Backend, root: &Path) -> bool {
     let any = |names: &[&str]| names.iter().any(|n| root.join(n).is_file());
     match backend {
@@ -132,7 +134,8 @@ impl BuildBackend for RegisteredBackend {
             }
             Backend::Gradle => {
                 return Err(
-                    "gradle backend has no standard install action; use Cola.rdza descriptor".into(),
+                    "gradle backend has no standard install action; use Cola.rdza descriptor"
+                        .into(),
                 )
             }
             Backend::Script => {
@@ -165,6 +168,7 @@ pub fn registry() -> Vec<Box<dyn BuildBackend>> {
     .collect()
 }
 
+#[allow(dead_code)] // API backendow budowania
 pub fn backend_names() -> Vec<&'static str> {
     registry().iter().map(|b| b.name()).collect()
 }
@@ -356,9 +360,7 @@ mod tests {
     fn registry_lists_all_backends() {
         assert_eq!(
             backend_names(),
-            vec![
-                "cola", "cargo", "cmake", "make", "script", "npm", "gradle", "python"
-            ]
+            vec!["cola", "cargo", "cmake", "make", "script", "npm", "gradle", "python"]
         );
     }
 

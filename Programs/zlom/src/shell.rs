@@ -581,14 +581,9 @@ impl Shell {
             }
             let mut still: Vec<u32> = Vec::new();
             for pid in job.remaining.drain(..) {
-                match sys::waitpid_event(
-                    pid,
-                    sys::WNOHANG | sys::WUNTRACED | sys::WCONTINUED,
-                ) {
+                match sys::waitpid_event(pid, sys::WNOHANG | sys::WUNTRACED | sys::WCONTINUED) {
                     Some(WaitEvent::Exited(code)) => {
-                        if job.pids.last() == Some(&pid) {
-                            job.last_status = Some(code);
-                        } else if job.last_status.is_none() {
+                        if job.pids.last() == Some(&pid) || job.last_status.is_none() {
                             job.last_status = Some(code);
                         }
                     }
@@ -628,18 +623,27 @@ impl Shell {
             if !job.notified {
                 match job.state {
                     JobState::Done(code) => {
-                        notes.push(crate::i18n::trf_lang(lang, "job_done", &[&job.id.to_string(), &code.to_string(), &job.command]));
+                        notes.push(crate::i18n::trf_lang(
+                            lang,
+                            "job_done",
+                            &[&job.id.to_string(), &code.to_string(), &job.command],
+                        ));
                         job.notified = true;
                     }
                     JobState::Stopped(sig) => {
-                        notes.push(crate::i18n::trf_lang(lang, "job_stopped", &[&job.id.to_string(), &sig.to_string(), &job.command]));
+                        notes.push(crate::i18n::trf_lang(
+                            lang,
+                            "job_stopped",
+                            &[&job.id.to_string(), &sig.to_string(), &job.command],
+                        ));
                         job.notified = true;
                     }
                     JobState::Running => {}
                 }
             }
         }
-        self.jobs.retain(|job| !matches!(job.state, JobState::Done(_)));
+        self.jobs
+            .retain(|job| !matches!(job.state, JobState::Done(_)));
         notes
     }
 

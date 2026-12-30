@@ -163,7 +163,9 @@ pub fn parse_args(
                 i += 1;
             }
             "--mode" => {
-                let value = args.get(i + 1).ok_or("--mode wymaga trybu full|limits|off")?;
+                let value = args
+                    .get(i + 1)
+                    .ok_or("--mode wymaga trybu full|limits|off")?;
                 options.mode = Some(parse_mode(value)?);
                 i += 1;
             }
@@ -239,8 +241,7 @@ pub fn resolve_mode(
     }
     if let Some(value) = env_mode {
         if !value.trim().is_empty() {
-            return parse_mode(value)
-                .map_err(|e| format!("ZLOM_SANDBOX_MODE: {e}"));
+            return parse_mode(value).map_err(|e| format!("ZLOM_SANDBOX_MODE: {e}"));
         }
     }
     if let Some(value) = config_mode {
@@ -473,10 +474,7 @@ fn run_resolved(
         SandboxMode::Full => {
             let timeout = effective_timeout(options, defaults);
             match full::prepare(exe, options) {
-                Ok(plan) => {
-                    let code = run_child(exe, options, mode, timeout, true, Some(plan));
-                    code
-                }
+                Ok(plan) => run_child(exe, options, mode, timeout, true, Some(plan)),
                 Err(message) => {
                     eprintln!(
                         "zlom: --sandbox=full: niedostępne: {message}; \
@@ -530,7 +528,11 @@ fn run_child(
         command.env("TMPDIR", "/tmp");
         for name in ["TERM", "LANG"] {
             if let Ok(value) = std::env::var(name) {
-                let value: String = value.chars().filter(|c| !c.is_control()).take(256).collect();
+                let value: String = value
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(256)
+                    .collect();
                 command.env(name, value);
             }
         }
@@ -761,13 +763,19 @@ mod full {
                 pub fn setuid(uid: u32) -> c_int;
                 pub fn setgid(gid: u32) -> c_int;
                 pub fn getgid() -> u32;
-                pub fn prctl(option: c_int, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> c_int;
+                pub fn prctl(
+                    option: c_int,
+                    arg2: usize,
+                    arg3: usize,
+                    arg4: usize,
+                    arg5: usize,
+                ) -> c_int;
                 pub fn syscall(num: i64, ...) -> i64;
                 pub fn fork() -> c_int;
                 pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
                 pub fn _exit(code: c_int) -> !;
                 pub fn close(fd: c_int) -> c_int;
-                pub fn open(path: *const c_char, flags: c_int) -> c_int;
+                pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
                 pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
                 #[cfg(target_os = "android")]
                 pub fn __errno() -> *mut c_int;
@@ -869,20 +877,19 @@ mod full {
                     0xC000_003E,
                     &[
                         101, 103, 104, 105, 106, 117, 126, // ptrace/syslog/moduty/capset*
-                        153, 154, 155, 159, 161, 163, 164, 165, 166, 167, 168, 169,
-                        172, 173, 174, 175, 176, 177, 179, 180, 212, 227, 246, 248,
-                        249, 250, 272, 298, 303, 304, 308, 310, 311, 313, 320, 321,
-                        323, 425, 426, 427, 428, 429, 430, 431, 432, 433, 442,
+                        153, 154, 155, 159, 161, 163, 164, 165, 166, 167, 168, 169, 172, 173, 174,
+                        175, 176, 177, 179, 180, 212, 227, 246, 248, 249, 250, 272, 298, 303, 304,
+                        308, 310, 311, 313, 320, 321, 323, 425, 426, 427, 428, 429, 430, 431, 432,
+                        433, 442,
                     ],
                 )
             } else if cfg!(target_arch = "aarch64") {
                 (
                     0xC000_00B7,
                     &[
-                        39, 40, 41, 51, 58, 60, 89, 97, 104, 105, 106, 113, 116, 117,
-                        142, 170, 171, 217, 218, 219, 224, 225, 241, 264, 265, 268,
-                        270, 271, 273, 280, 282, 294, 425, 426, 427, 428, 429, 430,
-                        431, 432, 433, 442,
+                        39, 40, 41, 51, 58, 60, 89, 97, 104, 105, 106, 113, 116, 117, 142, 170,
+                        171, 217, 218, 219, 224, 225, 241, 264, 265, 268, 270, 271, 273, 280, 282,
+                        294, 425, 426, 427, 428, 429, 430, 431, 432, 433, 442,
                     ],
                 )
             } else {
@@ -900,11 +907,31 @@ mod full {
             const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
             let mut filter = vec![
                 // arch = seccomp_data.arch (offset 4)
-                SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 },
-                SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: arch },
-                SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS },
+                SockFilter {
+                    code: BPF_LD_W_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 4,
+                },
+                SockFilter {
+                    code: BPF_JMP_JEQ_K,
+                    jt: 1,
+                    jf: 0,
+                    k: arch,
+                },
+                SockFilter {
+                    code: BPF_RET_K,
+                    jt: 0,
+                    jf: 0,
+                    k: SECCOMP_RET_KILL_PROCESS,
+                },
                 // nr = seccomp_data.nr (offset 0)
-                SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+                SockFilter {
+                    code: BPF_LD_W_ABS,
+                    jt: 0,
+                    jf: 0,
+                    k: 0,
+                },
             ];
             // Układ: [porównania...] [ALLOW] [ERRNO]; skok jt liczymy
             // do instrukcji ERRNO na końcu.
@@ -912,9 +939,19 @@ mod full {
             for (i, nr) in deny.iter().enumerate() {
                 let here = 4 + i;
                 let jt = (errno_index - here - 1) as u8;
-                filter.push(SockFilter { code: BPF_JMP_JEQ_K, jt, jf: 0, k: *nr });
+                filter.push(SockFilter {
+                    code: BPF_JMP_JEQ_K,
+                    jt,
+                    jf: 0,
+                    k: *nr,
+                });
             }
-            filter.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+            filter.push(SockFilter {
+                code: BPF_RET_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            });
             filter.push(SockFilter {
                 code: BPF_RET_K,
                 jt: 0,
@@ -926,22 +963,22 @@ mod full {
 
         pub fn prepare(exe: &Path, options: &SandboxOptions) -> Result<FullPlan, String> {
             let filter = seccomp_filter().ok_or_else(|| {
-                "seccomp: nieobsługiwana architektura (full wymaga x86_64/aarch64)"
-                    .to_string()
+                "seccomp: nieobsługiwana architektura (full wymaga x86_64/aarch64)".to_string()
             })?;
             if !Path::new("/usr").is_dir() {
-                return Err(
-                    "brak /usr w układzie systemu (np. Termux) — nie mam czego \
+                return Err("brak /usr w układzie systemu (np. Termux) — nie mam czego \
                      zamontować read-only w korzeniu"
-                        .to_string(),
-                );
+                    .to_string());
             }
             let exe_real = std::fs::canonicalize(exe)
                 .map_err(|e| format!("binarka zlom {}: {e}", exe.display()))?;
             let script_real = std::fs::canonicalize(&options.script)
                 .map_err(|e| format!("skrypt {}: {e}", options.script))?;
             if !script_real.is_file() {
-                return Err(format!("skrypt {} nie jest zwykłym plikiem", options.script));
+                return Err(format!(
+                    "skrypt {} nie jest zwykłym plikiem",
+                    options.script
+                ));
             }
             let base = script_real
                 .file_name()
@@ -957,8 +994,8 @@ mod full {
             let skeleton = private_temp_root()?;
             let build = |skeleton: &Path| -> Result<Plan, String> {
                 for dir in [
-                    "usr", "lib", "lib64", "bin", "sbin", "etc", "etc/ssl", "proc",
-                    "dev", "tmp", "work",
+                    "usr", "lib", "lib64", "bin", "sbin", "etc", "etc/ssl", "proc", "dev", "tmp",
+                    "work",
                 ] {
                     std::fs::create_dir_all(skeleton.join(dir))
                         .map_err(|e| format!("korzeń piaskownicy: {e}"))?;
@@ -1156,9 +1193,7 @@ mod full {
                 .as_ref()
                 .map(|s| s.as_ptr() as *const std::os::raw::c_void)
                 .unwrap_or(std::ptr::null());
-            let result = unsafe {
-                ffi::mount(source, op.target.as_ptr(), fstype, op.flags, data)
-            };
+            let result = unsafe { ffi::mount(source, op.target.as_ptr(), fstype, op.flags, data) };
             if result != 0 {
                 return Err(std::io::Error::from_raw_os_error(ffi::errno()));
             }
@@ -1307,17 +1342,28 @@ mod full {
                     permitted: u32,
                     inheritable: u32,
                 }
-                let header = CapHeader { version: 0x2008_0522, pid: 0 };
+                let header = CapHeader {
+                    version: 0x2008_0522,
+                    pid: 0,
+                };
                 let data = [
-                    CapData { effective: 0, permitted: 0, inheritable: 0 },
-                    CapData { effective: 0, permitted: 0, inheritable: 0 },
+                    CapData {
+                        effective: 0,
+                        permitted: 0,
+                        inheritable: 0,
+                    },
+                    CapData {
+                        effective: 0,
+                        permitted: 0,
+                        inheritable: 0,
+                    },
                 ];
-                let capset_nr: i64 = if cfg!(target_arch = "x86_64") { 126 } else { 91 };
-                ffi::syscall(
-                    capset_nr,
-                    &header as *const CapHeader,
-                    data.as_ptr(),
-                );
+                let capset_nr: i64 = if cfg!(target_arch = "x86_64") {
+                    126
+                } else {
+                    91
+                };
+                ffi::syscall(capset_nr, &header as *const CapHeader, data.as_ptr());
                 // PR_SET_DUMPABLE=4 -> 0, PR_SET_NO_NEW_PRIVS=38 -> 1.
                 ffi::prctl(4, 0, 0, 0, 0);
                 if ffi::prctl(38, 1, 0, 0, 0) != 0 {
@@ -1329,10 +1375,12 @@ mod full {
                 len: plan.filter.len() as u16,
                 filter: plan.filter.as_ptr(),
             };
-            let seccomp_nr: i64 = if cfg!(target_arch = "x86_64") { 317 } else { 277 };
-            let result = unsafe {
-                ffi::syscall(seccomp_nr, 1i64, 0i64, &prog as *const SockFprog)
+            let seccomp_nr: i64 = if cfg!(target_arch = "x86_64") {
+                317
+            } else {
+                277
             };
+            let result = unsafe { ffi::syscall(seccomp_nr, 1i64, 0i64, &prog as *const SockFprog) };
             if result != 0 {
                 fail_child("seccomp");
             }
@@ -1396,23 +1444,14 @@ mod tests {
         ] {
             let options = parse_args(&args(&["s.zlom"]), SandboxMode::parse(text)).unwrap();
             assert_eq!(options.mode, Some(mode));
-            let options =
-                parse_args(&args(&[&format!("--mode={text}"), "s.zlom"]), None).unwrap();
+            let options = parse_args(&args(&[&format!("--mode={text}"), "s.zlom"]), None).unwrap();
             assert_eq!(options.mode, Some(mode));
         }
         assert!(parse_args(&args(&["--mode=mocny", "s.zlom"]), None).is_err());
         assert!(parse_args(&args(&["--mode"]), None).is_err());
         // off + timeout/clean-env = jawny błąd, nie ciche ignorowanie.
-        assert!(parse_args(
-            &args(&["--timeout", "5", "s.zlom"]),
-            Some(SandboxMode::Off)
-        )
-        .is_err());
-        assert!(parse_args(
-            &args(&["--clean-env", "s.zlom"]),
-            Some(SandboxMode::Off)
-        )
-        .is_err());
+        assert!(parse_args(&args(&["--timeout", "5", "s.zlom"]), Some(SandboxMode::Off)).is_err());
+        assert!(parse_args(&args(&["--clean-env", "s.zlom"]), Some(SandboxMode::Off)).is_err());
         assert!(parse_args(&args(&["s.zlom"]), Some(SandboxMode::Off)).is_ok());
     }
 
@@ -1434,8 +1473,14 @@ mod tests {
             SandboxMode::Full
         );
         // Domyślne: --sandbox -> limits, zwykły skrypt -> off.
-        assert_eq!(resolve_mode(None, None, None, true).unwrap(), SandboxMode::Limits);
-        assert_eq!(resolve_mode(None, None, None, false).unwrap(), SandboxMode::Off);
+        assert_eq!(
+            resolve_mode(None, None, None, true).unwrap(),
+            SandboxMode::Limits
+        );
+        assert_eq!(
+            resolve_mode(None, None, None, false).unwrap(),
+            SandboxMode::Off
+        );
         // Nieznany tryb z env = błąd (nie fallback).
         assert!(resolve_mode(None, Some("mocny"), None, true).is_err());
     }
@@ -1461,7 +1506,10 @@ mod tests {
             ]
         );
         let cleaned = clean_env_vars([("HOME", "/home/a")]);
-        assert_eq!(cleaned[0], ("PATH".to_string(), "/usr/bin:/bin".to_string()));
+        assert_eq!(
+            cleaned[0],
+            ("PATH".to_string(), "/usr/bin:/bin".to_string())
+        );
         assert_eq!(sanitize_path(""), "/usr/bin:/bin");
         assert_eq!(sanitize_path("/bin:/usr/bin"), "/bin:/usr/bin");
     }

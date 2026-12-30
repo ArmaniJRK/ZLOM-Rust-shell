@@ -10,7 +10,12 @@ fn run_cli(args: &[&str], stdin: &str) -> (bool, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     (
         out.status.success(),
@@ -21,10 +26,7 @@ fn run_cli(args: &[&str], stdin: &str) -> (bool, String, String) {
 
 #[test]
 fn cli_stdin_python_to_rust() {
-    let (ok, stdout, _) = run_cli(
-        &["--from", "python", "--to", "rust"],
-        "x = 1\nprint(x)\n",
-    );
+    let (ok, stdout, _) = run_cli(&["--from", "python", "--to", "rust"], "x = 1\nprint(x)\n");
     assert!(ok);
     assert!(stdout.contains("println!"), "{stdout}");
 }
@@ -38,7 +40,10 @@ fn cli_list_and_version() {
     }
     let (ok, stdout, _) = run_cli(&["--version"], "");
     assert!(ok);
-    assert!(stdout.contains(concat!("translate ", env!("CARGO_PKG_VERSION"))), "{stdout}");
+    assert!(
+        stdout.contains(concat!("translate ", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -64,8 +69,8 @@ fn samples_each_language() {
         (Language::Rust, "fn square(n: i64) -> i64 {\n    n * n\n}\nfn main() {\n    for i in 1..4 {\n        println!(\"{} -> {}\", i, square(i));\n    }\n}\n"),
     ];
     for (lang, src) in samples {
-        let rust = translate(src, lang, Language::Rust)
-            .unwrap_or_else(|e| panic!("{lang} -> rust: {e}"));
+        let rust =
+            translate(src, lang, Language::Rust).unwrap_or_else(|e| panic!("{lang} -> rust: {e}"));
         assert!(rust.contains("fn square(n: i64) -> i64"), "{lang}:\n{rust}");
         assert!(rust.contains("for i in 1..4"), "{lang}:\n{rust}");
         // i z powrotem do każdego języka

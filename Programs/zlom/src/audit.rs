@@ -154,7 +154,7 @@ mod tests {
         assert!(lines[0].ends_with("echo pierwsza"), "{lines:?}");
         assert!(lines[1].ends_with("echo druga\\nlinia"), "{lines:?}");
         // Znacznik na początku każdej linii.
-        assert_eq!(lines[0].len() > 20, true);
+        assert!(lines[0].len() > 20);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -165,11 +165,7 @@ mod tests {
         let other = dir.join("nie-ma.log");
         maybe_log(Some("0"), Some(dir.to_str().unwrap()), "echo x");
         assert!(!other.exists());
-        maybe_log(
-            Some(other.to_str().unwrap()),
-            None,
-            "echo przez maybe_log",
-        );
+        maybe_log(Some(other.to_str().unwrap()), None, "echo przez maybe_log");
         assert!(std::fs::read_to_string(&other)
             .unwrap()
             .contains("echo przez maybe_log"));

@@ -107,10 +107,14 @@ fn parse_args(argv: &[String]) -> Args {
         config: None,
         bind: None,
         root: None,
-        token: std::env::var("SWAPSRV_TOKEN").ok().filter(|s| !s.is_empty()),
+        token: std::env::var("SWAPSRV_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty()),
         server: std::env::var("SWAPSRV_URL")
             .or_else(|_| std::env::var("SWAPSRV_SERVER"))
-            .unwrap_or_else(|_| user_config_url().unwrap_or_else(|| "http://127.0.0.1:7421".into())),
+            .unwrap_or_else(|_| {
+                user_config_url().unwrap_or_else(|| "http://127.0.0.1:7421".into())
+            }),
         output: None,
         allow_upload: false,
         force: false,
@@ -118,10 +122,16 @@ fn parse_args(argv: &[String]) -> Args {
         version: None,
         signature: None,
         translate: false,
-        keep_extension: std::env::var("RDZA_KEEP_EXTENSION").map(|v| v == "1").unwrap_or(false),
+        keep_extension: std::env::var("RDZA_KEEP_EXTENSION")
+            .map(|v| v == "1")
+            .unwrap_or(false),
         own_server: false,
         log: None,
-        kind: None, platform: None, arch: None, rustc: None, abi: None,
+        kind: None,
+        platform: None,
+        arch: None,
+        rustc: None,
+        abi: None,
         executable: false,
         dry_run: false,
     };
@@ -158,18 +168,45 @@ fn parse_args(argv: &[String]) -> Args {
             "--translate" => a.translate = true,
             "--keep-extension" => a.keep_extension = true,
             "--i-own-this-server" => a.own_server = true,
-            "--log" => { i += 1; a.log = argv.get(i).cloned(); }
+            "--log" => {
+                i += 1;
+                a.log = argv.get(i).cloned();
+            }
             "--force" => a.force = true,
-            "--kind" => { i += 1; a.kind = argv.get(i).cloned(); }
-            "--platform" => { i += 1; a.platform = argv.get(i).cloned(); }
-            "--arch" => { i += 1; a.arch = argv.get(i).cloned(); }
-            "--rustc" => { i += 1; a.rustc = argv.get(i).cloned(); }
-            "--abi" => { i += 1; a.abi = argv.get(i).cloned(); }
+            "--kind" => {
+                i += 1;
+                a.kind = argv.get(i).cloned();
+            }
+            "--platform" => {
+                i += 1;
+                a.platform = argv.get(i).cloned();
+            }
+            "--arch" => {
+                i += 1;
+                a.arch = argv.get(i).cloned();
+            }
+            "--rustc" => {
+                i += 1;
+                a.rustc = argv.get(i).cloned();
+            }
+            "--abi" => {
+                i += 1;
+                a.abi = argv.get(i).cloned();
+            }
             "--executable" => a.executable = true,
             "--dry-run" => a.dry_run = true,
-            "--name" => { i += 1; a.name = argv.get(i).cloned(); }
-            "--version" => { i += 1; a.version = argv.get(i).cloned(); }
-            "--signature" => { i += 1; a.signature = argv.get(i).cloned(); }
+            "--name" => {
+                i += 1;
+                a.name = argv.get(i).cloned();
+            }
+            "--version" => {
+                i += 1;
+                a.version = argv.get(i).cloned();
+            }
+            "--signature" => {
+                i += 1;
+                a.signature = argv.get(i).cloned();
+            }
             other => a.pos.push(other.to_string()),
         }
         i += 1;
@@ -239,10 +276,7 @@ fn main() {
     match cmd.as_str() {
         "serve" => {
             let mut cfg = Config::default();
-            let config_path = args
-                .config
-                .clone()
-                .unwrap_or_else(|| "swapsrv.rdza".into());
+            let config_path = args.config.clone().unwrap_or_else(|| "swapsrv.rdza".into());
             if let Ok(text) = fs::read_to_string(&config_path) {
                 cfg = Config::from_rdza(&text)
                     .unwrap_or_else(|e| fail(format!("{config_path}: {e}")));
@@ -267,8 +301,11 @@ fn main() {
             if cfg.token.as_deref().map(|t| t.len() < 16).unwrap_or(false) {
                 eprintln!("swapsrv: UWAGA token krótszy niż 16 znaków");
             }
-            if !cfg.bind.starts_with("127.0.0.1") && !cfg.bind.starts_with("[::1]")
-                && cfg.token.is_none() && cfg.users.is_empty() {
+            if !cfg.bind.starts_with("127.0.0.1")
+                && !cfg.bind.starts_with("[::1]")
+                && cfg.token.is_none()
+                && cfg.users.is_empty()
+            {
                 fail("bind poza localhost wymaga tokenu albo użytkowników w configu".into());
             }
             if cfg.upload && cfg.token.is_none() && cfg.users.is_empty() {
@@ -276,7 +313,10 @@ fn main() {
             }
             for u in &cfg.users {
                 if u.token.len() < 16 {
-                    eprintln!("swapsrv: UWAGA token użytkownika {} krótszy niż 16 znaków", u.name);
+                    eprintln!(
+                        "swapsrv: UWAGA token użytkownika {} krótszy niż 16 znaków",
+                        u.name
+                    );
                 }
             }
             if let Err(e) = serve(cfg) {
@@ -285,12 +325,29 @@ fn main() {
         }
         "list" => {
             let mut q = String::new();
-            if let Some(k) = &args.kind { q.push_str(&format!("{}kind={k}", if q.is_empty() { "?" } else { "&" })); }
-            if let Some(p) = &args.platform { q.push_str(&format!("{}platform={p}", if q.is_empty() { "?" } else { "&" })); }
-            match request(&args.server, "GET", &format!("/{q}"), args.token.as_deref(), &[]) {
-            Ok(r) if r.status == 200 => println!("{}", String::from_utf8_lossy(&r.body)),
-            Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
-            Err(e) => fail(e),
+            if let Some(k) = &args.kind {
+                q.push_str(&format!("{}kind={k}", if q.is_empty() { "?" } else { "&" }));
+            }
+            if let Some(p) = &args.platform {
+                q.push_str(&format!(
+                    "{}platform={p}",
+                    if q.is_empty() { "?" } else { "&" }
+                ));
+            }
+            match request(
+                &args.server,
+                "GET",
+                &format!("/{q}"),
+                args.token.as_deref(),
+                &[],
+            ) {
+                Ok(r) if r.status == 200 => println!("{}", String::from_utf8_lossy(&r.body)),
+                Ok(r) => fail(format!(
+                    "HTTP {}: {}",
+                    r.status,
+                    String::from_utf8_lossy(&r.body)
+                )),
+                Err(e) => fail(e),
             }
         }
         "info" => {
@@ -305,7 +362,11 @@ fn main() {
                 &[],
             ) {
                 Ok(r) if r.status == 200 => println!("{}", String::from_utf8_lossy(&r.body)),
-                Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
+                Ok(r) => fail(format!(
+                    "HTTP {}: {}",
+                    r.status,
+                    String::from_utf8_lossy(&r.body)
+                )),
                 Err(e) => fail(e),
             }
         }
@@ -337,8 +398,15 @@ fn main() {
                 }
             };
             let mut q = String::new();
-            if let Some(k) = &args.kind { q.push_str(&format!("{}kind={k}", if q.is_empty() { "?" } else { "&" })); }
-            if let Some(p) = &args.platform { q.push_str(&format!("{}platform={p}", if q.is_empty() { "?" } else { "&" })); }
+            if let Some(k) = &args.kind {
+                q.push_str(&format!("{}kind={k}", if q.is_empty() { "?" } else { "&" }));
+            }
+            if let Some(p) = &args.platform {
+                q.push_str(&format!(
+                    "{}platform={p}",
+                    if q.is_empty() { "?" } else { "&" }
+                ));
+            }
             match request(
                 &args.server,
                 "GET",
@@ -350,7 +418,9 @@ fn main() {
                     let sha = swapsrv::sha256::sha256_hex(&r.body);
                     if let Some(expected) = r.header("X-Sha256") {
                         if expected != sha {
-                            fail(format!("SHA-256 niezgodne: serwer {expected}, pobrane {sha}"));
+                            fail(format!(
+                                "SHA-256 niezgodne: serwer {expected}, pobrane {sha}"
+                            ));
                         }
                     }
                     let out = args.output.clone().unwrap_or_else(|| {
@@ -369,19 +439,30 @@ fn main() {
                         use std::os::unix::fs::PermissionsExt;
                         let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
                     }
-                    println!("{name} {version} -> {out} ({} B, sha256 {sha})", r.body.len());
+                    println!(
+                        "{name} {version} -> {out} ({} B, sha256 {sha})",
+                        r.body.len()
+                    );
                     if args.translate {
                         translate_downloaded(&out, &r.body);
                     }
                 }
-                Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
+                Ok(r) => fail(format!(
+                    "HTTP {}: {}",
+                    r.status,
+                    String::from_utf8_lossy(&r.body)
+                )),
                 Err(e) => fail(e),
             }
         }
         "put" => {
             // swapsrv put <plik> --name N --version V  albo  put <nazwa> <wersja> <plik>
             let (name, version, file) = if args.pos.len() >= 3 {
-                (args.pos[0].clone(), args.pos[1].clone(), args.pos[2].clone())
+                (
+                    args.pos[0].clone(),
+                    args.pos[1].clone(),
+                    args.pos[2].clone(),
+                )
             } else if args.pos.len() == 1 {
                 let file = args.pos[0].clone();
                 let name = args.name.clone().unwrap_or_else(|| {
@@ -407,22 +488,42 @@ fn main() {
             if args.keep_extension {
                 headers.push(("X-Keep-Extension", "1".to_string()));
             }
-            if let Some(k) = &args.kind { headers.push(("X-Artifact-Kind", k.clone())); }
-            if let Some(p) = &args.platform { headers.push(("X-Artifact-Platform", p.clone())); }
-            if let Some(v) = &args.arch { headers.push(("X-Artifact-Arch", v.clone())); }
+            if let Some(k) = &args.kind {
+                headers.push(("X-Artifact-Kind", k.clone()));
+            }
+            if let Some(p) = &args.platform {
+                headers.push(("X-Artifact-Platform", p.clone()));
+            }
+            if let Some(v) = &args.arch {
+                headers.push(("X-Artifact-Arch", v.clone()));
+            }
             // Dla .rlib wersja rustc jest krytyczna (ABI niestabilne).
             let rustc_v = args.rustc.clone().or_else(|| {
                 if base.ends_with(".rlib") {
-                    std::process::Command::new("rustc").arg("--version").output().ok()
+                    std::process::Command::new("rustc")
+                        .arg("--version")
+                        .output()
+                        .ok()
                         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                } else { None }
+                } else {
+                    None
+                }
             });
-            if let Some(v) = rustc_v { headers.push(("X-Artifact-Rustc", v)); }
-            if let Some(v) = &args.abi { headers.push(("X-Artifact-Abi", v.clone())); }
-            if args.executable { headers.push(("X-Executable", "1".to_string())); }
+            if let Some(v) = rustc_v {
+                headers.push(("X-Artifact-Rustc", v));
+            }
+            if let Some(v) = &args.abi {
+                headers.push(("X-Artifact-Abi", v.clone()));
+            }
+            if args.executable {
+                headers.push(("X-Executable", "1".to_string()));
+            }
             if let Ok(key) = std::env::var("SWAPSRV_SIGN_KEY") {
                 if !key.is_empty() {
-                    headers.push(("X-Signature", format!("hmac-sha256:{}", swapsrv::hmac_sha256_hex(&key, &data))));
+                    headers.push((
+                        "X-Signature",
+                        format!("hmac-sha256:{}", swapsrv::hmac_sha256_hex(&key, &data)),
+                    ));
                 }
             } else if let Some(sig) = &args.signature {
                 headers.push(("X-Signature", sig.clone()));
@@ -436,7 +537,11 @@ fn main() {
                 &headers,
             ) {
                 Ok(r) if r.status == 201 => println!("{}", String::from_utf8_lossy(&r.body)),
-                Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
+                Ok(r) => fail(format!(
+                    "HTTP {}: {}",
+                    r.status,
+                    String::from_utf8_lossy(&r.body)
+                )),
                 Err(e) => fail(e),
             }
         }
@@ -457,13 +562,33 @@ fn main() {
                 only_name: args.name.clone(),
             };
             let result = match mode {
-                "pull" => swapsrv::replication::replicate_pull(&root, &args.server, args.token.as_deref(), &opts),
-                "push" => swapsrv::replication::replicate_push(&root, &args.server, args.token.as_deref(), &opts),
-                _ => swapsrv::replication::replicate_sync(&root, &args.server, args.token.as_deref(), &opts),
+                "pull" => swapsrv::replication::replicate_pull(
+                    &root,
+                    &args.server,
+                    args.token.as_deref(),
+                    &opts,
+                ),
+                "push" => swapsrv::replication::replicate_push(
+                    &root,
+                    &args.server,
+                    args.token.as_deref(),
+                    &opts,
+                ),
+                _ => swapsrv::replication::replicate_sync(
+                    &root,
+                    &args.server,
+                    args.token.as_deref(),
+                    &opts,
+                ),
             };
             match result {
                 Ok(report) => {
-                    println!("replicate {mode} {} <-> {}: {}", args.server, root.display(), report.summary());
+                    println!(
+                        "replicate {mode} {} <-> {}: {}",
+                        args.server,
+                        root.display(),
+                        report.summary()
+                    );
                     if !report.is_clean() {
                         std::process::exit(2);
                     }
@@ -471,15 +596,32 @@ fn main() {
                 Err(e) => fail(format!("replicate {mode}: {e}")),
             }
         }
+        "mould" => {
+            let mut margs = vec![args.pos.first().cloned().unwrap_or_default()];
+            if let Some(f) = args.pos.get(1) {
+                margs.push(f.clone());
+            }
+            match swapsrv::mould_core::mould_command(&margs) {
+                Ok(text) => print!("{text}"),
+                Err(e) => fail(e),
+            }
+        }
         "nikto" => {
-            let target = args.pos.first().cloned().unwrap_or_else(|| args.server.clone());
+            let target = args
+                .pos
+                .first()
+                .cloned()
+                .unwrap_or_else(|| args.server.clone());
             if let Err(e) = swapsrv::audit::check_target(&target, args.own_server) {
                 fail(e);
             }
             match swapsrv::audit::nikto_audit(&target, args.token.as_deref()) {
                 Ok(findings) => {
                     swapsrv::audit::print_findings(&findings);
-                    if findings.iter().any(|x| x.level == swapsrv::audit::Level::Fail) {
+                    if findings
+                        .iter()
+                        .any(|x| x.level == swapsrv::audit::Level::Fail)
+                    {
                         std::process::exit(2);
                     }
                 }
@@ -491,8 +633,9 @@ fn main() {
             if let Err(e) = swapsrv::audit::check_target(&args.server, args.own_server) {
                 fail(e);
             }
-            if let Err(e) = swapsrv::audit::burp_proxy(
-                &bind, &args.server, args.log.clone().map(PathBuf::from)) {
+            if let Err(e) =
+                swapsrv::audit::burp_proxy(&bind, &args.server, args.log.clone().map(PathBuf::from))
+            {
                 fail(e);
             }
         }

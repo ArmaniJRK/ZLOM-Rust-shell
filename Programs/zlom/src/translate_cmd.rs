@@ -125,7 +125,10 @@ fn parse_args(args: &[String], err: &mut dyn Write) -> Result<Options, i32> {
                 }
             }
             _ if arg.starts_with('-') && arg.len() > 1 && arg != "-" => {
-                let _ = writeln!(err, "zlom: translate: nieznana opcja: {arg} (translate --help)");
+                let _ = writeln!(
+                    err,
+                    "zlom: translate: nieznana opcja: {arg} (translate --help)"
+                );
                 return Err(2);
             }
             _ => {
@@ -251,8 +254,7 @@ fn run_translated(
     // RUSTC ze ścieżką względną (./evil) odrzucamy: tylko nazwa
     // z PATH albo ścieżka absolutna do wykonywalnego pliku.
     let rustc_ok = if rustc.contains('/') {
-        Path::new(&rustc).is_absolute()
-            && crate::builtins::find_in_path(shell, &rustc).is_some()
+        Path::new(&rustc).is_absolute() && crate::builtins::find_in_path(shell, &rustc).is_some()
     } else {
         crate::builtins::find_in_path(shell, &rustc).is_some()
     };
@@ -265,7 +267,10 @@ fn run_translated(
         return 127;
     }
     let Some(dir) = private_temp_dir() else {
-        let _ = writeln!(err, "zlom: translate --run: nie udało się utworzyć katalogu tymczasowego");
+        let _ = writeln!(
+            err,
+            "zlom: translate --run: nie udało się utworzyć katalogu tymczasowego"
+        );
         return 1;
     };
     let cleanup = |dir: &Path| {
@@ -501,10 +506,7 @@ fn shebang_command(content: &str) -> Option<(String, Vec<String>)> {
         let program = iter.next()?;
         Some((program.to_string(), iter.map(|p| p.to_string()).collect()))
     } else {
-        Some((
-            program.to_string(),
-            parts.map(|p| p.to_string()).collect(),
-        ))
+        Some((program.to_string(), parts.map(|p| p.to_string()).collect()))
     }
 }
 
@@ -569,9 +571,7 @@ pub fn foreign_shebang_file(path: &str) -> bool {
     // Tylko początek pliku (shebang), nie cała treść.
     use std::io::Read;
     let mut head = String::new();
-    match std::fs::File::open(path)
-        .and_then(|file| file.take(4096).read_to_string(&mut head))
-    {
+    match std::fs::File::open(path).and_then(|file| file.take(4096).read_to_string(&mut head)) {
         Ok(_) => foreign_shebang(&head),
         Err(_) => false,
     }
@@ -585,7 +585,10 @@ fn native_interpreter(
     lang: Option<Language>,
 ) -> Option<(String, Vec<String>)> {
     let (interp, args) = shebang_command(content)?;
-    let base = Path::new(&interp).file_name()?.to_str()?.to_ascii_lowercase();
+    let base = Path::new(&interp)
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
     if is_shell_interpreter(&base) {
         return None;
     }
@@ -600,6 +603,7 @@ fn native_interpreter(
             base == "node" || base == "nodejs" || base == "deno" || base == "bun"
         }
         Some(Language::Kotlin) => base.starts_with("kotlin"),
+        Some(Language::Mould) => base.starts_with("mouldc"),
         Some(Language::C) | Some(Language::Cpp) | Some(Language::Rust) => false,
         None => true,
     };
@@ -684,7 +688,9 @@ fn try_auto_run_inner(
         }
         name.to_string()
     } else if !name.contains('/') {
-        crate::builtins::find_in_path(shell, name)?.to_string_lossy().to_string()
+        crate::builtins::find_in_path(shell, name)?
+            .to_string_lossy()
+            .to_string()
     } else {
         return None;
     };
@@ -698,6 +704,21 @@ fn try_auto_run_inner(
             return None;
         }
     };
+    // MOULD: ./skrypt.mould kompilowany mouldc -> Rust -> uruchomienie.
+    if Path::new(&resolved).extension().and_then(|e| e.to_str()) == Some("mould") {
+        if !autotranslate_enabled(shell) {
+            let _ = writeln!(err, "zlom: {name}: plik MOULD; auto-uruchomienie wyłączone (ZLOM_NO_AUTOTRANSLATE=1); uruchom: mouldc run {name}");
+            return Some(126);
+        }
+        let _ = writeln!(err, "zlom: {name}: plik MOULD — mouldc run");
+        return Some(match mould::compile_to_rust(&content) {
+            Ok(rust) => run_translated(shell, &rust, args, err),
+            Err(e) => {
+                let _ = writeln!(err, "zlom: {name}: błąd MOULD: {e}");
+                1
+            }
+        });
+    }
     let lang = foreign_language(&resolved).or_else(|| shebang_language(&content));
     if lang.is_none() && !foreign_shebang(&content) {
         return None;
@@ -765,15 +786,29 @@ pub fn not_found_hint(shell: &Shell, name: &str) -> Option<String> {
     if name.contains('/') {
         return None;
     }
-    let exts = ["py", "rb", "js", "mjs", "kt", "kts", "c", "cpp", "cc", "cxx"];
+    let exts = [
+        "mould", "py", "rb", "js", "mjs", "kt", "kts", "c", "cpp", "cc", "cxx",
+    ];
     let mut dirs: Vec<PathBuf> = vec![PathBuf::from(".")];
     if let Some(path) = shell.get_var("PATH") {
-        dirs.extend(path.split(':').filter(|d| d.starts_with('/')).map(PathBuf::from));
+        dirs.extend(
+            path.split(':')
+                .filter(|d| d.starts_with('/'))
+                .map(PathBuf::from),
+        );
     }
     for dir in dirs {
         for ext in exts {
             let candidate = dir.join(format!("{name}.{ext}"));
             if candidate.is_file() {
+                if ext == "mould" {
+                    return Some(format!(
+                        "zlom: podpowiedź: istnieje {}; uruchom ./{} albo mouldc run {}",
+                        candidate.display(),
+                        candidate.file_name()?.to_string_lossy(),
+                        candidate.display()
+                    ));
+                }
                 let lang = foreign_language(&candidate.to_string_lossy())?;
                 let short = translations::cli::short_name(lang);
                 return Some(format!(

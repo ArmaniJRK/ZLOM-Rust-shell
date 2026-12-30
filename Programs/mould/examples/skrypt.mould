@@ -1,0 +1,6 @@
+#!/usr/bin/env mouldc run
+let i: int = 0;
+while i < 3 {
+    print[i];
+    i += 1;
+}

@@ -7,6 +7,7 @@
 
 /// Odległość Damerau–Levenshteina (wstawianie, usuwanie, zamiana,
 /// transpozycja sąsiednich znaków — typowa literówka).
+#[allow(clippy::needless_range_loop)] // macierz odleglosci edycyjnej
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -68,25 +69,61 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
             "switch", "tag",
         ],
         "cargo" | "cola" => &[
-            "add", "apk", "bench", "build", "check", "chimera", "clean", "clippy", "doc",
-            "fetch", "fmt", "init", "install", "login", "logout", "maltego", "metadata", "new",
-            "package", "publish", "remove", "run", "search", "test", "tree", "update",
+            "add", "apk", "bench", "build", "check", "chimera", "clean", "clippy", "doc", "fetch",
+            "fmt", "init", "install", "login", "logout", "maltego", "metadata", "new", "package",
+            "publish", "remove", "run", "search", "test", "tree", "update",
         ],
         "rdza" => &[
-            "apply", "audit", "autopsy", "autoremove", "backend", "build", "bundle", "check",
-            "clean", "depends", "doctor", "download", "graph", "hold", "info", "install",
-            "key", "list", "lock", "meth", "outdated", "pack", "pin", "policy", "purge",
-            "rdepends", "remove", "repo", "run", "search", "show", "size", "snapshot", "sync",
-            "translate", "tui", "unhold", "update", "upgrade", "verify", "why",
+            "apply",
+            "audit",
+            "autopsy",
+            "autoremove",
+            "backend",
+            "build",
+            "bundle",
+            "check",
+            "clean",
+            "depends",
+            "doctor",
+            "download",
+            "graph",
+            "hold",
+            "info",
+            "install",
+            "key",
+            "list",
+            "lock",
+            "meth",
+            "outdated",
+            "pack",
+            "pin",
+            "policy",
+            "purge",
+            "rdepends",
+            "remove",
+            "repo",
+            "run",
+            "search",
+            "show",
+            "size",
+            "snapshot",
+            "sync",
+            "translate",
+            "tui",
+            "unhold",
+            "update",
+            "upgrade",
+            "verify",
+            "why",
         ],
         "swapsrv" => &["get", "info", "list", "put", "serve"],
+        "mouldc" => &["build", "check", "emit", "fmt", "run", "suggest"],
         "zlom" => &["backup", "doctor", "mux", "session", "sysmon", "watch"],
         "backup" => &["create", "delete", "list", "restore", "show", "verify"],
         "session" => &["delete", "list", "mux", "restore", "save", "show"],
         "mux" => &["attach", "detach", "kill", "list", "new", "windows"],
         "plugin" => &[
-            "disable", "enable", "fetch", "info", "install", "list", "publish", "run",
-            "search",
+            "disable", "enable", "fetch", "info", "install", "list", "publish", "run", "search",
         ],
         "tor" => &["off", "on", "status"],
         "config" => &["edit", "init", "path"],
@@ -95,11 +132,16 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
             "build", "exec", "images", "logs", "ps", "pull", "push", "run", "stop",
         ],
         "kubectl" => &["apply", "delete", "describe", "exec", "get", "logs"],
-        "systemctl" => &[
-            "disable", "enable", "restart", "start", "status", "stop",
-        ],
+        "systemctl" => &["disable", "enable", "restart", "start", "status", "stop"],
         "apt" | "apt-get" | "pkg" => &[
-            "autoremove", "install", "purge", "remove", "search", "show", "update", "upgrade",
+            "autoremove",
+            "install",
+            "purge",
+            "remove",
+            "search",
+            "show",
+            "update",
+            "upgrade",
         ],
         _ => &[],
     }
@@ -110,15 +152,46 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
 pub fn flags(command: &str) -> &'static [&'static str] {
     match command {
         "doctor" => &["--fix", "--help", "--json"],
-        "watch" => &["--debounce", "--exec", "--help", "--interval", "--max-events", "--polling", "--recursive", "--timeout", "-r"],
+        "watch" => &[
+            "--debounce",
+            "--exec",
+            "--help",
+            "--interval",
+            "--max-events",
+            "--polling",
+            "--recursive",
+            "--timeout",
+            "-r",
+        ],
         "session" => &["--help", "--mux"],
-        "sysmon" => &["--count", "--cpu-max", "--disk-max", "--help", "--interval", "--json", "--mem-max", "--top"],
-        "ls" => &["-a", "-d", "-h", "-l", "-r", "-R", "-S", "-t", "--all", "--color", "--help"],
+        "sysmon" => &[
+            "--count",
+            "--cpu-max",
+            "--disk-max",
+            "--help",
+            "--interval",
+            "--json",
+            "--mem-max",
+            "--top",
+        ],
+        "ls" => &[
+            "-a", "-d", "-h", "-l", "-r", "-R", "-S", "-t", "--all", "--color", "--help",
+        ],
         "cp" | "mv" => &["-f", "-i", "-n", "-r", "-u", "-v", "--help"],
         "rm" => &["-f", "-i", "-r", "-v", "--help"],
         "mkdir" => &["-p", "-v", "--help"],
         "grep" => &[
-            "-c", "-E", "-F", "-i", "-l", "-n", "-r", "-v", "-w", "--color", "--help",
+            "-c",
+            "-E",
+            "-F",
+            "-i",
+            "-l",
+            "-n",
+            "-r",
+            "-v",
+            "-w",
+            "--color",
+            "--help",
             "--include",
         ],
         "cat" => &["-A", "-b", "-E", "-n", "-s", "-T", "--help"],
@@ -137,34 +210,96 @@ pub fn flags(command: &str) -> &'static [&'static str] {
         "printf" => &["-v"],
         "set" => &["-e", "-u", "-x", "-o", "+e", "+u", "+x", "--"],
         "test" | "[" => &[
-            "-d", "-e", "-f", "-L", "-n", "-r", "-s", "-w", "-x", "-z", "-eq", "-ne", "-lt",
-            "-le", "-gt", "-ge",
+            "-d", "-e", "-f", "-L", "-n", "-r", "-s", "-w", "-x", "-z", "-eq", "-ne", "-lt", "-le",
+            "-gt", "-ge",
         ],
         "git" => &["-C", "-c", "--help", "--version"],
         "cargo" | "cola" => &[
-            "--all-targets", "--features", "--help", "--locked", "--offline", "--path",
-            "--release", "--target", "--version", "-p", "-q", "-v",
+            "--all-targets",
+            "--features",
+            "--help",
+            "--locked",
+            "--offline",
+            "--path",
+            "--release",
+            "--target",
+            "--version",
+            "-p",
+            "-q",
+            "-v",
         ],
         "rdza" => &[
-            "--allow-downgrade", "--dir", "--dry-run", "--force", "--help", "--json",
-            "--keep-extension", "--no-recommends", "--prefix", "--reinstall", "--simulate",
-            "--system", "--tor", "--version", "-s", "-y",
+            "--allow-downgrade",
+            "--dir",
+            "--dry-run",
+            "--force",
+            "--help",
+            "--json",
+            "--keep-extension",
+            "--no-recommends",
+            "--prefix",
+            "--reinstall",
+            "--simulate",
+            "--system",
+            "--tor",
+            "--version",
+            "-s",
+            "-y",
         ],
         "swapsrv" => &[
-            "--abi", "--allow-upload", "--arch", "--bind", "--config", "--executable",
-            "--force", "--help", "--keep-extension", "--kind", "--name", "--platform",
-            "--root", "--rustc", "--signature", "--token", "--translate", "--version",
+            "--abi",
+            "--allow-upload",
+            "--arch",
+            "--bind",
+            "--config",
+            "--executable",
+            "--force",
+            "--help",
+            "--keep-extension",
+            "--kind",
+            "--name",
+            "--platform",
+            "--root",
+            "--rustc",
+            "--signature",
+            "--token",
+            "--translate",
+            "--version",
         ],
         "zlom" => &[
-            "--clean-env", "--help", "--sandbox", "--timeout", "--unsafe", "--version", "-c",
+            "--clean-env",
+            "--help",
+            "--sandbox",
+            "--timeout",
+            "--unsafe",
+            "--version",
+            "-c",
         ],
         "translate" => &["--from", "--help", "--run", "--to", "--version", "-o"],
+        "mouldc" => &[
+            "--check",
+            "--file",
+            "--help",
+            "--json",
+            "--output",
+            "--release",
+            "--version",
+            "-o",
+        ],
         "tar" => &["-c", "-f", "-j", "-J", "-t", "-v", "-x", "-z"],
         "curl" => &[
             "-f", "-H", "-I", "-k", "-L", "-o", "-O", "-s", "-S", "-v", "-X", "--help",
         ],
         "ssh" => &["-i", "-l", "-p", "-v", "-X"],
-        "find" => &["-delete", "-exec", "-iname", "-maxdepth", "-name", "-print", "-type"],
+        "find" => &[
+            "-delete",
+            "-exec",
+            "-iname",
+            "-maxdepth",
+            "-name",
+            "-print",
+            "-type",
+        ],
         _ => &["--help", "--version"],
     }
 }
@@ -184,8 +319,14 @@ pub fn subcommand_flags(command: &str, sub: &str) -> &'static [&'static str] {
         ("git", "merge") => &["--abort", "--continue", "--no-ff", "--squash"],
         ("git", "clone") => &["--branch", "--depth", "--recurse-submodules"],
         ("rdza", "install") => &[
-            "--allow-downgrade", "--keep-extension", "--meth", "--no-recommends", "--prefix",
-            "--reinstall", "-s", "-y",
+            "--allow-downgrade",
+            "--keep-extension",
+            "--meth",
+            "--no-recommends",
+            "--prefix",
+            "--reinstall",
+            "-s",
+            "-y",
         ],
         ("rdza", "list") => &["--installed", "--upgradable"],
         ("rdza", "audit") => &["--json", "--licenses", "--network", "--run", "--strict"],
@@ -193,18 +334,41 @@ pub fn subcommand_flags(command: &str, sub: &str) -> &'static [&'static str] {
         ("cola", "build") => &["--apk", "--features", "--release", "--target", "-p"],
         ("cola", "apk") => &["build", "check", "install", "run"],
         ("swapsrv", "serve") => &["--allow-upload", "--bind", "--config", "--root", "--token"],
-        ("swapsrv", "put") => &["--abi", "--arch", "--executable", "--force",
-            "--keep-extension", "--kind", "--name", "--platform", "--rustc", "--signature"],
-        ("swapsrv", "get") => &["--executable", "--keep-extension", "--kind",
-            "--platform", "--translate"],
+        ("swapsrv", "put") => &[
+            "--abi",
+            "--arch",
+            "--executable",
+            "--force",
+            "--keep-extension",
+            "--kind",
+            "--name",
+            "--platform",
+            "--rustc",
+            "--signature",
+        ],
+        ("swapsrv", "get") => &[
+            "--executable",
+            "--keep-extension",
+            "--kind",
+            "--platform",
+            "--translate",
+        ],
         ("swapsrv", "list") | ("swapsrv", "info") => &["--kind", "--platform"],
-        ("plugin", "publish") | ("plugin", "fetch") => {
-            &["--force", "--native-so", "--name", "--platform", "--version"]
-        }
+        ("plugin", "publish") | ("plugin", "fetch") => &[
+            "--force",
+            "--native-so",
+            "--name",
+            "--platform",
+            "--version",
+        ],
         ("plugin", "install") => &["--force", "--from-swapsrv"],
         ("backup", "create") => &["--keep"],
         ("backup", "restore") => &["--force"],
         ("plugin", "run") => &["--trust-native"],
+        ("mouldc", "build") => &["--output", "--release", "-o"],
+        ("mouldc", "emit") => &["--output", "-o"],
+        ("mouldc", "fmt") => &["--check", "--output", "-o"],
+        ("mouldc", "suggest") => &["--file", "--json"],
         _ => &[],
     }
 }
@@ -216,8 +380,21 @@ pub fn takes_package(command: &str, sub: Option<&str>) -> bool {
         && matches!(
             sub,
             Some(
-                "remove" | "purge" | "info" | "show" | "depends" | "rdepends" | "policy"
-                    | "hold" | "unhold" | "pin" | "why" | "size" | "verify" | "run" | "graph"
+                "remove"
+                    | "purge"
+                    | "info"
+                    | "show"
+                    | "depends"
+                    | "rdepends"
+                    | "policy"
+                    | "hold"
+                    | "unhold"
+                    | "pin"
+                    | "why"
+                    | "size"
+                    | "verify"
+                    | "run"
+                    | "graph"
             )
         )
 }
@@ -265,6 +442,110 @@ pub fn history_words(history: &[String], prefix: &str) -> Vec<String> {
     out
 }
 
+/// Słowa języka MOULD do podpowiedzi w kodzie .mould: słowa kluczowe,
+/// typy, stdlib, capability i metody (jak `mouldc suggest`).
+pub fn mould_words() -> &'static [&'static str] {
+    &[
+        "and",
+        "break",
+        "capabilities",
+        "catch",
+        "class",
+        "continue",
+        "else",
+        "false",
+        "finally",
+        "fn",
+        "for",
+        "if",
+        "in",
+        "let",
+        "manifest",
+        "mould",
+        "mut",
+        "not",
+        "or",
+        "return",
+        "self",
+        "static",
+        "throw",
+        "true",
+        "try",
+        "var",
+        "while",
+        "bool",
+        "dict",
+        "float",
+        "int",
+        "list",
+        "string",
+        "void",
+        "abs",
+        "ceil",
+        "env_get",
+        "exec_cmd",
+        "floor",
+        "len",
+        "max",
+        "min",
+        "net_fetch",
+        "pow",
+        "print",
+        "range",
+        "read_file",
+        "round",
+        "sqrt",
+        "str",
+        "write_file",
+        "env",
+        "exec",
+        "fs_read",
+        "fs_write",
+        "network",
+        "append",
+        "contains",
+        "ends_with",
+        "filter",
+        "first",
+        "get",
+        "has_key",
+        "is_empty",
+        "join",
+        "keys",
+        "last",
+        "lower",
+        "map",
+        "pop",
+        "push",
+        "replace",
+        "reverse",
+        "sort",
+        "split",
+        "starts_with",
+        "trim",
+        "upper",
+        "values",
+    ]
+}
+
+/// Dopełnienie słowa kodu MOULD: prefiks z tabel, a gdy nic nie
+/// pasuje, poprawka literówki did-you-mean.
+pub fn mould_candidates(word: &str) -> Vec<String> {
+    let mut out: Vec<String> = mould_words()
+        .iter()
+        .filter(|candidate| candidate.starts_with(word) && **candidate != word)
+        .map(|candidate| candidate.to_string())
+        .collect();
+    if out.is_empty() && !word.is_empty() {
+        if let Some(fix) = did_you_mean(word, mould_words()) {
+            out.push(fix.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Kandydaci dopełnienia słowa `word` w kontekście komendy `command`
 /// i opcjonalnej subkomendy: flagi, subkomendy, pakiety, historia.
 pub fn argument_candidates(
@@ -292,6 +573,9 @@ pub fn argument_candidates(
                 out.push(sub.to_string());
             }
         }
+    } else if command == "mouldc" && sub == Some("suggest") && !word.starts_with('-') {
+        // Kod .mould: słowa kluczowe/stdlib/capability + literówki.
+        out = mould_candidates(word);
     } else if takes_package(command, sub) {
         for package in packages {
             if package.starts_with(word) {
@@ -324,21 +608,18 @@ pub fn smart_ghost(line: &str, commands: &[String]) -> Option<String> {
         let candidates: Vec<&str> = commands.iter().map(|c| c.as_str()).collect();
         if let Some(fix) = did_you_mean(last, &candidates) {
             if fix.starts_with(last) {
-                return Some(fix[last.len()..].to_string());
+                return fix.strip_prefix(last).map(str::to_string);
             }
         }
         return None;
     }
     let command = words[0];
-    let sub = if words.len() > 2 { Some(words[1]) } else { None };
-    let candidates = argument_candidates(
-        command,
-        sub,
-        last,
-        words.len() == 2,
-        &[],
-        &[],
-    );
+    let sub = if words.len() > 2 {
+        Some(words[1])
+    } else {
+        None
+    };
+    let candidates = argument_candidates(command, sub, last, words.len() == 2, &[], &[]);
     if candidates.len() == 1 && candidates[0].starts_with(last) {
         return Some(candidates[0][last.len()..].to_string());
     }
@@ -394,6 +675,29 @@ mod tests {
         ];
         let out = history_words(&history, "raport");
         assert_eq!(out, vec!["raport-final.txt", "raport.txt"]);
+    }
+
+    #[test]
+    fn mouldc_and_mould_code_suggestions() {
+        let out = argument_candidates("mouldc", None, "su", true, &[], &[]);
+        assert_eq!(out, vec!["suggest"]);
+        let out = argument_candidates("mouldc", Some("fmt"), "--ch", false, &[], &[]);
+        assert_eq!(out, vec!["--check"]);
+        let out = argument_candidates("mouldc", Some("suggest"), "pr", false, &[], &[]);
+        assert!(out.contains(&"print".to_string()));
+        let out = argument_candidates("mouldc", Some("suggest"), "prnt", false, &[], &[]);
+        assert_eq!(out, vec!["print"]); // literówka
+        let out = argument_candidates("mouldc", Some("suggest"), "cap", false, &[], &[]);
+        assert!(out.contains(&"capabilities".to_string()));
+        let commands = vec!["mouldc".to_string()];
+        assert_eq!(
+            smart_ghost("mouldc sugges", &commands).as_deref(),
+            Some("t")
+        );
+        assert_eq!(
+            smart_ghost("mouldc fmt --chec", &commands).as_deref(),
+            Some("k")
+        );
     }
 
     #[test]

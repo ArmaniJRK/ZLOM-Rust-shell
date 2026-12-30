@@ -5,6 +5,9 @@ use crate::{Error, Language, MAX_OUTPUT_BYTES};
 use std::collections::{HashMap, HashSet};
 
 pub fn emit(program: &Program, lang: Language) -> Result<String, Error> {
+    if lang == Language::Mould {
+        return crate::mould::emit_mould(program);
+    }
     // IR może pochodzić też spoza parsera (publiczne generate()):
     // walidujemy głębokość, operatory, nazwy i literały liczbowe,
     // żeby ręcznie zbudowane IR nie wstrzyknęło kodu do wyniku
@@ -23,7 +26,7 @@ pub fn emit(program: &Program, lang: Language) -> Result<String, Error> {
     }
     let brace = matches!(
         lang,
-        Language::Rust | Language::Kotlin | Language::C | Language::Cpp
+        Language::Rust | Language::Kotlin | Language::C | Language::Cpp | Language::Mould
     );
     if brace {
         if lang == Language::C {
@@ -57,7 +60,7 @@ pub fn emit(program: &Program, lang: Language) -> Result<String, Error> {
         }
         if program.has_top_level() {
             let header = match lang {
-                Language::Rust => "fn main() {",
+                Language::Rust | Language::Mould => "fn main() {",
                 Language::Kotlin => "fun main() {",
                 Language::C | Language::Cpp => "int main() {",
                 _ => unreachable!(),
@@ -170,7 +173,9 @@ fn validate_program(program: &Program) -> Result<(), Error> {
     fn check_op(op: &Option<String>) -> Result<(), Error> {
         match op.as_deref() {
             None | Some("+" | "-" | "*" | "/" | "%") => Ok(()),
-            Some(other) => Err(Error::msg(&format!("invalid assignment operator in IR: {other:?}"))),
+            Some(other) => Err(Error::msg(&format!(
+                "invalid assignment operator in IR: {other:?}"
+            ))),
         }
     }
     let mut stack: Vec<Node> = Vec::new();
@@ -286,9 +291,11 @@ fn validate_program(program: &Program) -> Result<(), Error> {
                         }
                     }
                     Expr::Bin(l, op, r) => {
-                        if !["+", "-", "*", "/", "%", "//", "**", "==", "!=", "<", ">",
-                              "<=", ">=", "&&", "||", "in", "not_in", "to"]
-                            .contains(&op.as_str())
+                        if ![
+                            "+", "-", "*", "/", "%", "//", "**", "==", "!=", "<", ">", "<=", ">=",
+                            "&&", "||", "in", "not_in", "to",
+                        ]
+                        .contains(&op.as_str())
                         {
                             return Err(Error::msg(&format!("invalid operator in IR: {op:?}")));
                         }
@@ -297,7 +304,9 @@ fn validate_program(program: &Program) -> Result<(), Error> {
                     }
                     Expr::Unary(op, inner) => {
                         if !["-", "!"].contains(&op.as_str()) {
-                            return Err(Error::msg(&format!("invalid unary operator in IR: {op:?}")));
+                            return Err(Error::msg(&format!(
+                                "invalid unary operator in IR: {op:?}"
+                            )));
                         }
                         stack.push(Node::Expr(inner, d));
                     }
@@ -317,15 +326,49 @@ fn validate_program(program: &Program) -> Result<(), Error> {
                         stack.push(Node::Expr(idx, d));
                     }
                     Expr::Method(obj, m, args) => {
-                        if !["upper", "lower", "trim", "split", "join", "replace",
-                              "contains", "starts_with", "ends_with", "append", "pop",
-                              "len", "keys", "values", "sort", "reverse", "map",
-                              "filter", "sum", "min", "max", "first", "last",
-                              "index_of", "insert", "remove_at", "slice",
-                              "capitalize", "title", "is_empty", "get", "has_key",
-                              "repeat", "any", "all", "each", "find", "count_of",
-                              "abs", "reduce"]
-                            .contains(&m.as_str())
+                        if ![
+                            "upper",
+                            "lower",
+                            "trim",
+                            "split",
+                            "join",
+                            "replace",
+                            "contains",
+                            "starts_with",
+                            "ends_with",
+                            "append",
+                            "pop",
+                            "len",
+                            "keys",
+                            "values",
+                            "sort",
+                            "reverse",
+                            "map",
+                            "filter",
+                            "sum",
+                            "min",
+                            "max",
+                            "first",
+                            "last",
+                            "index_of",
+                            "insert",
+                            "remove_at",
+                            "slice",
+                            "capitalize",
+                            "title",
+                            "is_empty",
+                            "get",
+                            "has_key",
+                            "repeat",
+                            "any",
+                            "all",
+                            "each",
+                            "find",
+                            "count_of",
+                            "abs",
+                            "reduce",
+                        ]
+                        .contains(&m.as_str())
                         {
                             return Err(Error::msg(&format!("invalid method in IR: {m:?}")));
                         }
@@ -420,7 +463,13 @@ fn validate_program(program: &Program) -> Result<(), Error> {
                             stack.push(Node::Stmt(st, d));
                         }
                     }
-                    Stmt::ForRange { var, start, end, step, body } => {
+                    Stmt::ForRange {
+                        var,
+                        start,
+                        end,
+                        step,
+                        body,
+                    } => {
                         check_ident(var)?;
                         stack.push(Node::Expr(start, d));
                         stack.push(Node::Expr(end, d));
@@ -444,7 +493,12 @@ fn validate_program(program: &Program) -> Result<(), Error> {
                         }
                     }
                     Stmt::ExprStmt(e) | Stmt::Throw(e) => stack.push(Node::Expr(e, d)),
-                    Stmt::Try { body, err_var, handler, finally } => {
+                    Stmt::Try {
+                        body,
+                        err_var,
+                        handler,
+                        finally,
+                    } => {
                         if let Some(name) = err_var {
                             check_ident(name)?;
                         }
@@ -452,13 +506,23 @@ fn validate_program(program: &Program) -> Result<(), Error> {
                             stack.push(Node::Stmt(st, d));
                         }
                     }
-                    Stmt::SetIndex { target, index, op, value } => {
+                    Stmt::SetIndex {
+                        target,
+                        index,
+                        op,
+                        value,
+                    } => {
                         check_op(op)?;
                         stack.push(Node::Expr(target, d));
                         stack.push(Node::Expr(index, d));
                         stack.push(Node::Expr(value, d));
                     }
-                    Stmt::SetField { target, field, op, value } => {
+                    Stmt::SetField {
+                        target,
+                        field,
+                        op,
+                        value,
+                    } => {
                         check_ident(field)?;
                         check_op(op)?;
                         stack.push(Node::Expr(target, d));
@@ -471,7 +535,6 @@ fn validate_program(program: &Program) -> Result<(), Error> {
     }
     Ok(())
 }
-
 
 /// Kontekst literalu stringa przy emisji (patrz Ctx::escape_ctx).
 #[derive(Clone, Copy, PartialEq)]
@@ -492,77 +555,343 @@ enum Esc {
 /// emitter sam używa (przykrycie ich zmieniłoby znaczenie kodu).
 fn is_reserved(lang: Language, name: &str) -> bool {
     let words: &[&str] = match lang {
-        Language::Rust => &[
-            "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
-            "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop",
-            "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static",
-            "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
-            "abstract", "become", "box", "do", "final", "macro", "override", "priv",
-            "typeof", "unsized", "virtual", "yield", "try", "union", "gen",
-            "format", "println", "print", "vec", "panic",
+        Language::Rust | Language::Mould => &[
+            "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+            "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
+            "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+            "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become",
+            "box", "do", "final", "macro", "override", "priv", "typeof", "unsized", "virtual",
+            "yield", "try", "union", "gen", "format", "println", "print", "vec", "panic",
         ],
         Language::Python => &[
-            "False", "None", "True", "and", "as", "assert", "async", "await", "break",
-            "class", "continue", "def", "del", "elif", "else", "except", "finally", "for",
-            "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or",
-            "pass", "raise", "return", "try", "while", "with", "yield", "match", "case",
-            "print", "range", "len", "list", "dict", "str", "int", "float", "abs", "min",
-            "max", "round", "sorted", "reversed", "Exception",
+            "False",
+            "None",
+            "True",
+            "and",
+            "as",
+            "assert",
+            "async",
+            "await",
+            "break",
+            "class",
+            "continue",
+            "def",
+            "del",
+            "elif",
+            "else",
+            "except",
+            "finally",
+            "for",
+            "from",
+            "global",
+            "if",
+            "import",
+            "in",
+            "is",
+            "lambda",
+            "nonlocal",
+            "not",
+            "or",
+            "pass",
+            "raise",
+            "return",
+            "try",
+            "while",
+            "with",
+            "yield",
+            "match",
+            "case",
+            "print",
+            "range",
+            "len",
+            "list",
+            "dict",
+            "str",
+            "int",
+            "float",
+            "abs",
+            "min",
+            "max",
+            "round",
+            "sorted",
+            "reversed",
+            "Exception",
         ],
         Language::Ruby => &[
             "alias", "and", "begin", "BEGIN", "break", "case", "class", "def", "do", "else",
-            "elsif", "end", "END", "ensure", "false", "for", "if", "in", "module", "next",
-            "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then",
-            "true", "undef", "unless", "until", "when", "while", "yield",
-            "puts", "print", "raise",
+            "elsif", "end", "END", "ensure", "false", "for", "if", "in", "module", "next", "nil",
+            "not", "or", "redo", "rescue", "retry", "return", "self", "super", "then", "true",
+            "undef", "unless", "until", "when", "while", "yield", "puts", "print", "raise",
         ],
         Language::JavaScript => &[
-            "break", "case", "catch", "class", "const", "continue", "debugger", "default",
-            "delete", "do", "else", "export", "extends", "false", "finally", "for",
-            "function", "if", "import", "in", "instanceof", "new", "null", "return",
-            "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
-            "while", "with", "yield", "let", "static", "enum", "await", "implements",
-            "package", "protected", "interface", "private", "public", "abstract", "boolean",
-            "byte", "char", "double", "final", "float", "goto", "int", "long", "native",
-            "short", "synchronized", "transient", "volatile", "arguments", "eval",
-            "console", "process", "Math", "Object", "Number", "String", "Boolean", "Array",
-            "JSON", "undefined", "NaN", "Infinity",
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "debugger",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "export",
+            "extends",
+            "false",
+            "finally",
+            "for",
+            "function",
+            "if",
+            "import",
+            "in",
+            "instanceof",
+            "new",
+            "null",
+            "return",
+            "super",
+            "switch",
+            "this",
+            "throw",
+            "true",
+            "try",
+            "typeof",
+            "var",
+            "void",
+            "while",
+            "with",
+            "yield",
+            "let",
+            "static",
+            "enum",
+            "await",
+            "implements",
+            "package",
+            "protected",
+            "interface",
+            "private",
+            "public",
+            "abstract",
+            "boolean",
+            "byte",
+            "char",
+            "double",
+            "final",
+            "float",
+            "goto",
+            "int",
+            "long",
+            "native",
+            "short",
+            "synchronized",
+            "transient",
+            "volatile",
+            "arguments",
+            "eval",
+            "console",
+            "process",
+            "Math",
+            "Object",
+            "Number",
+            "String",
+            "Boolean",
+            "Array",
+            "JSON",
+            "undefined",
+            "NaN",
+            "Infinity",
         ],
         Language::Kotlin => &[
-            "as", "break", "class", "continue", "do", "else", "false", "for", "fun", "if",
-            "in", "interface", "is", "null", "object", "package", "return", "super", "this",
-            "throw", "true", "try", "typealias", "typeof", "val", "var", "when", "while",
-            "by", "catch", "constructor", "delegate", "dynamic", "field", "finally", "get",
-            "import", "init", "param", "property", "receiver", "set", "setparam", "where",
-            "actual", "abstract", "annotation", "companion", "const", "crossinline", "data",
-            "enum", "expect", "external", "final", "infix", "inline", "inner", "internal",
-            "lateinit", "noinline", "open", "operator", "out", "override", "private",
-            "protected", "public", "reified", "sealed", "suspend", "tailrec", "vararg", "it",
-            "println", "print", "Math", "Exception", "Regex",
+            "as",
+            "break",
+            "class",
+            "continue",
+            "do",
+            "else",
+            "false",
+            "for",
+            "fun",
+            "if",
+            "in",
+            "interface",
+            "is",
+            "null",
+            "object",
+            "package",
+            "return",
+            "super",
+            "this",
+            "throw",
+            "true",
+            "try",
+            "typealias",
+            "typeof",
+            "val",
+            "var",
+            "when",
+            "while",
+            "by",
+            "catch",
+            "constructor",
+            "delegate",
+            "dynamic",
+            "field",
+            "finally",
+            "get",
+            "import",
+            "init",
+            "param",
+            "property",
+            "receiver",
+            "set",
+            "setparam",
+            "where",
+            "actual",
+            "abstract",
+            "annotation",
+            "companion",
+            "const",
+            "crossinline",
+            "data",
+            "enum",
+            "expect",
+            "external",
+            "final",
+            "infix",
+            "inline",
+            "inner",
+            "internal",
+            "lateinit",
+            "noinline",
+            "open",
+            "operator",
+            "out",
+            "override",
+            "private",
+            "protected",
+            "public",
+            "reified",
+            "sealed",
+            "suspend",
+            "tailrec",
+            "vararg",
+            "it",
+            "println",
+            "print",
+            "Math",
+            "Exception",
+            "Regex",
         ],
         Language::C => &[
             "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
             "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
-            "register", "restrict", "return", "short", "signed", "sizeof", "static",
-            "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while",
-            "bool", "true", "false", "NULL",
-            "printf", "puts", "strlen", "pow", "fabs", "fmin", "fmax", "round", "sqrt",
-            "floor", "ceil", "sin", "cos", "tan", "log", "exp",
+            "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct",
+            "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool", "true",
+            "false", "NULL", "printf", "puts", "strlen", "pow", "fabs", "fmin", "fmax", "round",
+            "sqrt", "floor", "ceil", "sin", "cos", "tan", "log", "exp",
         ],
         Language::Cpp => &[
-            "alignas", "alignof", "and", "asm", "auto", "bool", "break", "case", "catch",
-            "char", "class", "concept", "const", "constexpr", "consteval", "constinit",
-            "continue", "co_await", "co_return", "co_yield", "decltype", "default", "delete",
-            "do", "double", "else", "enum", "explicit", "export", "extern", "false", "float",
-            "for", "friend", "goto", "if", "inline", "int", "long", "mutable", "namespace",
-            "new", "noexcept", "nullptr", "operator", "private", "protected", "public",
-            "register", "requires", "return", "short", "signed", "sizeof", "static",
-            "static_assert", "struct", "switch", "template", "this", "throw", "true", "try",
-            "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void",
-            "volatile", "wchar_t", "while", "override", "final", "import", "module",
-            "std", "cout", "endl", "string", "vector", "map", "runtime_error", "exception",
-            "to_string", "printf", "puts", "pow", "fabs", "fmin", "fmax", "round", "sqrt",
-            "floor", "ceil", "sin", "cos", "tan", "log", "exp",
+            "alignas",
+            "alignof",
+            "and",
+            "asm",
+            "auto",
+            "bool",
+            "break",
+            "case",
+            "catch",
+            "char",
+            "class",
+            "concept",
+            "const",
+            "constexpr",
+            "consteval",
+            "constinit",
+            "continue",
+            "co_await",
+            "co_return",
+            "co_yield",
+            "decltype",
+            "default",
+            "delete",
+            "do",
+            "double",
+            "else",
+            "enum",
+            "explicit",
+            "export",
+            "extern",
+            "false",
+            "float",
+            "for",
+            "friend",
+            "goto",
+            "if",
+            "inline",
+            "int",
+            "long",
+            "mutable",
+            "namespace",
+            "new",
+            "noexcept",
+            "nullptr",
+            "operator",
+            "private",
+            "protected",
+            "public",
+            "register",
+            "requires",
+            "return",
+            "short",
+            "signed",
+            "sizeof",
+            "static",
+            "static_assert",
+            "struct",
+            "switch",
+            "template",
+            "this",
+            "throw",
+            "true",
+            "try",
+            "typedef",
+            "typeid",
+            "typename",
+            "union",
+            "unsigned",
+            "using",
+            "virtual",
+            "void",
+            "volatile",
+            "wchar_t",
+            "while",
+            "override",
+            "final",
+            "import",
+            "module",
+            "std",
+            "cout",
+            "endl",
+            "string",
+            "vector",
+            "map",
+            "runtime_error",
+            "exception",
+            "to_string",
+            "printf",
+            "puts",
+            "pow",
+            "fabs",
+            "fmin",
+            "fmax",
+            "round",
+            "sqrt",
+            "floor",
+            "ceil",
+            "sin",
+            "cos",
+            "tan",
+            "log",
+            "exp",
         ],
     };
     words.contains(&name)
@@ -619,7 +948,12 @@ fn literal_type(e: &Expr) -> Option<Type> {
                 .unwrap_or(Type::Int),
         ),
         Expr::Dict(pairs) => Type::Dict(
-            Box::new(pairs.first().and_then(|(k, _)| literal_type(k)).unwrap_or(Type::Str)),
+            Box::new(
+                pairs
+                    .first()
+                    .and_then(|(k, _)| literal_type(k))
+                    .unwrap_or(Type::Str),
+            ),
             Box::new(
                 pairs
                     .iter()
@@ -631,7 +965,10 @@ fn literal_type(e: &Expr) -> Option<Type> {
         Expr::New(class, _) => Type::Named(class.clone()),
         Expr::Range { .. } => Type::list_of(Type::Int),
         Expr::Lambda { params, .. } => Type::Func(
-            params.iter().map(|(_, t)| t.clone().unwrap_or(Type::Int)).collect(),
+            params
+                .iter()
+                .map(|(_, t)| t.clone().unwrap_or(Type::Int))
+                .collect(),
             Box::new(Type::Int),
         ),
         Expr::Unary(op, inner) => {
@@ -642,9 +979,7 @@ fn literal_type(e: &Expr) -> Option<Type> {
             }
         }
         Expr::Bin(l, op, r) => match op.as_str() {
-            "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | "in" | "not_in" => {
-                Type::Bool
-            }
+            "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | "in" | "not_in" => Type::Bool,
             "+" if literal_type(l) == Some(Type::Str) || literal_type(r) == Some(Type::Str) => {
                 Type::Str
             }
@@ -754,7 +1089,13 @@ fn walk_stmts(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
                 walk_expr(cond, f);
                 walk_stmts(body, f);
             }
-            Stmt::ForRange { start, end, step, body, .. } => {
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
                 walk_expr(start, f);
                 walk_expr(end, f);
                 if let Some(step) = step {
@@ -767,12 +1108,22 @@ fn walk_stmts(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
                 walk_stmts(body, f);
             }
             Stmt::Return(Some(e)) | Stmt::ExprStmt(e) | Stmt::Throw(e) => walk_expr(e, f),
-            Stmt::Try { body, handler, finally, .. } => {
+            Stmt::Try {
+                body,
+                handler,
+                finally,
+                ..
+            } => {
                 walk_stmts(body, f);
                 walk_stmts(handler, f);
                 walk_stmts(finally, f);
             }
-            Stmt::SetIndex { target, index, value, .. } => {
+            Stmt::SetIndex {
+                target,
+                index,
+                value,
+                ..
+            } => {
                 walk_expr(target, f);
                 walk_expr(index, f);
                 walk_expr(value, f);
@@ -809,7 +1160,10 @@ fn walk_program(program: &Program, f: &mut dyn FnMut(&Expr)) {
 }
 
 /// Zmienne wolne ciała domknięcia: (czytane, przypisywane).
-fn free_vars(body: &[Stmt], params: &[(String, Option<Type>)]) -> (HashSet<String>, HashSet<String>) {
+fn free_vars(
+    body: &[Stmt],
+    params: &[(String, Option<Type>)],
+) -> (HashSet<String>, HashSet<String>) {
     let mut locals: HashSet<String> = params.iter().map(|(n, _)| n.clone()).collect();
     // deklaracje lokalne w całym ciele (przybliżenie zakresu)
     fn collect_locals(stmts: &[Stmt], locals: &mut HashSet<String>) {
@@ -830,7 +1184,12 @@ fn free_vars(body: &[Stmt], params: &[(String, Option<Type>)]) -> (HashSet<Strin
                     locals.insert(var.clone());
                     collect_locals(body, locals);
                 }
-                Stmt::Try { body, handler, finally, .. } => {
+                Stmt::Try {
+                    body,
+                    handler,
+                    finally,
+                    ..
+                } => {
                     collect_locals(body, locals);
                     collect_locals(handler, locals);
                     collect_locals(finally, locals);
@@ -862,7 +1221,12 @@ fn free_vars(body: &[Stmt], params: &[(String, Option<Type>)]) -> (HashSet<Strin
                 Stmt::While { body, .. }
                 | Stmt::ForRange { body, .. }
                 | Stmt::ForEach { body, .. } => collect_assigned(body, locals, out),
-                Stmt::Try { body, handler, finally, .. } => {
+                Stmt::Try {
+                    body,
+                    handler,
+                    finally,
+                    ..
+                } => {
                     collect_assigned(body, locals, out);
                     collect_assigned(handler, locals, out);
                     collect_assigned(finally, locals, out);
@@ -906,20 +1270,19 @@ impl Ctx {
             }
             _ => {}
         });
-        let resolve_params = |params: &[(String, Option<Type>)],
-                              sites: Option<&Vec<Option<Type>>>|
-         -> Vec<Type> {
-            params
-                .iter()
-                .enumerate()
-                .map(|(i, (_, ty))| {
-                    ty.clone()
-                        .filter(|t| *t != Type::Unknown)
-                        .or_else(|| sites.and_then(|s| s.get(i).cloned().flatten()))
-                        .unwrap_or(Type::Int)
-                })
-                .collect()
-        };
+        let resolve_params =
+            |params: &[(String, Option<Type>)], sites: Option<&Vec<Option<Type>>>| -> Vec<Type> {
+                params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, ty))| {
+                        ty.clone()
+                            .filter(|t| *t != Type::Unknown)
+                            .or_else(|| sites.and_then(|s| s.get(i).cloned().flatten()))
+                            .unwrap_or(Type::Int)
+                    })
+                    .collect()
+            };
         let mut func_ret = HashMap::new();
         let mut func_params = HashMap::new();
         let mut closure_vars = HashSet::new();
@@ -932,8 +1295,7 @@ impl Ctx {
                             match stmt {
                                 Stmt::Return(Some(e)) => return Some(e),
                                 Stmt::If { then, els, .. } => {
-                                    if let Some(e) =
-                                        find_return(then).or_else(|| find_return(els))
+                                    if let Some(e) = find_return(then).or_else(|| find_return(els))
                                     {
                                         return Some(e);
                                     }
@@ -959,11 +1321,7 @@ impl Ctx {
                         Some(Expr::Var(name)) => {
                             // lokalne domknięcie o tej nazwie?
                             let mut found = None;
-                            fn scan(
-                                stmts: &[Stmt],
-                                name: &str,
-                                found: &mut Option<Type>,
-                            ) {
+                            fn scan(stmts: &[Stmt], name: &str, found: &mut Option<Type>) {
                                 for stmt in stmts {
                                     match stmt {
                                         Stmt::Let {
@@ -974,9 +1332,7 @@ impl Ctx {
                                             *found = Some(Type::Func(
                                                 params
                                                     .iter()
-                                                    .map(|(_, t)| {
-                                                        t.clone().unwrap_or(Type::Int)
-                                                    })
+                                                    .map(|(_, t)| t.clone().unwrap_or(Type::Int))
                                                     .collect(),
                                                 Box::new(infer_ret(&Function::new(
                                                     String::new(),
@@ -992,10 +1348,13 @@ impl Ctx {
                                         }
                                         Stmt::While { body, .. }
                                         | Stmt::ForRange { body, .. }
-                                        | Stmt::ForEach { body, .. } => {
-                                            scan(body, name, found)
-                                        }
-                                        Stmt::Try { body, handler, finally, .. } => {
+                                        | Stmt::ForEach { body, .. } => scan(body, name, found),
+                                        Stmt::Try {
+                                            body,
+                                            handler,
+                                            finally,
+                                            ..
+                                        } => {
                                             scan(body, name, found);
                                             scan(handler, name, found);
                                             scan(finally, name, found);
@@ -1018,10 +1377,15 @@ impl Ctx {
             }
         }
         // domknięcia przypisane do nazw (na dowolnym poziomie)
+        #[allow(clippy::type_complexity)]
         fn collect_closures(stmts: &[Stmt], out: &mut Vec<(String, Vec<(String, Option<Type>)>)>) {
             for stmt in stmts {
                 match stmt {
-                    Stmt::Let { name, value: Expr::Lambda { params, body }, .. } => {
+                    Stmt::Let {
+                        name,
+                        value: Expr::Lambda { params, body },
+                        ..
+                    } => {
                         out.push((name.clone(), params.clone()));
                         collect_closures(body, out);
                     }
@@ -1032,7 +1396,12 @@ impl Ctx {
                     Stmt::While { body, .. }
                     | Stmt::ForRange { body, .. }
                     | Stmt::ForEach { body, .. } => collect_closures(body, out),
-                    Stmt::Try { body, handler, finally, .. } => {
+                    Stmt::Try {
+                        body,
+                        handler,
+                        finally,
+                        ..
+                    } => {
                         collect_closures(body, out);
                         collect_closures(handler, out);
                         collect_closures(finally, out);
@@ -1101,9 +1470,13 @@ impl Ctx {
                             ) {
                                 for stmt in stmts {
                                     match stmt {
-                                        Stmt::SetField { target, field: f, op, value }
-                                            if f == field
-                                                && matches!(target, Expr::Var(n) if n == "self") =>
+                                        Stmt::SetField {
+                                            target,
+                                            field: f,
+                                            op,
+                                            value,
+                                        } if f == field
+                                            && matches!(target, Expr::Var(n) if n == "self") =>
                                         {
                                             if op.is_some() {
                                                 *found = Some(Type::Int);
@@ -1131,7 +1504,12 @@ impl Ctx {
                                         | Stmt::ForEach { body, .. } => {
                                             scan(body, field, param_names, param_tys, found)
                                         }
-                                        Stmt::Try { body, handler, finally, .. } => {
+                                        Stmt::Try {
+                                            body,
+                                            handler,
+                                            finally,
+                                            ..
+                                        } => {
                                             scan(body, field, param_names, param_tys, found);
                                             scan(handler, field, param_names, param_tys, found);
                                             scan(finally, field, param_names, param_tys, found);
@@ -1140,7 +1518,13 @@ impl Ctx {
                                     }
                                 }
                             }
-                            scan(body, &field.name, &ctor_param_names, &ctor_params, &mut found);
+                            scan(
+                                body,
+                                &field.name,
+                                &ctor_param_names,
+                                &ctor_params,
+                                &mut found,
+                            );
                             if found.is_some() {
                                 ty = found;
                                 break 'outer;
@@ -1153,10 +1537,8 @@ impl Ctx {
                         field.default.clone(),
                     ));
                 }
-                let ctor_params_named: Vec<(String, Type)> = ctor_param_names
-                    .into_iter()
-                    .zip(ctor_params)
-                    .collect();
+                let ctor_params_named: Vec<(String, Type)> =
+                    ctor_param_names.into_iter().zip(ctor_params).collect();
                 let mut methods = HashMap::new();
                 for m in &c.methods {
                     let ptys = resolve_params(&m.params, None);
@@ -1165,7 +1547,11 @@ impl Ctx {
                 }
                 classes.insert(
                     c.name.clone(),
-                    ClassInfo { fields, ctor_params: ctor_params_named, methods },
+                    ClassInfo {
+                        fields,
+                        ctor_params: ctor_params_named,
+                        methods,
+                    },
                 );
             }
         }
@@ -1242,7 +1628,10 @@ impl Ctx {
                     }
                 }
                 Stmt::If { then, els, .. } => {
-                    if let Some(t) = self.infer_body_ret(then).or_else(|| self.infer_body_ret(els)) {
+                    if let Some(t) = self
+                        .infer_body_ret(then)
+                        .or_else(|| self.infer_body_ret(els))
+                    {
                         return Some(t);
                     }
                 }
@@ -1253,7 +1642,12 @@ impl Ctx {
                         return Some(t);
                     }
                 }
-                Stmt::Try { body, handler, finally, .. } => {
+                Stmt::Try {
+                    body,
+                    handler,
+                    finally,
+                    ..
+                } => {
                     if let Some(t) = self
                         .infer_body_ret(body)
                         .or_else(|| self.infer_body_ret(handler))
@@ -1292,7 +1686,13 @@ impl Ctx {
                     Self::collect_reassigned_expr(cond, set);
                     Self::collect_reassigned(body, set);
                 }
-                Stmt::ForRange { start, end, step, body, .. } => {
+                Stmt::ForRange {
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
                     Self::collect_reassigned_expr(start, set);
                     Self::collect_reassigned_expr(end, set);
                     if let Some(step) = step {
@@ -1304,12 +1704,22 @@ impl Ctx {
                     Self::collect_reassigned_expr(iter, set);
                     Self::collect_reassigned(body, set);
                 }
-                Stmt::Try { body, handler, finally, .. } => {
+                Stmt::Try {
+                    body,
+                    handler,
+                    finally,
+                    ..
+                } => {
                     Self::collect_reassigned(body, set);
                     Self::collect_reassigned(handler, set);
                     Self::collect_reassigned(finally, set);
                 }
-                Stmt::SetIndex { target, index, value, .. } => {
+                Stmt::SetIndex {
+                    target,
+                    index,
+                    value,
+                    ..
+                } => {
                     if let Expr::Var(n) = target {
                         set.insert(n.clone());
                     }
@@ -1381,8 +1791,9 @@ impl Ctx {
                 // na tym samym poddrzewie dawało czas wykładniczy
                 // względem głębokości (łańcuch 50 operatorów wisiał).
                 match op.as_str() {
-                    "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | "in"
-                    | "not_in" => Some(Type::Bool),
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" | "in" | "not_in" => {
+                        Some(Type::Bool)
+                    }
                     _ => {
                         let lt = self.expr_type(l);
                         let rt = self.expr_type(r);
@@ -1399,7 +1810,8 @@ impl Ctx {
             Expr::Call(name, args) => match name.as_str() {
                 "len" | "count" => Some(Type::Int),
                 "abs" => args.first().and_then(|a| self.expr_type(a)),
-                "sqrt" | "floor" | "ceil" | "round" | "pow" | "sin" | "cos" | "tan" | "log" | "exp" => Some(Type::Float),
+                "sqrt" | "floor" | "ceil" | "round" | "pow" | "sin" | "cos" | "tan" | "log"
+                | "exp" => Some(Type::Float),
                 "min" | "max" => args.first().and_then(|a| self.expr_type(a)),
                 "int" | "parseInt" => Some(Type::Int),
                 "float" | "parseFloat" => Some(Type::Float),
@@ -1419,12 +1831,27 @@ impl Ctx {
                 }),
             },
             Expr::List(items) => Some(Type::list_of(
-                items.iter().filter_map(|i| self.expr_type(i))
-                    .reduce(|a, b| Type::promote(&a, &b)).unwrap_or(Type::Int))),
+                items
+                    .iter()
+                    .filter_map(|i| self.expr_type(i))
+                    .reduce(|a, b| Type::promote(&a, &b))
+                    .unwrap_or(Type::Int),
+            )),
             Expr::Dict(pairs) => Some(Type::Dict(
-                Box::new(pairs.first().and_then(|(k, _)| self.expr_type(k)).unwrap_or(Type::Str)),
-                Box::new(pairs.iter().filter_map(|(_, v)| self.expr_type(v))
-                    .reduce(|a, b| Type::promote(&a, &b)).unwrap_or(Type::Int)))),
+                Box::new(
+                    pairs
+                        .first()
+                        .and_then(|(k, _)| self.expr_type(k))
+                        .unwrap_or(Type::Str),
+                ),
+                Box::new(
+                    pairs
+                        .iter()
+                        .filter_map(|(_, v)| self.expr_type(v))
+                        .reduce(|a, b| Type::promote(&a, &b))
+                        .unwrap_or(Type::Int),
+                ),
+            )),
             Expr::Index(obj, _) => match self.expr_type(obj) {
                 Some(Type::List(e)) => Some(*e),
                 Some(Type::Dict(_, v)) => Some(*v),
@@ -1433,20 +1860,29 @@ impl Ctx {
             },
             Expr::Method(obj, m, args) => match m.as_str() {
                 "len" | "index_of" | "count_of" => Some(Type::Int),
-                "upper" | "lower" | "trim" | "replace" | "join" | "capitalize"
-                | "title" => Some(Type::Str),
-                "contains" | "starts_with" | "ends_with" | "is_empty" | "has_key"
-                | "any" | "all" => Some(Type::Bool),
+                "upper" | "lower" | "trim" | "replace" | "join" | "capitalize" | "title" => {
+                    Some(Type::Str)
+                }
+                "contains" | "starts_with" | "ends_with" | "is_empty" | "has_key" | "any"
+                | "all" => Some(Type::Bool),
                 "split" => Some(Type::list_of(Type::Str)),
-                "pop" | "remove_at" | "first" | "last" | "find" => {
-                    match self.expr_type(obj) { Some(Type::List(e)) => Some(*e), _ => None }
-                }
-                "keys" => match self.expr_type(obj) { Some(Type::Dict(k, _)) => Some(Type::list_of(*k)), _ => None },
-                "values" => match self.expr_type(obj) { Some(Type::Dict(_, v)) => Some(Type::list_of(*v)), _ => None },
+                "pop" | "remove_at" | "first" | "last" | "find" => match self.expr_type(obj) {
+                    Some(Type::List(e)) => Some(*e),
+                    _ => None,
+                },
+                "keys" => match self.expr_type(obj) {
+                    Some(Type::Dict(k, _)) => Some(Type::list_of(*k)),
+                    _ => None,
+                },
+                "values" => match self.expr_type(obj) {
+                    Some(Type::Dict(_, v)) => Some(Type::list_of(*v)),
+                    _ => None,
+                },
                 "sort" | "reverse" | "filter" | "slice" => self.expr_type(obj),
-                "sum" | "min" | "max" => {
-                    match self.expr_type(obj) { Some(Type::List(e)) => Some(*e), _ => Some(Type::Int) }
-                }
+                "sum" | "min" | "max" => match self.expr_type(obj) {
+                    Some(Type::List(e)) => Some(*e),
+                    _ => Some(Type::Int),
+                },
                 "map" => {
                     let ret = args.first().and_then(|f| match f {
                         Expr::Lambda { body, .. } => self.infer_body_ret(body),
@@ -1463,13 +1899,12 @@ impl Ctx {
                 "repeat" => self.expr_type(obj),
                 "abs" => self.expr_type(obj),
                 "append" | "insert" | "each" => Some(Type::Void),
-                "reduce" => args
-                    .get(1)
-                    .and_then(|a| self.expr_type(a))
-                    .or_else(|| match self.expr_type(obj) {
+                "reduce" => args.get(1).and_then(|a| self.expr_type(a)).or_else(|| {
+                    match self.expr_type(obj) {
                         Some(Type::List(e)) => Some(*e),
                         _ => None,
-                    }),
+                    }
+                }),
                 _ => None,
             },
             Expr::Field(obj, field) => match self.expr_type(obj) {
@@ -1488,9 +1923,7 @@ impl Ctx {
                 let class = match self.expr_type(obj) {
                     Some(Type::Named(class)) => Some(class),
                     _ => match &**obj {
-                        Expr::Var(name) if self.classes.contains_key(name) => {
-                            Some(name.clone())
-                        }
+                        Expr::Var(name) if self.classes.contains_key(name) => Some(name.clone()),
                         Expr::Var(name) if name == "self" => self.current_class.clone(),
                         _ => None,
                     },
@@ -1504,7 +1937,10 @@ impl Ctx {
             }
             Expr::New(class, _) => Some(Type::Named(class.clone())),
             Expr::Lambda { params, body } => Some(Type::Func(
-                params.iter().map(|(_, t)| t.clone().unwrap_or(Type::Int)).collect(),
+                params
+                    .iter()
+                    .map(|(_, t)| t.clone().unwrap_or(Type::Int))
+                    .collect(),
                 Box::new(self.infer_body_ret(body).unwrap_or(Type::Void)),
             )),
             Expr::CallExpr(f, _) => match self.expr_type(f) {
@@ -1540,10 +1976,12 @@ impl Ctx {
                 }
             }
             Type::Func(params, ret) => {
-                let ptys: Vec<String> =
-                    params.iter().map(|t| self.type_name_owned(t, true)).collect();
+                let ptys: Vec<String> = params
+                    .iter()
+                    .map(|t| self.type_name_owned(t, true))
+                    .collect();
                 return match self.lang {
-                    Language::Rust => {
+                    Language::Rust | Language::Mould => {
                         if **ret == Type::Void {
                             format!("impl FnMut({})", ptys.join(", "))
                         } else {
@@ -1567,14 +2005,20 @@ impl Ctx {
                     Language::C => format!(
                         "{} (*)({})",
                         self.type_name_owned(ret, true),
-                        if ptys.is_empty() { "void".into() } else { ptys.join(", ") }
+                        if ptys.is_empty() {
+                            "void".into()
+                        } else {
+                            ptys.join(", ")
+                        }
                     ),
                     _ => String::new(),
                 };
             }
             Type::List(e) => {
                 return match self.lang {
-                    Language::Rust => format!("Vec<{}>", self.type_name_owned(e, true)),
+                    Language::Rust | Language::Mould => {
+                        format!("Vec<{}>", self.type_name_owned(e, true))
+                    }
                     Language::Kotlin => {
                         format!("MutableList<{}>", self.type_name_owned(e, true))
                     }
@@ -1586,7 +2030,7 @@ impl Ctx {
             }
             Type::Dict(k, v) => {
                 return match self.lang {
-                    Language::Rust => format!(
+                    Language::Rust | Language::Mould => format!(
                         "std::collections::HashMap<{}, {}>",
                         self.type_name_owned(k, true),
                         self.type_name_owned(v, true)
@@ -1611,24 +2055,38 @@ impl Ctx {
 
     fn type_name(&self, ty: &Type) -> String {
         match ty {
-            Type::List(e) => return match self.lang {
-                Language::Rust => format!("Vec<{}>", self.type_name(e)),
-                Language::Kotlin => format!("MutableList<{}>", self.type_name(e)),
-                Language::Cpp => format!("std::vector<{}>", self.type_name(e)),
-                _ => String::new(),
-            },
-            Type::Dict(k, v) => return match self.lang {
-                Language::Rust => format!("std::collections::HashMap<{}, {}>", self.type_name(k), self.type_name(v)),
-                Language::Kotlin => format!("MutableMap<{}, {}>", self.type_name(k), self.type_name(v)),
-                Language::Cpp => format!("std::map<{}, {}>", self.type_name(k), self.type_name(v)),
-                _ => String::new(),
-            },
-            Type::Unknown => return match self.lang {
-                Language::Rust => "i64".into(),
-                Language::Kotlin => "Int".into(),
-                Language::C | Language::Cpp => "long long".into(),
-                _ => String::new(),
-            },
+            Type::List(e) => {
+                return match self.lang {
+                    Language::Rust | Language::Mould => format!("Vec<{}>", self.type_name(e)),
+                    Language::Kotlin => format!("MutableList<{}>", self.type_name(e)),
+                    Language::Cpp => format!("std::vector<{}>", self.type_name(e)),
+                    _ => String::new(),
+                }
+            }
+            Type::Dict(k, v) => {
+                return match self.lang {
+                    Language::Rust | Language::Mould => format!(
+                        "std::collections::HashMap<{}, {}>",
+                        self.type_name(k),
+                        self.type_name(v)
+                    ),
+                    Language::Kotlin => {
+                        format!("MutableMap<{}, {}>", self.type_name(k), self.type_name(v))
+                    }
+                    Language::Cpp => {
+                        format!("std::map<{}, {}>", self.type_name(k), self.type_name(v))
+                    }
+                    _ => String::new(),
+                }
+            }
+            Type::Unknown => {
+                return match self.lang {
+                    Language::Rust | Language::Mould => "i64".into(),
+                    Language::Kotlin => "Int".into(),
+                    Language::C | Language::Cpp => "long long".into(),
+                    _ => String::new(),
+                }
+            }
             _ => {}
         }
         match (self.lang, ty) {
@@ -1649,7 +2107,8 @@ impl Ctx {
             (Language::C, Type::Bool) | (Language::Cpp, Type::Bool) => "bool",
             (Language::C, Type::Void) | (Language::Cpp, Type::Void) => "void",
             _ => "",
-        }.to_string()
+        }
+        .to_string()
     }
 
     /// Kontekst escapowania tekstu w literale stringa. Samo `"` i `\`
@@ -1715,7 +2174,7 @@ impl Ctx {
     fn escape_char(&self, c: char) -> String {
         let n = c as u32;
         match self.lang {
-            Language::Rust => format!("\\u{{{n:x}}}"),
+            Language::Rust | Language::Mould => format!("\\u{{{n:x}}}"),
             Language::C | Language::Cpp => {
                 if n < 0x100 {
                     format!("\\{n:03o}")
@@ -1795,7 +2254,6 @@ impl Ctx {
             .join(joiner)
     }
 
-
     fn expr(&mut self, e: &Expr) -> Result<String, Error> {
         Ok(match e {
             Expr::Int(n) => n.clone(),
@@ -1814,7 +2272,7 @@ impl Ctx {
             Expr::Var(name) => {
                 if name == "self" {
                     match self.lang {
-                        Language::Python | Language::Ruby => "self".into(),
+                        Language::Python | Language::Ruby | Language::Mould => "self".into(),
                         Language::JavaScript | Language::Kotlin => "this".into(),
                         Language::Cpp => "this".into(),
                         Language::Rust | Language::C => {
@@ -1836,25 +2294,28 @@ impl Ctx {
             Expr::Call(name, args) => self.call(name, args)?,
             Expr::List(items) => {
                 if self.lang == Language::C {
-                    return Err(Error::msg("unsupported for C: list literal (no dynamic arrays)"));
+                    return Err(Error::msg(
+                        "unsupported for C: list literal (no dynamic arrays)",
+                    ));
                 }
                 let mut parts = Vec::new();
                 for i in items {
                     let code = self.expr(i)?;
-                    if self.lang == Language::Rust
-                        && matches!(i, Expr::Str(_) | Expr::Interp(_))
-                    {
+                    if self.lang == Language::Rust && matches!(i, Expr::Str(_) | Expr::Interp(_)) {
                         parts.push(format!("{code}.to_string()"));
                     } else {
                         parts.push(code);
                     }
                 }
                 match self.lang {
-                    Language::Rust => format!("vec![{}]", parts.join(", ")),
+                    Language::Rust | Language::Mould => format!("vec![{}]", parts.join(", ")),
                     Language::Kotlin => format!("mutableListOf({})", parts.join(", ")),
                     Language::Cpp => {
                         let elem = self.expr_type(e);
-                        let et = match elem { Some(Type::List(el)) => self.type_name(&el), _ => "long long".into() };
+                        let et = match elem {
+                            Some(Type::List(el)) => self.type_name(&el),
+                            _ => "long long".into(),
+                        };
                         format!("std::vector<{et}>{{{}}}", parts.join(", "))
                     }
                     _ => format!("[{}]", parts.join(", ")),
@@ -1877,7 +2338,7 @@ impl Ctx {
                         }
                     }
                     parts.push(match self.lang {
-                        Language::Rust => format!("({kc}, {vc})"),
+                        Language::Rust | Language::Mould => format!("({kc}, {vc})"),
                         Language::Kotlin => format!("{kc} to {vc}"),
                         Language::JavaScript => format!("{kc}: {vc}"),
                         Language::Cpp => format!("{{{kc}, {vc}}}"),
@@ -1885,7 +2346,9 @@ impl Ctx {
                     });
                 }
                 match self.lang {
-                    Language::Rust => format!("std::collections::HashMap::from([{}])", parts.join(", ")),
+                    Language::Rust | Language::Mould => {
+                        format!("std::collections::HashMap::from([{}])", parts.join(", "))
+                    }
                     Language::Kotlin => format!("mutableMapOf({})", parts.join(", ")),
                     Language::Cpp => {
                         let (kt, vt) = match self.expr_type(e) {
@@ -1903,7 +2366,7 @@ impl Ctx {
                 let ic = self.expr(idx)?;
                 let obj_ty = self.expr_type(obj);
                 match self.lang {
-                    Language::Rust => match obj_ty {
+                    Language::Rust | Language::Mould => match obj_ty {
                         Some(Type::Dict(_, _)) => {
                             if matches!(&**idx, Expr::Str(_)) {
                                 format!("{oc}[{ic}]")
@@ -1911,7 +2374,9 @@ impl Ctx {
                                 format!("{oc}[&{ic}]")
                             }
                         }
-                        Some(Type::Str) => format!("{oc}.chars().nth({ic} as usize).unwrap().to_string()"),
+                        Some(Type::Str) => {
+                            format!("{oc}.chars().nth({ic} as usize).unwrap().to_string()")
+                        }
                         _ => format!("{oc}[{ic} as usize]"),
                     },
                     Language::Kotlin => match obj_ty {
@@ -1933,7 +2398,7 @@ impl Ctx {
                             format!("this.{field_out}")
                         }
                         Language::Cpp => format!("this->{field_out}"),
-                        Language::Rust => format!(
+                        Language::Rust | Language::Mould => format!(
                             "{}.{field_out}",
                             self.self_rename.clone().unwrap_or_else(|| "self".into())
                         ),
@@ -1968,7 +2433,7 @@ impl Ctx {
                     Language::Python | Language::Kotlin => format!("{class_out}({joined})"),
                     Language::JavaScript => format!("new {class_out}({joined})"),
                     Language::Ruby => format!("{class_out}.new({joined})"),
-                    Language::Rust => format!("{class_out}::new({joined})"),
+                    Language::Rust | Language::Mould => format!("{class_out}::new({joined})"),
                     Language::Cpp => format!("{class_out}({joined})"),
                     Language::C => format!("{class_out}_new({joined})"),
                 }
@@ -2015,7 +2480,7 @@ impl Ctx {
                         }
                         None => format!("({sc} until {ec}).toMutableList()"),
                     },
-                    Language::Rust => match &step_code {
+                    Language::Rust | Language::Mould => match &step_code {
                         Some(st) => format!(
                             "({sc}..{ec}).step_by({st} as usize).collect::<Vec<_>>()"
                         ),
@@ -2041,7 +2506,9 @@ impl Ctx {
                 match self.lang {
                     Language::Python => format!("({tc} if {cc} else {ec})"),
                     Language::Kotlin => format!("(if ({cc}) {tc} else {ec})"),
-                    Language::Rust => format!("(if {cc} {{ {tc} }} else {{ {ec} }})"),
+                    Language::Rust | Language::Mould => {
+                        format!("(if {cc} {{ {tc} }} else {{ {ec} }})")
+                    }
                     _ => format!("({cc} ? {tc} : {ec})"),
                 }
             }
@@ -2050,11 +2517,13 @@ impl Ctx {
                 let rt = self.expr_type(r);
                 let mut ls = self.expr(l)?;
                 let mut rs = self.expr(r)?;
-                if ["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!="].contains(&op.as_str()) {
+                if ["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!="]
+                    .contains(&op.as_str())
+                {
                     match (&lt, &rt) {
                         (Some(Type::Float), Some(Type::Int)) => {
                             rs = match self.lang {
-                                Language::Rust => format!("({rs} as f64)"),
+                                Language::Rust | Language::Mould => format!("({rs} as f64)"),
                                 Language::Kotlin => format!("({rs}).toDouble()"),
                                 Language::C | Language::Cpp => format!("(double)({rs})"),
                                 _ => rs,
@@ -2062,7 +2531,7 @@ impl Ctx {
                         }
                         (Some(Type::Int), Some(Type::Float)) => {
                             ls = match self.lang {
-                                Language::Rust => format!("({ls} as f64)"),
+                                Language::Rust | Language::Mould => format!("({ls} as f64)"),
                                 Language::Kotlin => format!("({ls}).toDouble()"),
                                 Language::C | Language::Cpp => format!("(double)({ls})"),
                                 _ => ls,
@@ -2093,7 +2562,7 @@ impl Ctx {
                         },
                         Language::Kotlin => format!("({ls} in {rs})"),
                         Language::Ruby => format!("{rs}.include?({ls})"),
-                        Language::Rust => match rhs_ty {
+                        Language::Rust | Language::Mould => match rhs_ty {
                             Some(Type::Dict(_, _)) => {
                                 if matches!(&**l, Expr::Str(_)) {
                                     format!("{rs}.contains_key({ls})")
@@ -2115,13 +2584,11 @@ impl Ctx {
                             Some(Type::Str) => {
                                 format!("({rs}.find({ls}) != std::string::npos)")
                             }
-                            _ => format!(
-                                "(std::find({rs}.begin(), {rs}.end(), {ls}) != {rs}.end())"
-                            ),
+                            _ => {
+                                format!("(std::find({rs}.begin(), {rs}.end(), {ls}) != {rs}.end())")
+                            }
                         },
-                        Language::C => {
-                            return Err(Error::msg("unsupported for C: 'in' operator"))
-                        }
+                        Language::C => return Err(Error::msg("unsupported for C: 'in' operator")),
                     };
                     return Ok(if neg && self.lang != Language::Python {
                         format!("(!{base})")
@@ -2134,7 +2601,7 @@ impl Ctx {
                         Language::Python | Language::JavaScript | Language::Ruby => {
                             format!("({ls} ** {rs})")
                         }
-                        Language::Rust => {
+                        Language::Rust | Language::Mould => {
                             if lt == Some(Type::Float) {
                                 format!("({ls}).powf({rs} as f64)")
                             } else {
@@ -2149,7 +2616,9 @@ impl Ctx {
                 }
                 if op == "+" && (lt == Some(Type::Str) || rt == Some(Type::Str)) {
                     return Ok(match self.lang {
-                        Language::Rust => format!("format!(\"{{}}{{}}\", {ls}, {rs})"),
+                        Language::Rust | Language::Mould => {
+                            format!("format!(\"{{}}{{}}\", {ls}, {rs})")
+                        }
                         Language::C => {
                             return Err(Error::msg(
                                 "unsupported for C: string concatenation with '+'",
@@ -2174,13 +2643,14 @@ impl Ctx {
         })
     }
 
-
     fn call(&mut self, name: &str, args: &[Expr]) -> Result<String, Error> {
         if self.classes.contains_key(name) {
             return self.expr(&Expr::New(name.to_string(), args.to_vec()));
         }
         let mut parts = Vec::new();
-        for a in args { parts.push(self.expr(a)?); }
+        for a in args {
+            parts.push(self.expr(a)?);
+        }
         let a0 = parts.first().cloned().unwrap_or_default();
         let joined = parts.join(", ");
         Ok(match name {
@@ -2190,9 +2660,13 @@ impl Ctx {
                 Language::JavaScript => format!("{a0}.length"),
                 Language::Kotlin => {
                     let t = args.first().and_then(|a| self.expr_type(a));
-                    if t == Some(Type::Str) { format!("{a0}.length") } else { format!("{a0}.size") }
+                    if t == Some(Type::Str) {
+                        format!("{a0}.length")
+                    } else {
+                        format!("{a0}.size")
+                    }
                 }
-                Language::Rust => format!("({a0}.len() as i64)"),
+                Language::Rust | Language::Mould => format!("({a0}.len() as i64)"),
                 Language::C => format!("(long long)strlen({a0})"),
                 Language::Cpp => format!("(long long){a0}.size()"),
             },
@@ -2201,9 +2675,13 @@ impl Ctx {
                 Language::Ruby => format!("({a0}).abs"),
                 Language::JavaScript => format!("Math.abs({a0})"),
                 Language::Kotlin => format!("Math.abs({a0})"),
-                Language::Rust => {
+                Language::Rust | Language::Mould => {
                     let t = args.first().and_then(|a| self.expr_type(a));
-                    if t == Some(Type::Float) { format!("(({a0}) as f64).abs()") } else { format!("(({a0}) as i64).abs()") }
+                    if t == Some(Type::Float) {
+                        format!("(({a0}) as f64).abs()")
+                    } else {
+                        format!("(({a0}) as i64).abs()")
+                    }
                 }
                 Language::C | Language::Cpp => format!("fabs({a0})"),
             },
@@ -2212,7 +2690,7 @@ impl Ctx {
                 Language::Ruby => format!("Math.{name}({a0})"),
                 Language::JavaScript => format!("Math.{name}({a0})"),
                 Language::Kotlin => format!("Math.{name}(({a0}).toDouble())"),
-                Language::Rust => format!("(({a0}) as f64).{name}()"),
+                Language::Rust | Language::Mould => format!("(({a0}) as f64).{name}()"),
                 Language::C | Language::Cpp => format!("{name}({a0})"),
             },
             "round" => match self.lang {
@@ -2220,20 +2698,28 @@ impl Ctx {
                 Language::Ruby => format!("({a0}).round"),
                 Language::JavaScript => format!("Math.round({a0})"),
                 Language::Kotlin => format!("Math.round(({a0}).toDouble())"),
-                Language::Rust => format!("(({a0}) as f64).round()"),
+                Language::Rust | Language::Mould => format!("(({a0}) as f64).round()"),
                 Language::C | Language::Cpp => format!("round({a0})"),
             },
             "pow" => {
                 let a1 = parts.get(1).cloned().unwrap_or_else(|| "2".into());
                 match self.lang {
-                    Language::Python | Language::Ruby | Language::JavaScript => format!("({a0} ** {a1})"),
+                    Language::Python | Language::Ruby | Language::JavaScript => {
+                        format!("({a0} ** {a1})")
+                    }
                     Language::Kotlin => format!("Math.pow(({a0}).toDouble(), ({a1}).toDouble())"),
-                    Language::Rust => format!("(({a0}) as f64).powf(({a1}) as f64)"),
+                    Language::Rust | Language::Mould => {
+                        format!("(({a0}) as f64).powf(({a1}) as f64)")
+                    }
                     Language::C | Language::Cpp => format!("pow({a0}, {a1})"),
                 }
             }
-            "min" | "max" if args.len() == 1
-                && matches!(args.first().and_then(|a| self.expr_type(a)), Some(Type::List(_))) =>
+            "min" | "max"
+                if args.len() == 1
+                    && matches!(
+                        args.first().and_then(|a| self.expr_type(a)),
+                        Some(Type::List(_))
+                    ) =>
             {
                 self.method(&args[0], name, &[])?
             }
@@ -2242,7 +2728,7 @@ impl Ctx {
                 Language::Ruby => format!("[{joined}].{name}"),
                 Language::JavaScript => format!("Math.{name}({joined})"),
                 Language::Kotlin => format!("{name}Of({joined})"),
-                Language::Rust => {
+                Language::Rust | Language::Mould => {
                     // fold: a.min(b).min(c)
                     let mut it = parts.iter();
                     let first = it.next().cloned().unwrap_or_default();
@@ -2260,7 +2746,7 @@ impl Ctx {
                 Language::Ruby => format!("({a0}).to_i"),
                 Language::JavaScript => format!("Math.trunc({a0})"),
                 Language::Kotlin => format!("({a0}).toInt()"),
-                Language::Rust => format!("({a0} as i64)"),
+                Language::Rust | Language::Mould => format!("({a0} as i64)"),
                 Language::C | Language::Cpp => format!("(long long)({a0})"),
             },
             "float" | "parseFloat" => match self.lang {
@@ -2268,7 +2754,7 @@ impl Ctx {
                 Language::Ruby => format!("({a0}).to_f"),
                 Language::JavaScript => format!("Number({a0})"),
                 Language::Kotlin => format!("({a0}).toDouble()"),
-                Language::Rust => format!("({a0} as f64)"),
+                Language::Rust | Language::Mould => format!("({a0} as f64)"),
                 Language::C | Language::Cpp => format!("(double)({a0})"),
             },
             "str" => {
@@ -2278,7 +2764,7 @@ impl Ctx {
                     Language::Ruby => format!("({a0}).to_s"),
                     Language::JavaScript => format!("String({a0})"),
                     Language::Kotlin => format!("({a0}).toString()"),
-                    Language::Rust => {
+                    Language::Rust | Language::Mould => {
                         if ty == Some(Type::Str) {
                             format!("({a0}).to_string()")
                         } else {
@@ -2308,7 +2794,7 @@ impl Ctx {
                 Language::Ruby => format!("!!({a0})"),
                 Language::JavaScript => format!("Boolean({a0})"),
                 Language::Kotlin => format!("({a0} != 0)"),
-                Language::Rust => format!("({a0} != 0)"),
+                Language::Rust | Language::Mould => format!("({a0} != 0)"),
                 Language::C | Language::Cpp => format!("(bool)({a0})"),
             },
             "list" => match self.lang {
@@ -2316,7 +2802,7 @@ impl Ctx {
                 Language::Ruby => format!("{a0}.dup"),
                 Language::JavaScript => format!("[...{a0}]"),
                 Language::Kotlin => format!("{a0}.toMutableList()"),
-                Language::Rust => format!("{a0}.clone()"),
+                Language::Rust | Language::Mould => format!("{a0}.clone()"),
                 Language::Cpp => a0.clone(),
                 Language::C => {
                     return Err(Error::msg("unsupported for C: list() (no dynamic arrays)"))
@@ -2342,7 +2828,9 @@ impl Ctx {
     ) -> Result<String, Error> {
         let saved_vars = self.vars.clone();
         for (i, (name, ty)) in params.iter().enumerate() {
-            let ty = ty.clone().or_else(|| if i == 0 { hint.clone() } else { None });
+            let ty = ty
+                .clone()
+                .or_else(|| if i == 0 { hint.clone() } else { None });
             self.vars.insert(name.clone(), ty.unwrap_or(Type::Int));
         }
         let saved_reassigned = std::mem::replace(&mut self.reassigned, {
@@ -2363,7 +2851,8 @@ impl Ctx {
         hint: Option<Type>,
     ) -> Result<String, Error> {
         let param_ty = |i: usize, ty: &Option<Type>| -> Option<Type> {
-            ty.clone().or_else(|| if i == 0 { hint.clone() } else { None })
+            ty.clone()
+                .or_else(|| if i == 0 { hint.clone() } else { None })
         };
         Ok(match self.lang {
             Language::Python => {
@@ -2442,7 +2931,7 @@ impl Ctx {
                     format!("{{ {} ->\n{body_code}}}", names.join(", "))
                 }
             }
-            Language::Rust => {
+            Language::Rust | Language::Mould => {
                 let names: Vec<String> = params
                     .iter()
                     .enumerate()
@@ -2511,8 +3000,7 @@ impl Ctx {
             Expr::Lambda { params, body } => self.lambda(params, body, elem_ty),
             Expr::Var(name) => Ok(match self.lang {
                 Language::Kotlin
-                    if self.func_ret.contains_key(name)
-                        && !self.closure_vars.contains(name) =>
+                    if self.func_ret.contains_key(name) && !self.closure_vars.contains(name) =>
                 {
                     format!("::{}", self.ident(name))
                 }
@@ -2568,7 +3056,7 @@ impl Ctx {
                     format!("this.{m_out}({joined})")
                 }
                 Language::Cpp => format!("this->{m_out}({joined})"),
-                Language::Rust => format!(
+                Language::Rust | Language::Mould => format!(
                     "{}.{m_out}({joined})",
                     self.self_rename.clone().unwrap_or_else(|| "self".into())
                 ),
@@ -2647,9 +3135,8 @@ impl Ctx {
                 _ => unreachable!(),
             });
         }
-        let f = f.ok_or_else(|| {
-            Error::msg(&format!("method '.{m}()' needs a function argument"))
-        })?;
+        let f =
+            f.ok_or_else(|| Error::msg(&format!("method '.{m}()' needs a function argument")))?;
         if m == "each" {
             return Err(Error::msg(
                 "unsupported: '.each(...)' as a value (use it as a statement)",
@@ -2720,7 +3207,7 @@ impl Ctx {
                         None => format!("{oc}.reduce({fc})"),
                     }
                 }
-                Language::Rust => {
+                Language::Rust | Language::Mould => {
                     let fc = self.fn_value(f, elem_ty)?;
                     match &init_code {
                         Some(init) => format!("{oc}.iter().cloned().fold({init}, {fc})"),
@@ -2783,7 +3270,8 @@ impl Ctx {
                     Expr::Lambda { params, body } => {
                         let saved = self.vars.clone();
                         for (n, _) in params {
-                            self.vars.insert(n.clone(), elem_ty.clone().unwrap_or(Type::Int));
+                            self.vars
+                                .insert(n.clone(), elem_ty.clone().unwrap_or(Type::Int));
                         }
                         // ostatnie return w bloku to wartość bloku
                         let mut stmts: Vec<Stmt> = body.clone();
@@ -2831,7 +3319,7 @@ impl Ctx {
                     _ => unreachable!(),
                 }
             }
-            Language::Rust => match m {
+            Language::Rust | Language::Mould => match m {
                 "map" => {
                     let fc = self.fn_value(f, elem_ty)?;
                     format!("{oc}.iter().cloned().map({fc}).collect::<Vec<_>>()")
@@ -2845,23 +3333,15 @@ impl Ctx {
                                 .map(|(n, _)| n.clone())
                                 .unwrap_or_else(|| "x".into());
                             let saved = self.vars.clone();
-                            self.vars.insert(
-                                param.clone(),
-                                elem_ty.clone().unwrap_or(Type::Int),
-                            );
+                            self.vars
+                                .insert(param.clone(), elem_ty.clone().unwrap_or(Type::Int));
                             let body_code = self.block(body, 1)?;
                             self.vars = saved;
-                            format!(
-                                "|{param}| {{ let {param} = {param}.clone();\n{body_code} }}"
-                            )
+                            format!("|{param}| {{ let {param} = {param}.clone();\n{body_code} }}")
                         }
                         Expr::Var(name) => {
                             let name_out = self.ident(name);
-                            if self.closure_vars.contains(name) {
-                                format!("|x| {name_out}(x.clone())")
-                            } else {
-                                format!("|x| {name_out}(x.clone())")
-                            }
+                            format!("|x| {name_out}(x.clone())")
                         }
                         other => {
                             let code = self.expr(other)?;
@@ -2942,7 +3422,9 @@ impl Ctx {
         }
         let oc = self.expr(obj)?;
         let mut parts = Vec::new();
-        for a in args { parts.push(self.expr(a)?); }
+        for a in args {
+            parts.push(self.expr(a)?);
+        }
         let a0 = parts.first().cloned().unwrap_or_default();
         let a1 = parts.get(1).cloned().unwrap_or_default();
         if self.lang == Language::C {
@@ -3380,7 +3862,7 @@ impl Ctx {
                 s.push('"');
                 Ok(s)
             }
-            Language::Rust => {
+            Language::Rust | Language::Mould => {
                 let (fmt, args) = self.format_parts(parts)?;
                 if args.is_empty() {
                     Ok(format!("\"{fmt}\""))
@@ -3474,7 +3956,10 @@ impl Ctx {
                 if newline {
                     format!("{pad}console.log({});\n", parts.join(", "))
                 } else {
-                    format!("{pad}process.stdout.write(String({}));\n", parts.join(" + \" \" + "))
+                    format!(
+                        "{pad}process.stdout.write(String({}));\n",
+                        parts.join(" + \" \" + ")
+                    )
                 }
             }
             Language::Kotlin => {
@@ -3497,7 +3982,7 @@ impl Ctx {
                     format!("{pad}{name}({code})\n")
                 }
             }
-            Language::Rust => {
+            Language::Rust | Language::Mould => {
                 let name = if newline { "println!" } else { "print!" };
                 if args.is_empty() {
                     format!("{pad}{name}(\"\");\n")
@@ -3661,11 +4146,8 @@ impl Ctx {
                 // Rust mut, gdy przypisuje przechwycone zmienne.
                 if let Expr::Lambda { params, body } = value {
                     let ret = self.infer_body_ret(body).unwrap_or(Type::Void);
-                    let ptys: Vec<Type> = self
-                        .func_params
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| {
+                    let ptys: Vec<Type> =
+                        self.func_params.get(name).cloned().unwrap_or_else(|| {
                             params
                                 .iter()
                                 .map(|(_, t)| t.clone().unwrap_or(Type::Int))
@@ -3682,88 +4164,88 @@ impl Ctx {
                         self.cpp_capture_copy = true;
                     }
                     let result = (|| -> Result<String, Error> {
-                    match lang {
-                        Language::Python => {
-                            if matches!(body.as_slice(), [Stmt::Return(Some(_))]) {
-                                let code = self.lambda(params, body, None)?;
-                                return Ok(format!("{pad}{name_out} = {code}\n"));
+                        match lang {
+                            Language::Python => {
+                                if matches!(body.as_slice(), [Stmt::Return(Some(_))]) {
+                                    let code = self.lambda(params, body, None)?;
+                                    return Ok(format!("{pad}{name_out} = {code}\n"));
+                                }
+                                let func =
+                                    Function::new(name.clone(), params.clone(), None, body.clone());
+                                let code = self.function(&func)?;
+                                // function() emituje od kolumny 0; przesuń wcięcie
+                                let indented = code
+                                    .lines()
+                                    .map(|line| {
+                                        if line.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("{pad}{line}")
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                Ok(format!("{indented}\n"))
                             }
-                            let func = Function::new(
-                                name.clone(),
-                                params.clone(),
-                                None,
-                                body.clone(),
-                            );
-                            let code = self.function(&func)?;
-                            // function() emituje od kolumny 0; przesuń wcięcie
-                            let indented = code
-                                .lines()
-                                .map(|line| {
-                                    if line.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!("{pad}{line}")
-                                    }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            return Ok(format!("{indented}\n"));
-                        }
-                        Language::C => {
-                            let (_, assigned) = free_vars(body, params);
-                            let (read, _) = free_vars(body, params);
-                            let captures: Vec<&String> = read
-                                .iter()
-                                .filter(|n| !self.func_ret.contains_key(*n)
-                                    && !self.classes.contains_key(*n))
-                                .collect();
-                            if !captures.is_empty() || !assigned.is_empty() {
-                                return Err(Error::msg(&format!(
+                            Language::C => {
+                                let (_, assigned) = free_vars(body, params);
+                                let (read, _) = free_vars(body, params);
+                                let captures: Vec<&String> = read
+                                    .iter()
+                                    .filter(|n| {
+                                        !self.func_ret.contains_key(*n)
+                                            && !self.classes.contains_key(*n)
+                                    })
+                                    .collect();
+                                if !captures.is_empty() || !assigned.is_empty() {
+                                    return Err(Error::msg(&format!(
                                     "unsupported for C: capturing closure '{name}' (C has no closures)"
                                 )));
-                            }
-                            let param_tys: Vec<String> = ptys
-                                .iter()
-                                .map(|t| self.type_name_owned(t, true))
-                                .collect();
-                            let ret_name = self.type_name_owned(&ret, true);
-                            return Ok(format!(
-                                "{pad}{ret_name} (*{name_out})({}) = __lambda_{name_out};\n",
-                                if param_tys.is_empty() {
-                                    "void".into()
-                                } else {
-                                    param_tys.join(", ")
                                 }
-                            ));
+                                let param_tys: Vec<String> =
+                                    ptys.iter().map(|t| self.type_name_owned(t, true)).collect();
+                                let ret_name = self.type_name_owned(&ret, true);
+                                Ok(format!(
+                                    "{pad}{ret_name} (*{name_out})({}) = __lambda_{name_out};\n",
+                                    if param_tys.is_empty() {
+                                        "void".into()
+                                    } else {
+                                        param_tys.join(", ")
+                                    }
+                                ))
+                            }
+                            Language::Rust | Language::Mould => {
+                                let (_, assigned) = free_vars(body, params);
+                                let kw = if assigned.is_empty() && !self.reassigned.contains(name) {
+                                    "let"
+                                } else {
+                                    "let mut"
+                                };
+                                let code = self.lambda(params, body, None)?;
+                                Ok(format!("{pad}{kw} {name_out} = {code};\n"))
+                            }
+                            Language::Kotlin => {
+                                let kw = if self.reassigned.contains(name) {
+                                    "var"
+                                } else {
+                                    "val"
+                                };
+                                let code = self.lambda(params, body, None)?;
+                                Ok(format!("{pad}{kw} {name_out} = {code}\n"))
+                            }
+                            Language::JavaScript => {
+                                let code = self.lambda(params, body, None)?;
+                                Ok(format!("{pad}let {name_out} = {code};\n"))
+                            }
+                            Language::Ruby => {
+                                let code = self.lambda(params, body, None)?;
+                                Ok(format!("{pad}{name_out} = {code}\n"))
+                            }
+                            Language::Cpp => {
+                                let code = self.lambda(params, body, None)?;
+                                Ok(format!("{pad}auto {name_out} = {code};\n"))
+                            }
                         }
-                        Language::Rust => {
-                            let (_, assigned) = free_vars(body, params);
-                            let kw = if assigned.is_empty() && !self.reassigned.contains(name) {
-                                "let"
-                            } else {
-                                "let mut"
-                            };
-                            let code = self.lambda(params, body, None)?;
-                            return Ok(format!("{pad}{kw} {name_out} = {code};\n"));
-                        }
-                        Language::Kotlin => {
-                            let kw = if self.reassigned.contains(name) { "var" } else { "val" };
-                            let code = self.lambda(params, body, None)?;
-                            return Ok(format!("{pad}{kw} {name_out} = {code}\n"));
-                        }
-                        Language::JavaScript => {
-                            let code = self.lambda(params, body, None)?;
-                            return Ok(format!("{pad}let {name_out} = {code};\n"));
-                        }
-                        Language::Ruby => {
-                            let code = self.lambda(params, body, None)?;
-                            return Ok(format!("{pad}{name_out} = {code}\n"));
-                        }
-                        Language::Cpp => {
-                            let code = self.lambda(params, body, None)?;
-                            return Ok(format!("{pad}auto {name_out} = {code};\n"));
-                        }
-                    }
                     })();
                     self.cpp_capture_copy = saved_capture;
                     return result;
@@ -3778,13 +4260,20 @@ impl Ctx {
                     Language::Python | Language::Ruby => format!("{pad}{name_out} = {code}\n"),
                     Language::JavaScript => format!("{pad}let {name_out} = {code};\n"),
                     Language::Kotlin => {
-                        let kw = if self.reassigned.contains(name) { "var" } else { "val" };
+                        let kw = if self.reassigned.contains(name) {
+                            "var"
+                        } else {
+                            "val"
+                        };
                         match &inferred {
-                            Some(t) => format!("{pad}{kw} {name_out}: {} = {code}\n", self.type_name_owned(t, true)),
+                            Some(t) => format!(
+                                "{pad}{kw} {name_out}: {} = {code}\n",
+                                self.type_name_owned(t, true)
+                            ),
                             None => format!("{pad}{kw} {name_out} = {code}\n"),
                         }
                     }
-                    Language::Rust => {
+                    Language::Rust | Language::Mould => {
                         let kw = if self.reassigned.contains(name)
                             || matches!(inferred, Some(Type::Func(_, _)))
                         {
@@ -3867,7 +4356,9 @@ impl Ctx {
                             && self.vars.get(name) == Some(&Type::Str)
                             && lang == Language::Rust
                         {
-                            format!("{pad}{name_out} = format!(\"{{}}{{}}\", {name_out}, {code});\n")
+                            format!(
+                                "{pad}{name_out} = format!(\"{{}}{{}}\", {name_out}, {code});\n"
+                            )
                         } else {
                             match lang {
                                 Language::Python | Language::Ruby | Language::Kotlin => {
@@ -4019,13 +4510,19 @@ impl Ctx {
                 match lang {
                     Language::Python => format!("{pad}while {cond_code}:\n{body_code}"),
                     Language::Ruby => format!("{pad}while {cond_code}\n{body_code}{pad}end\n"),
-                    Language::Rust => {
+                    Language::Rust | Language::Mould => {
                         format!("{pad}while {cond_code} {{\n{body_code}{pad}}}\n")
                     }
                     _ => format!("{pad}while ({cond_code}) {{\n{body_code}{pad}}}\n"),
                 }
             }
-            Stmt::ForRange { var, start, end, step, body } => {
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => {
                 self.vars.insert(var.clone(), Type::Int);
                 let start_code = self.expr(start)?;
                 let end_code = self.expr(end)?;
@@ -4057,7 +4554,7 @@ impl Ctx {
                             "{pad}{var_out} = {start_code}\n{pad}while {var_out} < {end_code}\n{body_code}{pad}    {var_out} += {s}\n{pad}end\n"
                         ),
                     },
-                    Language::Rust => match &step_code {
+                    Language::Rust | Language::Mould => match &step_code {
                         None => format!(
                             "{pad}for {var_out} in {start_code}..{end_code} {{\n{body_code}{pad}}}\n"
                         ),
@@ -4106,28 +4603,49 @@ impl Ctx {
                 let var_out = self.ident(var);
                 match lang {
                     Language::Python => format!("{pad}for {var_out} in {iter_code}:\n{body_code}"),
-                    Language::Ruby => format!("{pad}{iter_code}.each do |{var_out}|\n{body_code}{pad}end\n"),
-                    Language::Rust => format!("{pad}for {var_out} in {iter_code}.clone() {{\n{body_code}{pad}}}\n"),
-                    Language::Kotlin => format!("{pad}for ({var_out} in {iter_code}) {{\n{body_code}{pad}}}\n"),
-                    Language::JavaScript => format!("{pad}for (const {var_out} of {iter_code}) {{\n{body_code}{pad}}}\n"),
-                    Language::Cpp => format!("{pad}for (auto {var_out} : {iter_code}) {{\n{body_code}{pad}}}\n"),
+                    Language::Ruby => {
+                        format!("{pad}{iter_code}.each do |{var_out}|\n{body_code}{pad}end\n")
+                    }
+                    Language::Rust | Language::Mould => format!(
+                        "{pad}for {var_out} in {iter_code}.clone() {{\n{body_code}{pad}}}\n"
+                    ),
+                    Language::Kotlin => {
+                        format!("{pad}for ({var_out} in {iter_code}) {{\n{body_code}{pad}}}\n")
+                    }
+                    Language::JavaScript => format!(
+                        "{pad}for (const {var_out} of {iter_code}) {{\n{body_code}{pad}}}\n"
+                    ),
+                    Language::Cpp => {
+                        format!("{pad}for (auto {var_out} : {iter_code}) {{\n{body_code}{pad}}}\n")
+                    }
                     Language::C => return Err(Error::msg("unsupported for C: for-each over list")),
                 }
             }
-            Stmt::SetIndex { target, index, op, value } => {
+            Stmt::SetIndex {
+                target,
+                index,
+                op,
+                value,
+            } => {
                 let tc = self.expr(target)?;
                 let ic = self.expr(index)?;
                 let vc = self.expr(value)?;
                 let lhs = match lang {
-                    Language::Rust => {
+                    Language::Rust | Language::Mould => {
                         let t = self.expr_type(target);
-                        match t { Some(Type::Dict(_, _)) => format!("{tc}[{ic}]"), _ => format!("{tc}[{ic} as usize]") }
+                        match t {
+                            Some(Type::Dict(_, _)) => format!("{tc}[{ic}]"),
+                            _ => format!("{tc}[{ic} as usize]"),
+                        }
                     }
                     Language::Kotlin => format!("{tc}[{ic}.toInt()]"),
                     _ => format!("{tc}[{ic}]"),
                 };
                 // Rust dict insert przez IndexMut wymaga entry; dla słownika emituj insert
-                if lang == Language::Rust && matches!(self.expr_type(target), Some(Type::Dict(_, _))) && op.is_none() {
+                if lang == Language::Rust
+                    && matches!(self.expr_type(target), Some(Type::Dict(_, _)))
+                    && op.is_none()
+                {
                     let key = if matches!(index, Expr::Str(_)) {
                         format!("{ic}.to_string()")
                     } else if matches!(index, Expr::Var(_))
@@ -4146,30 +4664,32 @@ impl Ctx {
                 } else {
                     match op {
                         None => match lang {
-                            Language::Python | Language::Ruby | Language::Kotlin => format!("{pad}{lhs} = {vc}\n"),
+                            Language::Python | Language::Ruby | Language::Kotlin => {
+                                format!("{pad}{lhs} = {vc}\n")
+                            }
                             _ => format!("{pad}{lhs} = {vc};\n"),
                         },
                         Some(op) => match lang {
-                            Language::Python | Language::Ruby | Language::Kotlin => format!("{pad}{lhs} {op}= {vc}\n"),
+                            Language::Python | Language::Ruby | Language::Kotlin => {
+                                format!("{pad}{lhs} {op}= {vc}\n")
+                            }
                             _ => format!("{pad}{lhs} {op}= {vc};\n"),
                         },
                     }
                 }
             }
-            Stmt::SetField { target, field, op, value } => {
-                let lhs = self.expr(&Expr::Field(
-                    Box::new(target.clone()),
-                    field.clone(),
-                ))?;
+            Stmt::SetField {
+                target,
+                field,
+                op,
+                value,
+            } => {
+                let lhs = self.expr(&Expr::Field(Box::new(target.clone()), field.clone()))?;
                 let mut vc = self.expr(value)?;
                 if lang == Language::Rust && op.is_none() {
-                    let field_ty = self.expr_type(&Expr::Field(
-                        Box::new(target.clone()),
-                        field.clone(),
-                    ));
-                    if field_ty == Some(Type::Str)
-                        && matches!(value, Expr::Str(_) | Expr::Var(_))
-                    {
+                    let field_ty =
+                        self.expr_type(&Expr::Field(Box::new(target.clone()), field.clone()));
+                    if field_ty == Some(Type::Str) && matches!(value, Expr::Str(_) | Expr::Var(_)) {
                         vc = format!("{vc}.to_string()");
                     }
                 }
@@ -4182,10 +4702,8 @@ impl Ctx {
                     },
                     Some(op) => {
                         // Rust: self.name += "x" dla String przez format!
-                        let field_ty = self.expr_type(&Expr::Field(
-                            Box::new(target.clone()),
-                            field.clone(),
-                        ));
+                        let field_ty =
+                            self.expr_type(&Expr::Field(Box::new(target.clone()), field.clone()));
                         if op == "+" && field_ty == Some(Type::Str) && lang == Language::Rust {
                             format!("{pad}{lhs} = format!(\"{{}}{{}}\", {lhs}, {vc});\n")
                         } else {
@@ -4207,20 +4725,35 @@ impl Ctx {
                     Language::JavaScript => format!("{pad}throw new Error({code});\n"),
                     Language::Kotlin => format!("{pad}throw Exception({code}.toString())\n"),
                     Language::Cpp => format!("{pad}throw std::runtime_error({code});\n"),
-                    Language::Rust => format!("{pad}panic!(\"{{}}\", {code});\n"),
+                    Language::Rust | Language::Mould => format!("{pad}panic!(\"{{}}\", {code});\n"),
                     Language::C => return Err(Error::msg("unsupported for C: throw/exceptions")),
                 }
             }
-            Stmt::Try { body, err_var, handler, finally } => {
+            Stmt::Try {
+                body,
+                err_var,
+                handler,
+                finally,
+            } => {
                 let body_code = self.block(body, indent + 1)?;
-                let handler_code = if handler.is_empty() { String::new() } else { self.block(handler, indent + 1)? };
-                let finally_code = if finally.is_empty() { String::new() } else { self.block(finally, indent + 1)? };
+                let handler_code = if handler.is_empty() {
+                    String::new()
+                } else {
+                    self.block(handler, indent + 1)?
+                };
+                let finally_code = if finally.is_empty() {
+                    String::new()
+                } else {
+                    self.block(finally, indent + 1)?
+                };
                 let ev = self.ident(&err_var.clone().unwrap_or_else(|| "e".into()));
                 match lang {
                     Language::Python => {
                         let mut out = format!("{pad}try:\n{body_code}");
                         if !handler.is_empty() {
-                            out.push_str(&format!("{pad}except Exception as {ev}:\n{handler_code}"));
+                            out.push_str(&format!(
+                                "{pad}except Exception as {ev}:\n{handler_code}"
+                            ));
                         }
                         if !finally.is_empty() {
                             out.push_str(&format!("{pad}finally:\n{finally_code}"));
@@ -4252,7 +4785,9 @@ impl Ctx {
                     Language::Kotlin => {
                         let mut out = format!("{pad}try {{\n{body_code}{pad}}}");
                         if !handler.is_empty() {
-                            out.push_str(&format!(" catch ({ev}: Exception) {{\n{handler_code}{pad}}}"));
+                            out.push_str(&format!(
+                                " catch ({ev}: Exception) {{\n{handler_code}{pad}}}"
+                            ));
                         }
                         if !finally.is_empty() {
                             out.push_str(&format!(" finally {{\n{finally_code}{pad}}}"));
@@ -4263,7 +4798,9 @@ impl Ctx {
                     Language::Cpp => {
                         let mut out = format!("{pad}try {{\n{body_code}{pad}}}");
                         if !handler.is_empty() {
-                            out.push_str(&format!(" catch (const std::exception& {ev}) {{\n{handler_code}{pad}}}"));
+                            out.push_str(&format!(
+                                " catch (const std::exception& {ev}) {{\n{handler_code}{pad}}}"
+                            ));
                         }
                         if !finally.is_empty() {
                             out.push_str(&format!("\n{finally_code}"));
@@ -4271,20 +4808,21 @@ impl Ctx {
                         out.push('\n');
                         out
                     }
-                    Language::Rust => {
+                    Language::Rust | Language::Mould => {
                         // Rust nie ma wyjątków: handler przez catch_unwind tylko
                         // gdy handler pusty/finally; inaczej uczciwy błąd.
                         if !handler.is_empty() {
                             return Err(Error::msg("unsupported for Rust: try/except handler (no exceptions; use Result)"));
                         }
                         let mut out = format!("{pad}{{\n{body_code}{pad}}}\n");
-                        if !finally.is_empty() { out.push_str(&finally_code); }
+                        if !finally.is_empty() {
+                            out.push_str(&finally_code);
+                        }
                         out
                     }
                     Language::C => return Err(Error::msg("unsupported for C: try/except")),
                 }
             }
-
         })
     }
 
@@ -4389,7 +4927,12 @@ impl Ctx {
                         Stmt::While { body, .. }
                         | Stmt::ForRange { body, .. }
                         | Stmt::ForEach { body, .. } => scan(body, set),
-                        Stmt::Try { body, handler, finally, .. } => {
+                        Stmt::Try {
+                            body,
+                            handler,
+                            finally,
+                            ..
+                        } => {
                             scan(body, set);
                             scan(handler, set);
                             scan(finally, set);
@@ -4422,14 +4965,24 @@ impl Ctx {
                 if params.is_empty() {
                     format!("def {}\n{}end\n", self.ident(&f.name), body)
                 } else {
-                    format!("def {}({})\n{}end\n", self.ident(&f.name), params.join(", "), body)
+                    format!(
+                        "def {}({})\n{}end\n",
+                        self.ident(&f.name),
+                        params.join(", "),
+                        body
+                    )
                 }
             }
             Language::JavaScript => {
                 let params: Vec<String> = f.params.iter().map(|(n, _)| self.ident(n)).collect();
-                format!("function {}({}) {{\n{}}}\n", self.ident(&f.name), params.join(", "), body)
+                format!(
+                    "function {}({}) {{\n{}}}\n",
+                    self.ident(&f.name),
+                    params.join(", "),
+                    body
+                )
             }
-            Language::Rust => {
+            Language::Rust | Language::Mould => {
                 let params: Vec<String> = f
                     .params
                     .iter()
@@ -4443,7 +4996,12 @@ impl Ctx {
                 } else {
                     format!(" -> {}", self.type_name_owned(&ret, true))
                 };
-                format!("fn {}({}){ret_part} {{\n{}}}\n", self.ident(&f.name), params.join(", "), body)
+                format!(
+                    "fn {}({}){ret_part} {{\n{}}}\n",
+                    self.ident(&f.name),
+                    params.join(", "),
+                    body
+                )
             }
             Language::Kotlin => {
                 let params: Vec<String> = f
@@ -4459,7 +5017,12 @@ impl Ctx {
                 } else {
                     format!(": {}", self.type_name_owned(&ret, true))
                 };
-                format!("fun {}({}){ret_part} {{\n{}}}\n", self.ident(&f.name), params.join(", "), body)
+                format!(
+                    "fun {}({}){ret_part} {{\n{}}}\n",
+                    self.ident(&f.name),
+                    params.join(", "),
+                    body
+                )
             }
             Language::C | Language::Cpp => {
                 let params: Vec<String> = if f.params.is_empty() {
@@ -4495,32 +5058,28 @@ impl Ctx {
                 _ => "false".into(),
             },
             Type::Str => match self.lang {
-                Language::Rust => "String::new()".into(),
+                Language::Rust | Language::Mould => "String::new()".into(),
                 Language::Cpp => "std::string()".into(),
                 _ => "\"\"".into(),
             },
             Type::List(e) => match self.lang {
-                Language::Rust => "Vec::new()".into(),
+                Language::Rust | Language::Mould => "Vec::new()".into(),
                 Language::Kotlin => "mutableListOf()".into(),
                 Language::Cpp => {
                     format!("std::vector<{}>()", self.type_name_owned(e, true))
                 }
-                Language::C => {
-                    return Err(Error::msg("unsupported for C: list field"))
-                }
+                Language::C => return Err(Error::msg("unsupported for C: list field")),
                 _ => "[]".into(),
             },
             Type::Dict(k, v) => match self.lang {
-                Language::Rust => "std::collections::HashMap::new()".into(),
+                Language::Rust | Language::Mould => "std::collections::HashMap::new()".into(),
                 Language::Kotlin => "mutableMapOf()".into(),
                 Language::Cpp => format!(
                     "std::map<{}, {}>()",
                     self.type_name_owned(k, true),
                     self.type_name_owned(v, true)
                 ),
-                Language::C => {
-                    return Err(Error::msg("unsupported for C: dict field"))
-                }
+                Language::C => return Err(Error::msg("unsupported for C: dict field")),
                 _ => "{}".into(),
             },
             Type::Named(class) => {
@@ -4566,7 +5125,10 @@ impl Ctx {
                             .classes
                             .get(&class.name)
                             .map(|info| {
-                                info.fields.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>()
+                                info.fields
+                                    .iter()
+                                    .map(|(n, _, _)| n.clone())
+                                    .collect::<Vec<_>>()
                             })
                             .unwrap_or_default();
                         for (field, value) in fields.into_iter().zip(args.iter()) {
@@ -4579,9 +5141,7 @@ impl Ctx {
                         }
                     }
                     Stmt::Return(Some(_)) => {
-                        return Err(Error::msg(
-                            "unsupported: constructor returning a value",
-                        ))
+                        return Err(Error::msg("unsupported: constructor returning a value"))
                     }
                     other => out.push(other.clone()),
                 }
@@ -4604,7 +5164,8 @@ impl Ctx {
         let saved_class = self.current_class.clone();
         let saved_rename = self.self_rename.clone();
         self.vars.clear();
-        self.vars.insert("self".into(), Type::Named(class.name.clone()));
+        self.vars
+            .insert("self".into(), Type::Named(class.name.clone()));
         for ((name, _), ty) in params.iter().zip(param_tys) {
             self.vars.insert(name.clone(), ty.clone());
         }
@@ -4629,14 +5190,16 @@ impl Ctx {
         fn scan(stmts: &[Stmt], found: &mut bool) {
             for stmt in stmts {
                 match stmt {
-                    Stmt::SetField { target, .. }
-                        if matches!(target, Expr::Var(n) if n == "self") =>
-                    {
+                    Stmt::SetField {
+                        target: Expr::Var(n),
+                        ..
+                    } if n == "self" => {
                         *found = true;
                     }
-                    Stmt::SetIndex { target, .. }
-                        if matches!(target, Expr::Field(obj, _) if matches!(&**obj, Expr::Var(n) if n == "self")) =>
-                    {
+                    Stmt::SetIndex {
+                        target: Expr::Field(obj, _),
+                        ..
+                    } if matches!(&**obj, Expr::Var(n) if n == "self") => {
                         *found = true;
                     }
                     Stmt::If { then, els, .. } => {
@@ -4646,7 +5209,12 @@ impl Ctx {
                     Stmt::While { body, .. }
                     | Stmt::ForRange { body, .. }
                     | Stmt::ForEach { body, .. } => scan(body, found),
-                    Stmt::Try { body, handler, finally, .. } => {
+                    Stmt::Try {
+                        body,
+                        handler,
+                        finally,
+                        ..
+                    } => {
                         scan(body, found);
                         scan(handler, found);
                         scan(finally, found);
@@ -4666,9 +5234,7 @@ impl Ctx {
             {
                 found = true;
             }
-            Expr::MethodCall(obj, _, _)
-                if matches!(&**obj, Expr::Var(n) if n == "self") =>
-            {
+            Expr::MethodCall(obj, _, _) if matches!(&**obj, Expr::Var(n) if n == "self") => {
                 found = true;
             }
             _ => {}
@@ -4678,9 +5244,11 @@ impl Ctx {
 
     /// Emisja klasy (poza C, które ma struct + funkcje).
     fn class(&mut self, class: &Class) -> Result<String, Error> {
-        let info = self.classes.get(&class.name).cloned().ok_or_else(|| {
-            Error::msg(&format!("unknown class in IR: {}", class.name))
-        })?;
+        let info = self
+            .classes
+            .get(&class.name)
+            .cloned()
+            .ok_or_else(|| Error::msg(&format!("unknown class in IR: {}", class.name)))?;
         let name_out = self.ident(&class.name);
         let ctor_body = self.ctor_stmts(class)?;
         let ctor_params: Vec<(String, Option<Type>)> = class
@@ -4720,11 +5288,7 @@ impl Ctx {
                     )?);
                 }
                 for m in &class.methods {
-                    let (ptys, _, _) = info
-                        .methods
-                        .get(&m.name)
-                        .cloned()
-                        .unwrap_or_default();
+                    let (ptys, _, _) = info.methods.get(&m.name).cloned().unwrap_or_default();
                     if m.is_static {
                         out.push_str("    @staticmethod\n");
                         let params: Vec<String> =
@@ -4779,10 +5343,7 @@ impl Ctx {
                     if params.is_empty() {
                         out.push_str("    def initialize\n");
                     } else {
-                        out.push_str(&format!(
-                            "    def initialize({})\n",
-                            params.join(", ")
-                        ));
+                        out.push_str(&format!("    def initialize({})\n", params.join(", ")));
                     }
                     out.push_str(&self.method_body(
                         class,
@@ -4795,13 +5356,8 @@ impl Ctx {
                     out.push_str("    end\n");
                 }
                 for m in &class.methods {
-                    let (ptys, _, _) = info
-                        .methods
-                        .get(&m.name)
-                        .cloned()
-                        .unwrap_or_default();
-                    let params: Vec<String> =
-                        m.params.iter().map(|(n, _)| self.ident(n)).collect();
+                    let (ptys, _, _) = info.methods.get(&m.name).cloned().unwrap_or_default();
+                    let params: Vec<String> = m.params.iter().map(|(n, _)| self.ident(n)).collect();
                     let prefix = if m.is_static { "self." } else { "" };
                     if params.is_empty() {
                         out.push_str(&format!("    def {prefix}{}\n", self.ident(&m.name)));
@@ -4844,13 +5400,8 @@ impl Ctx {
                     out.push_str("    }\n");
                 }
                 for m in &class.methods {
-                    let (ptys, _, _) = info
-                        .methods
-                        .get(&m.name)
-                        .cloned()
-                        .unwrap_or_default();
-                    let params: Vec<String> =
-                        m.params.iter().map(|(n, _)| self.ident(n)).collect();
+                    let (ptys, _, _) = info.methods.get(&m.name).cloned().unwrap_or_default();
+                    let params: Vec<String> = m.params.iter().map(|(n, _)| self.ident(n)).collect();
                     let prefix = if m.is_static { "static " } else { "" };
                     out.push_str(&format!(
                         "    {prefix}{}({}) {{\n",
@@ -4913,11 +5464,7 @@ impl Ctx {
                 }
                 let mut statics = Vec::new();
                 for m in &class.methods {
-                    let (ptys, ret, _) = info
-                        .methods
-                        .get(&m.name)
-                        .cloned()
-                        .unwrap_or_default();
+                    let (ptys, ret, _) = info.methods.get(&m.name).cloned().unwrap_or_default();
                     let params: Vec<String> = m
                         .params
                         .iter()
@@ -4955,9 +5502,11 @@ impl Ctx {
                 out.push_str("}\n");
                 out
             }
-            Language::Rust => {
-                let has_func_field =
-                    info.fields.iter().any(|(_, t, _)| matches!(t, Type::Func(_, _)));
+            Language::Rust | Language::Mould => {
+                let has_func_field = info
+                    .fields
+                    .iter()
+                    .any(|(_, t, _)| matches!(t, Type::Func(_, _)));
                 let mut out = String::new();
                 if !has_func_field {
                     out.push_str("#[derive(Debug, Clone)]\n");
@@ -4985,10 +5534,7 @@ impl Ctx {
                         format!("{}: {}", self.ident(n), self.type_name_owned(t, false))
                     })
                     .collect();
-                out.push_str(&format!(
-                    "    fn new({}) -> Self {{\n",
-                    params.join(", ")
-                ));
+                out.push_str(&format!("    fn new({}) -> Self {{\n", params.join(", ")));
                 let mut inits = Vec::new();
                 for (field, ty, default) in &info.fields {
                     let value = match default {
@@ -4997,7 +5543,11 @@ impl Ctx {
                     };
                     inits.push(format!("{}: {value}", self.ident(field)));
                 }
-                let kw = if ctor_body.is_empty() { "let" } else { "let mut" };
+                let kw = if ctor_body.is_empty() {
+                    "let"
+                } else {
+                    "let mut"
+                };
                 out.push_str(&format!(
                     "        {kw} this_ = Self {{ {} }};\n",
                     inits.join(", ")
@@ -5019,20 +5569,14 @@ impl Ctx {
                 }
                 out.push_str("        this_\n    }\n");
                 for m in &class.methods {
-                    let (ptys, ret, _) = info
-                        .methods
-                        .get(&m.name)
-                        .cloned()
-                        .unwrap_or_default();
+                    let (ptys, ret, _) = info.methods.get(&m.name).cloned().unwrap_or_default();
                     let mut params: Vec<String> = Vec::new();
                     if !m.is_static {
-                        params.push(
-                            if self.method_mutates_self(&m.body) {
-                                "&mut self".into()
-                            } else {
-                                "&self".into()
-                            },
-                        );
+                        params.push(if self.method_mutates_self(&m.body) {
+                            "&mut self".into()
+                        } else {
+                            "&self".into()
+                        });
                     }
                     for ((n, _), t) in m.params.iter().zip(&ptys) {
                         params.push(format!(
@@ -5080,10 +5624,7 @@ impl Ctx {
                         .zip(&ctor_ptys)
                         .map(|((n, _), t)| self.c_param(n, t))
                         .collect();
-                    out.push_str(&format!(
-                        "    {name_out}({}) {{\n",
-                        params.join(", ")
-                    ));
+                    out.push_str(&format!("    {name_out}({}) {{\n", params.join(", ")));
                     out.push_str(&self.method_body(
                         class,
                         &ctor_params,
@@ -5095,11 +5636,7 @@ impl Ctx {
                     out.push_str("    }\n");
                 }
                 for m in &class.methods {
-                    let (ptys, ret, _) = info
-                        .methods
-                        .get(&m.name)
-                        .cloned()
-                        .unwrap_or_default();
+                    let (ptys, ret, _) = info.methods.get(&m.name).cloned().unwrap_or_default();
                     let params: Vec<String> = m
                         .params
                         .iter()
@@ -5128,9 +5665,11 @@ impl Ctx {
     }
 
     fn class_struct_c(&mut self, class: &Class) -> Result<String, Error> {
-        let info = self.classes.get(&class.name).cloned().ok_or_else(|| {
-            Error::msg(&format!("unknown class in IR: {}", class.name))
-        })?;
+        let info = self
+            .classes
+            .get(&class.name)
+            .cloned()
+            .ok_or_else(|| Error::msg(&format!("unknown class in IR: {}", class.name)))?;
         let mut out = format!("struct {} {{\n", self.ident(&class.name));
         for (field, ty, _) in &info.fields {
             match ty {
@@ -5172,9 +5711,11 @@ impl Ctx {
     }
 
     fn class_functions_c(&mut self, class: &Class) -> Result<String, Error> {
-        let info = self.classes.get(&class.name).cloned().ok_or_else(|| {
-            Error::msg(&format!("unknown class in IR: {}", class.name))
-        })?;
+        let info = self
+            .classes
+            .get(&class.name)
+            .cloned()
+            .ok_or_else(|| Error::msg(&format!("unknown class in IR: {}", class.name)))?;
         let name_out = self.ident(&class.name);
         let ctor_params: Vec<(String, Option<Type>)> = class
             .ctor
@@ -5245,18 +5786,25 @@ impl Ctx {
     }
 
     /// Domknięcia przypisane do nazw w programie (do hoistowania w C).
+    #[allow(clippy::type_complexity)]
     fn assigned_lambdas(
         &self,
         program: &Program,
     ) -> Vec<(String, Vec<(String, Option<Type>)>, Vec<Stmt>)> {
-        fn scan(
-            stmts: &[Stmt],
-            out: &mut Vec<(String, Vec<(String, Option<Type>)>, Vec<Stmt>)>,
-        ) {
+        #[allow(clippy::type_complexity)]
+        fn scan(stmts: &[Stmt], out: &mut Vec<(String, Vec<(String, Option<Type>)>, Vec<Stmt>)>) {
             for stmt in stmts {
                 match stmt {
-                    Stmt::Let { name, value: Expr::Lambda { params, body }, .. }
-                    | Stmt::Assign { name, value: Expr::Lambda { params, body }, .. } => {
+                    Stmt::Let {
+                        name,
+                        value: Expr::Lambda { params, body },
+                        ..
+                    }
+                    | Stmt::Assign {
+                        name,
+                        value: Expr::Lambda { params, body },
+                        ..
+                    } => {
                         if !out.iter().any(|(n, _, _)| n == name) {
                             out.push((name.clone(), params.clone(), body.clone()));
                         }
@@ -5269,7 +5817,12 @@ impl Ctx {
                     Stmt::While { body, .. }
                     | Stmt::ForRange { body, .. }
                     | Stmt::ForEach { body, .. } => scan(body, out),
-                    Stmt::Try { body, handler, finally, .. } => {
+                    Stmt::Try {
+                        body,
+                        handler,
+                        finally,
+                        ..
+                    } => {
                         scan(body, out);
                         scan(handler, out);
                         scan(finally, out);
@@ -5340,8 +5893,7 @@ impl Ctx {
                     ctor_params.join(", ")
                 ));
                 for m in &c.methods {
-                    let (ptys, ret, _) =
-                        info.methods.get(&m.name).cloned().unwrap_or_default();
+                    let (ptys, ret, _) = info.methods.get(&m.name).cloned().unwrap_or_default();
                     let mut params: Vec<String> = Vec::new();
                     if !m.is_static {
                         params.push(format!("struct {name_out}* self"));
@@ -5411,9 +5963,7 @@ impl Ctx {
             let (read, assigned) = free_vars(&body, &params);
             let captures: Vec<&String> = read
                 .iter()
-                .filter(|n| {
-                    !self.func_ret.contains_key(*n) && !self.classes.contains_key(*n)
-                })
+                .filter(|n| !self.func_ret.contains_key(*n) && !self.classes.contains_key(*n))
                 .collect();
             if !captures.is_empty() || !assigned.is_empty() {
                 return Err(Error::msg(&format!(
@@ -5452,7 +6002,6 @@ impl Ctx {
         }
         Ok(out)
     }
-
 }
 
 fn infer_ret(f: &Function) -> Type {
@@ -5464,13 +6013,49 @@ fn infer_ret(f: &Function) -> Type {
                         Expr::Float(_) => Type::Float,
                         Expr::Str(_) | Expr::Interp(_) => Type::Str,
                         Expr::Bool(_) => Type::Bool,
-                        Expr::List(items) => Type::list_of(items.first().map(|_| Type::Int).unwrap_or(Type::Int)),
+                        Expr::List(items) => {
+                            Type::list_of(items.first().map(|_| Type::Int).unwrap_or(Type::Int))
+                        }
                         Expr::Dict(_) => Type::Dict(Box::new(Type::Str), Box::new(Type::Int)),
-                        Expr::Method(_, m, _) if ["len", "index_of", "count_of"].contains(&m.as_str()) => Type::Int,
-                        Expr::Method(_, m, _) if ["upper","lower","trim","replace","join","capitalize","title"].contains(&m.as_str()) => Type::Str,
-                        Expr::Method(_, m, _) if ["contains","starts_with","ends_with","is_empty","has_key","any","all"].contains(&m.as_str()) => Type::Bool,
+                        Expr::Method(_, m, _)
+                            if ["len", "index_of", "count_of"].contains(&m.as_str()) =>
+                        {
+                            Type::Int
+                        }
+                        Expr::Method(_, m, _)
+                            if [
+                                "upper",
+                                "lower",
+                                "trim",
+                                "replace",
+                                "join",
+                                "capitalize",
+                                "title",
+                            ]
+                            .contains(&m.as_str()) =>
+                        {
+                            Type::Str
+                        }
+                        Expr::Method(_, m, _)
+                            if [
+                                "contains",
+                                "starts_with",
+                                "ends_with",
+                                "is_empty",
+                                "has_key",
+                                "any",
+                                "all",
+                            ]
+                            .contains(&m.as_str()) =>
+                        {
+                            Type::Bool
+                        }
                         Expr::Method(_, m, _) if m == "split" => Type::list_of(Type::Str),
-                        Expr::Call(n, _) if ["sqrt","floor","ceil","round","pow"].contains(&n.as_str()) => Type::Float,
+                        Expr::Call(n, _)
+                            if ["sqrt", "floor", "ceil", "round", "pow"].contains(&n.as_str()) =>
+                        {
+                            Type::Float
+                        }
                         Expr::Call(n, _) if n == "str" => Type::Str,
                         Expr::Call(n, _) if n == "bool" => Type::Bool,
                         Expr::New(class, _) => Type::Named(class.clone()),
@@ -5489,13 +6074,23 @@ fn infer_ret(f: &Function) -> Type {
                         return Some(t);
                     }
                 }
-                Stmt::While { body, .. } | Stmt::ForRange { body, .. } | Stmt::ForEach { body, .. } => {
+                Stmt::While { body, .. }
+                | Stmt::ForRange { body, .. }
+                | Stmt::ForEach { body, .. } => {
                     if let Some(t) = find(body) {
                         return Some(t);
                     }
                 }
-                Stmt::Try { body, handler, finally, .. } => {
-                    if let Some(t) = find(body).or_else(|| find(handler)).or_else(|| find(finally)) {
+                Stmt::Try {
+                    body,
+                    handler,
+                    finally,
+                    ..
+                } => {
+                    if let Some(t) = find(body)
+                        .or_else(|| find(handler))
+                        .or_else(|| find(finally))
+                    {
                         return Some(t);
                     }
                 }

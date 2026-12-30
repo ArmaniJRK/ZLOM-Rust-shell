@@ -31,12 +31,12 @@
 
 use crate::builtins;
 use crate::expand::{expand_pattern, expand_word, expand_word_single, pattern_match};
+use crate::guard::{self, GuardDecision};
 use crate::lexer::{tokenize, RedirKind, Token, Word};
 use crate::parser::{
     parse, split_assignment, AndOr, AssignValue, Assignment, CaseTerm, CommandKind, CommandList,
     CommandNode, CondPart, Pipeline, Redirect, SimpleCommand,
 };
-use crate::guard::{self, GuardDecision};
 use crate::shell::{Flow, Frame, Shell};
 use crate::sys::{self, WaitEvent};
 use std::io::{self, Read, Write};
@@ -139,9 +139,7 @@ pub fn read_fd_byte(fd: i32) -> Option<u8> {
     {
         let mut byte = 0u8;
         loop {
-            let n = unsafe {
-                ffi::read(fd, &mut byte as *mut u8 as *mut std::os::raw::c_void, 1)
-            };
+            let n = unsafe { ffi::read(fd, &mut byte as *mut u8 as *mut std::os::raw::c_void, 1) };
             if n == 1 {
                 return Some(byte);
             }
@@ -370,11 +368,13 @@ pub fn run_script(shell: &mut Shell, content: &str) -> i32 {
     // w cmd_source, więc tu trafia głównie ścieżka `zlom plik`.
     if crate::translate_cmd::foreign_shebang(content) {
         let path = shell.arg0.clone();
-        if std::fs::read_to_string(&path).map(|c| c == content).unwrap_or(false) {
+        if std::fs::read_to_string(&path)
+            .map(|c| c == content)
+            .unwrap_or(false)
+        {
             let args = shell.positional.clone();
             let mut err = io::stderr();
-            if let Some(status) =
-                crate::translate_cmd::try_auto_run(shell, &path, &args, &mut err)
+            if let Some(status) = crate::translate_cmd::try_auto_run(shell, &path, &args, &mut err)
             {
                 shell.last_status = status;
                 return status;
@@ -757,7 +757,10 @@ impl Scanner {
         let mut delim = String::new();
         while j < self.chars.len() {
             let c = self.chars[j];
-            if matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>') {
+            if matches!(
+                c,
+                ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+            ) {
                 break;
             }
             if c == '\'' || c == '"' {
@@ -818,10 +821,7 @@ impl Scanner {
             self.i += 1;
         }
         let word: String = self.chars[start..self.i].iter().collect();
-        if self.expect_case_pattern
-            && word == "esac"
-            && self.constructs.last() == Some(&"case")
-        {
+        if self.expect_case_pattern && word == "esac" && self.constructs.last() == Some(&"case") {
             // esac po ;; kończy case, nie jest wzorcem.
             self.constructs.pop();
             self.expect_case_pattern = false;
@@ -850,10 +850,7 @@ impl Scanner {
                 self.expect_case_pattern = true;
             }
         } else {
-            if word == "in"
-                && self.constructs.last() == Some(&"case")
-                && self.prev_word != "case"
-            {
+            if word == "in" && self.constructs.last() == Some(&"case") && self.prev_word != "case" {
                 // `case $x in` — in nie jest na początku komendy.
                 self.expect_case_pattern = true;
             }
@@ -1000,8 +997,7 @@ fn split_segments(input: &str) -> Vec<Segment> {
                     }
                     continue;
                 }
-                if scanner.depth() == 0 && seg_has_content && scanner.pending_heredocs.is_empty()
-                {
+                if scanner.depth() == 0 && seg_has_content && scanner.pending_heredocs.is_empty() {
                     push_segment!(scanner.i, false);
                     scanner.i += 1;
                     seg_start = scanner.i;
@@ -1144,7 +1140,9 @@ fn split_segments(input: &str) -> Vec<Segment> {
                     && seg_has_content
                     && scanner.pending_heredocs.is_empty()
                     && is_alias_definition(
-                        &scanner.chars[seg_start..scanner.i].iter().collect::<String>(),
+                        &scanner.chars[seg_start..scanner.i]
+                            .iter()
+                            .collect::<String>(),
                     )
                 {
                     // `alias x='...' | x`: lewa strona to sama definicja
@@ -1196,10 +1194,7 @@ fn split_segments(input: &str) -> Vec<Segment> {
         }
     }
     for idx in 0..segments.len().saturating_sub(1) {
-        if matches!(
-            segments[idx + 1].connector,
-            Connector::And | Connector::Or
-        ) {
+        if matches!(segments[idx + 1].connector, Connector::And | Connector::Or) {
             segments[idx].chain_continues = true;
         }
     }
@@ -1334,8 +1329,20 @@ fn expand_aliases(shell: &Shell, line: &str) -> String {
                     && (was_command_start || expand_next_word)
                     && !matches!(
                         word.as_str(),
-                        "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until"
-                            | "do" | "done" | "case" | "esac" | "in" | "function" | "select"
+                        "if" | "then"
+                            | "elif"
+                            | "else"
+                            | "fi"
+                            | "for"
+                            | "while"
+                            | "until"
+                            | "do"
+                            | "done"
+                            | "case"
+                            | "esac"
+                            | "in"
+                            | "function"
+                            | "select"
                             | "coproc"
                     )
                     && !matches!(prev_word.as_str(), "for" | "case" | "function" | "select")
@@ -1385,7 +1392,10 @@ fn expand_alias_word(shell: &Shell, word: &str) -> Option<String> {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
             .unwrap_or(value.len());
         let first = &value[..first_end];
-        if !first.is_empty() && shell.aliases.contains_key(first) && !visited.contains(&first.to_string()) {
+        if !first.is_empty()
+            && shell.aliases.contains_key(first)
+            && !visited.contains(&first.to_string())
+        {
             suffix = format!("{}{}", &value[first_end..], suffix);
             current = first.to_string();
             continue;
@@ -1410,11 +1420,17 @@ pub fn check_guard(shell: &Shell, danger: &str) -> bool {
             true
         }
         GuardDecision::Refuse => {
-            eprintln!("{}", crate::i18n::tr_shell(shell, "guard_refused", &[danger]));
+            eprintln!(
+                "{}",
+                crate::i18n::tr_shell(shell, "guard_refused", &[danger])
+            );
             false
         }
         GuardDecision::Confirm => {
-            eprint!("{}", crate::i18n::tr_shell(shell, "guard_prompt", &[danger]));
+            eprint!(
+                "{}",
+                crate::i18n::tr_shell(shell, "guard_prompt", &[danger])
+            );
             let _ = io::stderr().flush();
             // Czytamy odpowiedź bajt po bajcie (terminal w trybie
             // kanonicznym — edytor przywrócił termios po linii).
@@ -1696,7 +1712,12 @@ fn pipeline_needs_fork(shell: &Shell, pipeline: &Pipeline) -> bool {
                     || shell.functions.contains_key(&name)
                     || matches!(
                         name.as_str(),
-                        "local" | "declare" | "typeset" | "readonly" | "command" | "builtin"
+                        "local"
+                            | "declare"
+                            | "typeset"
+                            | "readonly"
+                            | "command"
+                            | "builtin"
                             | "exec"
                     )
             }
@@ -1915,12 +1936,14 @@ fn expand_redirects(shell: &mut Shell, redirects: &[Redirect]) -> Vec<ExpandedRe
 /// Stosuje wejście potoku, przechwycenie wyjścia do potoku i przekierowania
 /// (w tej kolejności, przekierowania wygrywają i widzą potok przy 2>&1).
 /// Zwraca strażnika fd i wątek czytający przechwycone wyjście.
+type IoResult = Result<(FdGuard, Option<std::thread::JoinHandle<Vec<u8>>>), String>;
+
 fn apply_io(
     input: PipeInput,
     redirects: &[ExpandedRedirect],
     to_pipe: bool,
     pipe_both: bool,
-) -> Result<(FdGuard, Option<std::thread::JoinHandle<Vec<u8>>>), String> {
+) -> IoResult {
     flush_stdio();
     let mut guard = FdGuard::new();
 
@@ -1989,10 +2012,7 @@ fn apply_redirect(guard: &mut FdGuard, redirect: &ExpandedRedirect) -> Result<()
         }
         RedirKind::WriteBoth | RedirKind::AppendBoth => {
             let target = redirect.target.as_deref().unwrap_or("");
-            let file = open_redirect_file(
-                matches!(redirect.kind, RedirKind::AppendBoth),
-                target,
-            )?;
+            let file = open_redirect_file(matches!(redirect.kind, RedirKind::AppendBoth), target)?;
             let raw = file_raw_fd(&file);
             guard.redirect(raw, 1);
             guard.redirect(raw, 2);
@@ -2002,12 +2022,14 @@ fn apply_redirect(guard: &mut FdGuard, redirect: &ExpandedRedirect) -> Result<()
         RedirKind::Read | RedirKind::Write | RedirKind::Append | RedirKind::ReadWrite => {
             let target = redirect.target.as_deref().unwrap_or("");
             let file = match redirect.kind {
-                RedirKind::Read => std::fs::File::open(target)
-                    .map_err(|e| format!("{target}: {e}"))?,
+                RedirKind::Read => {
+                    std::fs::File::open(target).map_err(|e| format!("{target}: {e}"))?
+                }
                 RedirKind::ReadWrite => std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create(true)
+                    .truncate(false)
                     .open(target)
                     .map_err(|e| format!("{target}: {e}"))?,
                 RedirKind::Append => open_redirect_file(true, target)?,
@@ -2029,9 +2051,7 @@ fn open_redirect_file(append: bool, target: &str) -> Result<std::fs::File, Strin
     } else {
         options.truncate(true);
     }
-    options
-        .open(target)
-        .map_err(|e| format!("{target}: {e}"))
+    options.open(target).map_err(|e| format!("{target}: {e}"))
 }
 
 #[cfg(unix)]
@@ -2080,7 +2100,9 @@ where
             let status = f(shell);
             flush_stdio();
             drop(guard);
-            let captured = reader.map(|r| r.join().unwrap_or_default()).unwrap_or_default();
+            let captured = reader
+                .map(|r| r.join().unwrap_or_default())
+                .unwrap_or_default();
             (status, captured)
         }
         Err(msg) => {
@@ -2148,9 +2170,7 @@ fn expand_assignment_ctx(
         }
     });
     let value = match &assignment.value {
-        AssignValue::Scalar(word) => {
-            ExpandedAssignValue::Scalar(expand_word_single(shell, word))
-        }
+        AssignValue::Scalar(word) => ExpandedAssignValue::Scalar(expand_word_single(shell, word)),
         AssignValue::Array(elems) => {
             let mut entries = Vec::new();
             for elem in elems {
@@ -2158,14 +2178,14 @@ fn expand_assignment_ctx(
                     let idx = if assoc_context {
                         ExpandedIndex::Key(expand_key(shell, &index_text))
                     } else {
-                        ExpandedIndex::Arith(
-                            crate::arith::eval(shell, &index_text).unwrap_or_else(|msg| {
+                        ExpandedIndex::Arith(crate::arith::eval(shell, &index_text).unwrap_or_else(
+                            |msg| {
                                 if shell.expand_error.is_none() {
                                     shell.expand_error = Some(msg);
                                 }
                                 0
-                            }),
-                        )
+                            },
+                        ))
                     };
                     entries.push((Some(idx), expand_word_single(shell, &value_word)));
                 } else {
@@ -2191,7 +2211,10 @@ fn expand_assignment_ctx(
 fn split_array_element(word: &Word) -> Option<(String, Word)> {
     let first = word.parts.first()?;
     let text = match first {
-        crate::lexer::Part::Lit { text, quoted: false } => text,
+        crate::lexer::Part::Lit {
+            text,
+            quoted: false,
+        } => text,
         _ => return None,
     };
     let rest = text.strip_prefix('[')?;
@@ -2211,7 +2234,11 @@ fn split_array_element(word: &Word) -> Option<(String, Word)> {
     // Indeks w kolejnych częściach słowa.
     let mut index = rest.to_string();
     for (idx, part) in word.parts.iter().enumerate().skip(1) {
-        if let crate::lexer::Part::Lit { text, quoted: false } = part {
+        if let crate::lexer::Part::Lit {
+            text,
+            quoted: false,
+        } = part
+        {
             if let Some(close) = text.find("]=") {
                 index.push_str(&text[..close]);
                 let mut parts = Vec::new();
@@ -2256,10 +2283,7 @@ fn apply_assignment(shell: &mut Shell, assignment: &ExpandedAssignment) -> Resul
                     Some(ExpandedIndex::Arith(idx)) => {
                         crate::arith::resolve_index(shell, &resolved, *idx)
                             .and_then(|i| {
-                                shell
-                                    .arrays
-                                    .get(&resolved)
-                                    .and_then(|a| a.get(&i).cloned())
+                                shell.arrays.get(&resolved).and_then(|a| a.get(&i).cloned())
                             })
                             .unwrap_or_default()
                     }
@@ -2338,8 +2362,7 @@ fn apply_assignment(shell: &mut Shell, assignment: &ExpandedAssignment) -> Resul
                 for (index, value) in entries {
                     let idx = match index {
                         Some(ExpandedIndex::Arith(idx)) => {
-                            crate::arith::resolve_index(shell, &resolved, *idx)
-                                .unwrap_or(next)
+                            crate::arith::resolve_index(shell, &resolved, *idx).unwrap_or(next)
                         }
                         _ => next,
                     };
@@ -2487,14 +2510,8 @@ fn run_simple_expanded(
             );
         }
         // Przekierowania bez komendy tworzą/sprawdzają pliki, jak w sh.
-        let (redirect_status, _) = run_with_expanded_io(
-            shell,
-            input,
-            &expanded.redirects,
-            false,
-            false,
-            |_| 0,
-        );
+        let (redirect_status, _) =
+            run_with_expanded_io(shell, input, &expanded.redirects, false, false, |_| 0);
         if redirect_status != 0 {
             status = redirect_status;
         }
@@ -2556,8 +2573,7 @@ fn run_simple_expanded(
                         let mut out = stdout.lock();
                         let stderr = io::stderr();
                         let mut err = stderr.lock();
-                        builtins::run(shell, "type", &args[1..], &mut out, &mut err)
-                            .unwrap_or(1)
+                        builtins::run(shell, "type", &args[1..], &mut out, &mut err).unwrap_or(1)
                     },
                 );
                 return ElementOutcome {
@@ -2710,8 +2726,7 @@ fn run_simple_expanded(
                 let mut out = stdout.lock();
                 let stderr = io::stderr();
                 let mut err = stderr.lock();
-                let status = builtins::run(shell, &name, &args, &mut out, &mut err)
-                    .unwrap_or(127);
+                let status = builtins::run(shell, &name, &args, &mut out, &mut err).unwrap_or(127);
                 let _ = out.flush();
                 let _ = err.flush();
                 status
@@ -2809,10 +2824,7 @@ fn apply_temp_assignments(
     saved
 }
 
-fn restore_temp_assignments(
-    shell: &mut Shell,
-    saved: Vec<(String, crate::shell::SavedVar)>,
-) {
+fn restore_temp_assignments(shell: &mut Shell, saved: Vec<(String, crate::shell::SavedVar)>) {
     for (name, value) in saved.into_iter().rev() {
         shell.restore_var(&name, value);
     }
@@ -2967,12 +2979,12 @@ fn spawn_external(
                 }
             }
             ElementOutcome {
-            status: None,
-            child_pid: Some(pid),
-            next_input: match next_read_fd {
-                Some(fd) => PipeInput::Fd(fd),
-                None => empty_next,
-            },
+                status: None,
+                child_pid: Some(pid),
+                next_input: match next_read_fd {
+                    Some(fd) => PipeInput::Fd(fd),
+                    None => empty_next,
+                },
             }
         }
         Err(e) => {
@@ -2980,11 +2992,17 @@ fn spawn_external(
                 sys_close(fd);
             }
             let status = if e.kind() == io::ErrorKind::NotFound {
-                eprintln!("{}", crate::i18n::tr_shell(shell, "command_not_found", &[name]));
+                eprintln!(
+                    "{}",
+                    crate::i18n::tr_shell(shell, "command_not_found", &[name])
+                );
                 // Rozpoznawanie literówek: najbliższa znana komenda.
                 let mut known: Vec<&str> =
                     crate::builtins::BUILTINS.iter().map(|(n, _)| *n).collect();
-                known.extend(["git", "cargo", "rdza", "cola", "swapsrv", "zlom", "ls", "cp", "mv", "rm", "cat", "grep"]);
+                known.extend([
+                    "git", "cargo", "rdza", "cola", "swapsrv", "zlom", "ls", "cp", "mv", "rm",
+                    "cat", "grep",
+                ]);
                 if let Some(fix) = crate::suggest::did_you_mean(name, &known) {
                     eprintln!("zlom: czy chodziło o `{fix}`?");
                 }
@@ -2993,7 +3011,10 @@ fn spawn_external(
                 }
                 127
             } else if e.kind() == io::ErrorKind::PermissionDenied {
-                eprintln!("{}", crate::i18n::tr_shell(shell, "permission_denied", &[name]));
+                eprintln!(
+                    "{}",
+                    crate::i18n::tr_shell(shell, "permission_denied", &[name])
+                );
                 126
             } else {
                 eprintln!("zlom: {name}: {e}");
@@ -3023,12 +3044,7 @@ fn run_exec(shell: &mut Shell, expanded: &ExpandedSimple, args: &[String]) -> i3
         std::mem::forget(guard);
         return 0;
     }
-    let (guard, _) = match apply_io_external(
-        PipeInput::None,
-        &expanded.redirects,
-        false,
-        false,
-    ) {
+    let (guard, _) = match apply_io_external(PipeInput::None, &expanded.redirects, false, false) {
         Ok(pair) => pair,
         Err(msg) => {
             eprintln!("zlom: {msg}");
@@ -3068,7 +3084,7 @@ fn run_exec(shell: &mut Shell, expanded: &ExpandedSimple, args: &[String]) -> i3
             return 127;
         }
         eprintln!("zlom: exec: {}: błąd {errno}", args[0]);
-        return 126;
+        126
     }
     #[cfg(not(unix))]
     {
@@ -3191,10 +3207,7 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
         return status;
     }
     // declare -A / declare -n bez nazw: lista takich zmiennych.
-    if name == "declare"
-        && items.is_empty()
-        && (flags.contains('A') || flags.contains('n'))
-    {
+    if name == "declare" && items.is_empty() && (flags.contains('A') || flags.contains('n')) {
         return print_declarations(shell, &items, false, &flags);
     }
 
@@ -3236,9 +3249,7 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                         }
                     };
                     let (target_name, _) = crate::shell::parse_nameref_target(&target);
-                    if assignment.index.is_some()
-                        || !crate::lexer::is_valid_name(&target_name)
-                    {
+                    if assignment.index.is_some() || !crate::lexer::is_valid_name(&target_name) {
                         eprintln!("zlom: {name}: {target}: nieprawidłowy cel namerefa");
                         status = 1;
                         continue;
@@ -3260,7 +3271,11 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                 if flags.contains('A') && !shell.assoc.contains_key(&assignment.name) {
                     // declare -A map=...: mapa istnieje przed przypisaniem
                     // (skalar trafi pod klucz "0", lista zastąpi mapę).
-                    if shell.arrays.get(&assignment.name).map(|a| !a.is_empty()).unwrap_or(false)
+                    if shell
+                        .arrays
+                        .get(&assignment.name)
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
                     {
                         eprintln!(
                             "zlom: {name}: {}: nie można zamienić tablicy indeksowanej na asocjacyjną",
@@ -3272,7 +3287,9 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                     shell.vars.remove(&assignment.name);
                     shell.arrays.remove(&assignment.name);
                     shell.namerefs.remove(&assignment.name);
-                    shell.assoc.insert(assignment.name.clone(), Default::default());
+                    shell
+                        .assoc
+                        .insert(assignment.name.clone(), Default::default());
                 }
                 if flags.contains('a') && shell.assoc.contains_key(&assignment.name) {
                     eprintln!(
@@ -3286,8 +3303,7 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                     if let ExpandedAssignValue::Scalar(value) = &assignment.value {
                         match crate::arith::eval(shell, value) {
                             Ok(number) => {
-                                assignment.value =
-                                    ExpandedAssignValue::Scalar(number.to_string());
+                                assignment.value = ExpandedAssignValue::Scalar(number.to_string());
                             }
                             Err(msg) => {
                                 eprintln!("zlom: {name}: {msg}");
@@ -3299,8 +3315,7 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                 }
                 if flags.contains('a') && !flags.contains('A') {
                     if let ExpandedAssignValue::Scalar(value) = &assignment.value {
-                        assignment.value =
-                            ExpandedAssignValue::Array(vec![(None, value.clone())]);
+                        assignment.value = ExpandedAssignValue::Array(vec![(None, value.clone())]);
                     }
                 }
                 match apply_assignment(shell, &assignment) {
@@ -3463,12 +3478,7 @@ fn register_local(shell: &mut Shell, name: &str) {
     }
 }
 
-fn print_declarations(
-    shell: &Shell,
-    items: &[DeclArg],
-    function_mode: bool,
-    flags: &str,
-) -> i32 {
+fn print_declarations(shell: &Shell, items: &[DeclArg], function_mode: bool, flags: &str) -> i32 {
     if function_mode {
         for fname in shell.functions.keys() {
             println!("declare -f {fname}");
@@ -3488,18 +3498,13 @@ fn print_declarations(
             if target.is_empty() {
                 println!("declare -n {name}");
             } else {
-                println!(
-                    "declare -n {name}={}",
-                    crate::expand::quote_single(target)
-                );
+                println!("declare -n {name}={}", crate::expand::quote_single(target));
             }
             true
         } else if let Some(map) = shell.assoc.get(name) {
             let elems: Vec<String> = map
                 .iter()
-                .map(|(key, value)| {
-                    format!("[{key}]={}", crate::expand::quote_single(value))
-                })
+                .map(|(key, value)| format!("[{key}]={}", crate::expand::quote_single(value)))
                 .collect();
             println!("declare -A {name}=({})", elems.join(" "));
             true
@@ -3511,7 +3516,11 @@ fn print_declarations(
             println!("declare -a {name}=({})", elems.join(" "));
             true
         } else if let Some(value) = shell.vars.get(name) {
-            let attrs = if shell.exported.contains(name) { "-x" } else { "--" };
+            let attrs = if shell.exported.contains(name) {
+                "-x"
+            } else {
+                "--"
+            };
             println!(
                 "declare {attrs} {name}={}",
                 crate::expand::quote_single(value)
@@ -3934,12 +3943,7 @@ fn run_condition(shell: &mut Shell, cond: &CommandList) -> i32 {
     status
 }
 
-fn run_for_values(
-    shell: &mut Shell,
-    name: &str,
-    values: Vec<String>,
-    body: &CommandList,
-) -> i32 {
+fn run_for_values(shell: &mut Shell, name: &str, values: Vec<String>, body: &CommandList) -> i32 {
     let mut status = 0;
     shell.loop_depth += 1;
     for value in values {
@@ -3979,12 +3983,7 @@ fn run_for_values(
     status
 }
 
-fn run_select(
-    shell: &mut Shell,
-    name: &str,
-    values: Vec<String>,
-    body: &CommandList,
-) -> i32 {
+fn run_select(shell: &mut Shell, name: &str, values: Vec<String>, body: &CommandList) -> i32 {
     let mut status = 0;
     shell.loop_depth += 1;
     let mut show_menu = true;
@@ -4274,16 +4273,47 @@ fn is_set_operand(shell: &mut Shell, operand: &str) -> bool {
 fn is_unary_test_op(op: &str) -> bool {
     matches!(
         op,
-        "-e" | "-f" | "-d" | "-z" | "-n" | "-r" | "-w" | "-x" | "-s" | "-L" | "-h" | "-b"
-            | "-c" | "-p" | "-S" | "-g" | "-u" | "-k" | "-O" | "-G" | "-N" | "-v" | "-o"
-            | "-a" | "-t"
+        "-e" | "-f"
+            | "-d"
+            | "-z"
+            | "-n"
+            | "-r"
+            | "-w"
+            | "-x"
+            | "-s"
+            | "-L"
+            | "-h"
+            | "-b"
+            | "-c"
+            | "-p"
+            | "-S"
+            | "-g"
+            | "-u"
+            | "-k"
+            | "-O"
+            | "-G"
+            | "-N"
+            | "-v"
+            | "-o"
+            | "-a"
+            | "-t"
     )
 }
 
 fn is_binary_test_op(op: &str) -> bool {
     matches!(
         op,
-        "==" | "=" | "!=" | "=~" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt"
-            | "-ot" | "-ef"
+        "==" | "="
+            | "!="
+            | "=~"
+            | "-eq"
+            | "-ne"
+            | "-lt"
+            | "-le"
+            | "-gt"
+            | "-ge"
+            | "-nt"
+            | "-ot"
+            | "-ef"
     )
 }

@@ -7,7 +7,10 @@ use std::env;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("--version" | "-V" | "version")) {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
         println!("cola {}", env!("CARGO_PKG_VERSION"));
         // Jak cargo --version: pokaż też wersję delegowanego cargo.
         let _ = std::process::Command::new(

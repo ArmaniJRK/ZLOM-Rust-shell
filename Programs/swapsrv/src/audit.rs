@@ -30,7 +30,12 @@ pub struct Finding {
 }
 
 fn f(level: Level, check: &str, detail: String, rec: &str) -> Finding {
-    Finding { level, check: check.into(), detail, recommendation: rec.into() }
+    Finding {
+        level,
+        check: check.into(),
+        detail,
+        recommendation: rec.into(),
+    }
 }
 
 pub fn parse_host(server: &str) -> (String, bool) {
@@ -54,7 +59,9 @@ pub fn is_localhost(host: &str) -> bool {
 
 /// Zgoda w configu: audit { own_server = true }
 pub fn config_consent() -> bool {
-    let Ok(home) = std::env::var("HOME") else { return false };
+    let Ok(home) = std::env::var("HOME") else {
+        return false;
+    };
     let Ok(text) = fs::read_to_string(format!("{home}/.swapsrv/config.rdza")) else {
         return false;
     };
@@ -88,17 +95,29 @@ pub fn nikto_audit(server: &str, token: Option<&str>) -> Result<Vec<Finding>, St
     let mut out = Vec::new();
 
     if tls {
-        out.push(f(Level::Info, "tls", "https: certyfikat sprawdź zewnętrznie (openssl s_client)".into(),
-            "SWAPSRV sam nie terminuje TLS; wystaw przez reverse proxy albo Tor onion"));
+        out.push(f(
+            Level::Info,
+            "tls",
+            "https: certyfikat sprawdź zewnętrznie (openssl s_client)".into(),
+            "SWAPSRV sam nie terminuje TLS; wystaw przez reverse proxy albo Tor onion",
+        ));
     } else {
-        out.push(f(Level::Info, "tls", "http bez TLS".into(),
-            "localhost OK; poza localhost użyj Tor onion albo reverse proxy z TLS"));
+        out.push(f(
+            Level::Info,
+            "tls",
+            "http bez TLS".into(),
+            "localhost OK; poza localhost użyj Tor onion albo reverse proxy z TLS",
+        ));
     }
 
-    let root = probe(server, "GET", "/", None)
-        .ok_or_else(|| format!("brak odpowiedzi z {server}"))?;
+    let root =
+        probe(server, "GET", "/", None).ok_or_else(|| format!("brak odpowiedzi z {server}"))?;
     out.push(f(
-        if root.status == 200 || root.status == 401 { Level::Ok } else { Level::Warn },
+        if root.status == 200 || root.status == 401 {
+            Level::Ok
+        } else {
+            Level::Warn
+        },
         "lista modułów",
         format!("GET / -> {}", root.status),
         "401 z tokenem jest OK; 200 na localhost OK",
@@ -116,50 +135,98 @@ pub fn nikto_audit(server: &str, token: Option<&str>) -> Result<Vec<Finding>, St
         }
     }
     match root.header("Server") {
-        Some(v) => out.push(f(Level::Warn, "ujawnianie wersji",
-            format!("Server: {v}"), "usuń nagłówek Server z wersji")),
-        None => out.push(f(Level::Ok, "ujawnianie wersji", "brak nagłówka Server".into(), "")),
+        Some(v) => out.push(f(
+            Level::Warn,
+            "ujawnianie wersji",
+            format!("Server: {v}"),
+            "usuń nagłówek Server z wersji",
+        )),
+        None => out.push(f(
+            Level::Ok,
+            "ujawnianie wersji",
+            "brak nagłówka Server".into(),
+            "",
+        )),
     }
     let body = String::from_utf8_lossy(&root.body);
     if body.contains("\"server\":\"swapsrv\"") {
-        out.push(f(Level::Info, "ujawnianie wersji",
+        out.push(f(
+            Level::Info,
+            "ujawnianie wersji",
             "lista modułów nazywa serwer swapsrv".into(),
-            "akceptowalne lokalnie; rozważ token na listę"));
+            "akceptowalne lokalnie; rozważ token na listę",
+        ));
     }
 
     // Metody HTTP
     for m in ["OPTIONS", "TRACE", "DELETE", "POST"] {
         match probe(server, m, "/", None) {
-            Some(r) if r.status >= 400 => out.push(f(Level::Ok, "metoda",
-                format!("{m} -> {}", r.status), "")),
-            Some(r) => out.push(f(Level::Warn, "metoda",
-                format!("{m} -> {}", r.status), "dozwolone tylko GET i PUT")),
-            None => out.push(f(Level::Info, "metoda", format!("{m}: brak odpowiedzi"), "")),
+            Some(r) if r.status >= 400 => {
+                out.push(f(Level::Ok, "metoda", format!("{m} -> {}", r.status), ""))
+            }
+            Some(r) => out.push(f(
+                Level::Warn,
+                "metoda",
+                format!("{m} -> {}", r.status),
+                "dozwolone tylko GET i PUT",
+            )),
+            None => out.push(f(
+                Level::Info,
+                "metoda",
+                format!("{m}: brak odpowiedzi"),
+                "",
+            )),
         }
     }
 
     // Niebezpieczne ścieżki na własnym serwerze
-    for p in ["/.git/config", "/.env", "/admin", "/swapsrv.rdza", "/modules",
-              "/module/../swapsrv.rdza", "/module/%2e%2e/%2e%2e/swapsrv.rdza",
-              "/module/..%2f..%2fswapsrv.rdza"] {
+    for p in [
+        "/.git/config",
+        "/.env",
+        "/admin",
+        "/swapsrv.rdza",
+        "/modules",
+        "/module/../swapsrv.rdza",
+        "/module/%2e%2e/%2e%2e/swapsrv.rdza",
+        "/module/..%2f..%2fswapsrv.rdza",
+    ] {
         match probe(server, "GET", p, token) {
-            Some(r) if r.status == 200 => out.push(f(Level::Fail, "ścieżka",
-                format!("{p} -> 200, treść ujawniona"), "zablokuj ścieżkę / popraw walidację nazw")),
+            Some(r) if r.status == 200 => out.push(f(
+                Level::Fail,
+                "ścieżka",
+                format!("{p} -> 200, treść ujawniona"),
+                "zablokuj ścieżkę / popraw walidację nazw",
+            )),
             Some(r) => out.push(f(Level::Ok, "ścieżka", format!("{p} -> {}", r.status), "")),
-            None => out.push(f(Level::Info, "ścieżka", format!("{p}: brak odpowiedzi"), "")),
+            None => out.push(f(
+                Level::Info,
+                "ścieżka",
+                format!("{p}: brak odpowiedzi"),
+                "",
+            )),
         }
     }
 
     // Upload bez tokenu musi być odrzucony (sonda bez SHA, nic nie zapisze)
     match probe(server, "PUT", "/module/nikto-probe/0.0.0/probe.rdza", None) {
-        Some(r) if r.status == 401 || r.status == 403 || r.status == 400 => {
-            out.push(f(Level::Ok, "upload bez tokenu",
-                format!("PUT bez tokenu -> {}", r.status), ""))
-        }
-        Some(r) => out.push(f(Level::Fail, "upload bez tokenu",
+        Some(r) if r.status == 401 || r.status == 403 || r.status == 400 => out.push(f(
+            Level::Ok,
+            "upload bez tokenu",
             format!("PUT bez tokenu -> {}", r.status),
-            "upload wymaga tokenu i --allow-upload")),
-        None => out.push(f(Level::Info, "upload bez tokenu", "brak odpowiedzi".into(), "")),
+            "",
+        )),
+        Some(r) => out.push(f(
+            Level::Fail,
+            "upload bez tokenu",
+            format!("PUT bez tokenu -> {}", r.status),
+            "upload wymaga tokenu i --allow-upload",
+        )),
+        None => out.push(f(
+            Level::Info,
+            "upload bez tokenu",
+            "brak odpowiedzi".into(),
+            "",
+        )),
     }
     Ok(out)
 }
@@ -179,8 +246,10 @@ pub fn print_findings(findings: &[Finding]) {
     }
     let fails = findings.iter().filter(|x| x.level == Level::Fail).count();
     let warns = findings.iter().filter(|x| x.level == Level::Warn).count();
-    println!("podsumowanie: {fails} FAIL, {warns} WARN, {} OK",
-        findings.iter().filter(|x| x.level == Level::Ok).count());
+    println!(
+        "podsumowanie: {fails} FAIL, {warns} WARN, {} OK",
+        findings.iter().filter(|x| x.level == Level::Ok).count()
+    );
 }
 
 // ---------- burp proxy-audit własnego ruchu ----------
@@ -189,7 +258,8 @@ pub fn redact_headers(head: &str) -> String {
     head.lines()
         .map(|l| {
             let low = l.to_ascii_lowercase();
-            if low.starts_with("authorization:") || low.starts_with("x-swap-token:")
+            if low.starts_with("authorization:")
+                || low.starts_with("x-swap-token:")
                 || low.starts_with("x-signature:")
             {
                 format!("{}: [REDACTED]", l.split(':').next().unwrap_or("header"))
@@ -207,25 +277,36 @@ fn read_head(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     let mut tmp = [0u8; 8192];
     loop {
         let n = stream.read(&mut tmp).ok()?;
-        if n == 0 { return None; }
+        if n == 0 {
+            return None;
+        }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
             // doczytaj body wg Content-Length (limit 64 MiB)
-            let cl: usize = head.lines()
-                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")
-                    .and_then(|v| v.trim().parse().ok()))
-                .unwrap_or(0).min(64 * 1024 * 1024);
+            let cl: usize = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0)
+                .min(64 * 1024 * 1024);
             let mut body = buf[pos + 4..].to_vec();
             while body.len() < cl {
                 let n = stream.read(&mut tmp).ok()?;
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 body.extend_from_slice(&tmp[..n]);
             }
             body.truncate(cl);
             return Some((head, body));
         }
-        if buf.len() > 16 * 1024 { return None; }
+        if buf.len() > 16 * 1024 {
+            return None;
+        }
     }
 }
 
@@ -234,8 +315,11 @@ fn read_head(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
 pub fn burp_proxy(bind: &str, upstream: &str, log: Option<PathBuf>) -> Result<(), String> {
     let (host, _) = parse_host(upstream);
     let _ = host;
-    let addr = upstream.strip_prefix("http://").unwrap_or(upstream)
-        .trim_end_matches('/').to_string();
+    let addr = upstream
+        .strip_prefix("http://")
+        .unwrap_or(upstream)
+        .trim_end_matches('/')
+        .to_string();
     let listener = TcpListener::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
     eprintln!("swapsrv burp: proxy {bind} -> {upstream} (audyt własnego ruchu, tokeny redagowane)");
     for stream in listener.incoming() {
@@ -244,12 +328,16 @@ pub fn burp_proxy(bind: &str, upstream: &str, log: Option<PathBuf>) -> Result<()
         let log = log.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let Some((head, body)) = read_head(&mut client) else { return };
+            let Some((head, body)) = read_head(&mut client) else {
+                return;
+            };
             let mut parts = head.lines().next().unwrap_or("").split_whitespace();
             let method = parts.next().unwrap_or("?").to_string();
             let path = parts.next().unwrap_or("/").to_string();
             let Ok(mut up) = TcpStream::connect(&addr) else {
-                let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = client.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
                 return;
             };
             let _ = up.set_read_timeout(Some(Duration::from_secs(30)));
@@ -264,19 +352,33 @@ pub fn burp_proxy(bind: &str, upstream: &str, log: Option<PathBuf>) -> Result<()
                 }
             }
             fwd.push_str("\r\n");
-            if up.write_all(fwd.as_bytes()).and_then(|_| up.write_all(&body)).is_err() {
+            if up
+                .write_all(fwd.as_bytes())
+                .and_then(|_| up.write_all(&body))
+                .is_err()
+            {
                 return;
             }
             let mut raw = Vec::new();
             let _ = up.take(64 * 1024 * 1024 + 65536).read_to_end(&mut raw);
             let status = String::from_utf8_lossy(&raw)
-                .lines().next().unwrap_or("")
-                .split_whitespace().nth(1).unwrap_or("?").to_string();
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("?")
+                .to_string();
             let _ = client.write_all(&raw);
             let line = format!(
                 "{} {} -> {} {}ms req={}B resp={}B\n{}\n",
-                method, path, status, started.elapsed().as_millis(),
-                body.len(), raw.len(), redact_headers(&head)
+                method,
+                path,
+                status,
+                started.elapsed().as_millis(),
+                body.len(),
+                raw.len(),
+                redact_headers(&head)
             );
             eprint!("{line}");
             if let Some(p) = &log {

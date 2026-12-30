@@ -1,0 +1,13 @@
+[package]
+name = "mould"
+version = "0.1.1"
+edition = "2021"
+description = "MOULD programming language compiler to Rust"
+license = "MIT"
+
+[dependencies]
+translations = { path = "../../Translations" }
+
+[[bin]]
+name = "mouldc"
+path = "src/main.rs"

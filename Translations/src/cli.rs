@@ -44,6 +44,7 @@ pub fn short_name(lang: Language) -> &'static str {
         Language::C => "c",
         Language::Cpp => "cpp",
         Language::Ruby => "ruby",
+        Language::Mould => "mould",
     }
 }
 
@@ -146,7 +147,10 @@ pub fn read_source(input: Option<&Path>) -> std::io::Result<String> {
             file.take(limit).read_to_string(&mut text)?;
         }
         None => {
-            std::io::stdin().lock().take(limit).read_to_string(&mut text)?;
+            std::io::stdin()
+                .lock()
+                .take(limit)
+                .read_to_string(&mut text)?;
         }
     }
     if text.len() > MAX_SOURCE_BYTES {
@@ -224,7 +228,8 @@ fn starts_with_dash(arg: &OsStr) -> bool {
     }
     #[cfg(not(unix))]
     {
-        arg.to_str().is_some_and(|s| s.len() > 1 && s.starts_with('-'))
+        arg.to_str()
+            .is_some_and(|s| s.len() > 1 && s.starts_with('-'))
     }
 }
 
@@ -256,7 +261,9 @@ pub fn run_pair_args_os(name: &str, from: Language, to: Language, args: &[OsStri
             }
             Some("-") => {
                 if seen_input {
-                    err_line(&format!("{name}: za dużo plików wejściowych (zobacz --help)"));
+                    err_line(&format!(
+                        "{name}: za dużo plików wejściowych (zobacz --help)"
+                    ));
                     return ExitCode::from(2);
                 }
                 seen_input = true;
@@ -270,7 +277,9 @@ pub fn run_pair_args_os(name: &str, from: Language, to: Language, args: &[OsStri
             }
             _ => {
                 if seen_input {
-                    err_line(&format!("{name}: za dużo plików wejściowych (zobacz --help)"));
+                    err_line(&format!(
+                        "{name}: za dużo plików wejściowych (zobacz --help)"
+                    ));
                     return ExitCode::from(2);
                 }
                 seen_input = true;
@@ -437,7 +446,10 @@ fn run_command(name: &str, program: &str, args: &[OsString]) -> i32 {
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::ExitStatusExt;
-                    status.signal().map(|s| (128 + s).clamp(0, 255)).unwrap_or(1)
+                    status
+                        .signal()
+                        .map(|s| (128 + s).clamp(0, 255))
+                        .unwrap_or(1)
                 }
                 #[cfg(not(unix))]
                 {
@@ -466,7 +478,9 @@ fn run_translated(name: &str, to: Language, code: &str, run_args: &[OsString]) -
     let dir = match private_temp_dir() {
         Ok(dir) => dir,
         Err(e) => {
-            err_line(&format!("{name}: nie mogę utworzyć katalogu tymczasowego: {e}"));
+            err_line(&format!(
+                "{name}: nie mogę utworzyć katalogu tymczasowego: {e}"
+            ));
             return ExitCode::FAILURE;
         }
     };
@@ -486,7 +500,10 @@ fn run_translated(name: &str, to: Language, code: &str, run_args: &[OsString]) -
         file.flush()
     })();
     if let Err(e) = write_code {
-        err_line(&format!("{name}: nie mogę zapisać {}: {e}", code_path.display()));
+        err_line(&format!(
+            "{name}: nie mogę zapisać {}: {e}",
+            code_path.display()
+        ));
         return ExitCode::FAILURE;
     }
     let code_arg: OsString = code_path.clone().into_os_string();
@@ -514,6 +531,11 @@ fn run_translated(name: &str, to: Language, code: &str, run_args: &[OsString]) -
                 compiled
             }
         }
+        Language::Mould => run_command(
+            name,
+            "mouldc",
+            &with_args(&OsString::from("run"), &[code_arg.clone()]),
+        ),
         Language::Kotlin => unreachable!("kotlin handled above"),
     };
     // dir kasuje się w Drop.
@@ -582,8 +604,14 @@ mod tests {
         let fifo = dir.0.join("fifo");
         let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
         assert!(status.success());
-        assert!(write_output(&fifo, "x").is_err(), "FIFO nie może zawiesić zapisu");
-        assert!(read_source(Some(&fifo)).is_err(), "FIFO nie może zawiesić odczytu");
+        assert!(
+            write_output(&fifo, "x").is_err(),
+            "FIFO nie może zawiesić zapisu"
+        );
+        assert!(
+            read_source(Some(&fifo)).is_err(),
+            "FIFO nie może zawiesić odczytu"
+        );
 
         let out = dir.0.join("out.py");
         write_output(&out, "print(1)\n").unwrap();

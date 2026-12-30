@@ -24,28 +24,89 @@ use std::{
 
 /// Komendy tylko cargo: zawsze delegowane do cargo.
 pub const CARGO_COMMANDS: &[&str] = &[
-    "add", "remove", "update", "search", "publish", "login", "logout",
-    "init", "new", "bench", "fetch", "tree", "metadata", "doc", "fmt",
-    "clippy", "run", "fix", "generate-lockfile", "locate-project",
-    "pkgid", "report", "rustc", "rustdoc", "yank", "owner", "vendor",
+    "add",
+    "remove",
+    "update",
+    "search",
+    "publish",
+    "login",
+    "logout",
+    "init",
+    "new",
+    "bench",
+    "fetch",
+    "tree",
+    "metadata",
+    "doc",
+    "fmt",
+    "clippy",
+    "run",
+    "fix",
+    "generate-lockfile",
+    "locate-project",
+    "pkgid",
+    "report",
+    "rustc",
+    "rustdoc",
+    "yank",
+    "owner",
+    "vendor",
     "verify-project",
 ];
 
 /// Komendy wspólne cargo i deskryptora Cola.rdza.
-pub const SHARED_COMMANDS: &[&str] =
-    &["build", "check", "test", "clean", "install", "package"];
+pub const SHARED_COMMANDS: &[&str] = &["build", "check", "test", "clean", "install", "package"];
 
 /// Flagi oznaczające intencję cargo przy komendzie wspólnej.
 const CARGO_FLAGS: &[&str] = &[
-    "--release", "--target", "--features", "--all-features",
-    "--no-default-features", "-p", "--package", "--all", "--workspace",
-    "--manifest-path", "--locked", "--offline", "--frozen", "--verbose",
-    "-v", "-q", "--quiet", "--bin", "--lib", "--example", "--examples",
-    "--tests", "--benches", "--all-targets", "--profile", "--timings",
-    "--path", "--git", "--root", "--version", "--registry", "--index",
-    "--branch", "--tag", "--rev", "--force", "--list", "--doc",
-    "--message-format", "--color", "--config", "-Z", "--future-incompat",
-    "--exclude", "--keep-going", "--no-deps", "--open", "--document-private-items",
+    "--release",
+    "--target",
+    "--features",
+    "--all-features",
+    "--no-default-features",
+    "-p",
+    "--package",
+    "--all",
+    "--workspace",
+    "--manifest-path",
+    "--locked",
+    "--offline",
+    "--frozen",
+    "--verbose",
+    "-v",
+    "-q",
+    "--quiet",
+    "--bin",
+    "--lib",
+    "--example",
+    "--examples",
+    "--tests",
+    "--benches",
+    "--all-targets",
+    "--profile",
+    "--timings",
+    "--path",
+    "--git",
+    "--root",
+    "--version",
+    "--registry",
+    "--index",
+    "--branch",
+    "--tag",
+    "--rev",
+    "--force",
+    "--list",
+    "--doc",
+    "--message-format",
+    "--color",
+    "--config",
+    "-Z",
+    "--future-incompat",
+    "--exclude",
+    "--keep-going",
+    "--no-deps",
+    "--open",
+    "--document-private-items",
 ];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -94,9 +155,7 @@ fn is_var(arg: &str) -> bool {
 fn has_cargo_flag(args: &[String]) -> bool {
     args.iter().any(|a| {
         CARGO_FLAGS.contains(&a.as_str())
-            || CARGO_FLAGS
-                .iter()
-                .any(|f| a.starts_with(&format!("{f}=")))
+            || CARGO_FLAGS.iter().any(|f| a.starts_with(&format!("{f}=")))
     })
 }
 
@@ -155,7 +214,11 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
         "maltego" => return Route::Maltego(rest.to_vec()),
         "apk" => {
             let action = rest.first().map(String::as_str).unwrap_or("build");
-            let extra = if rest.is_empty() { Vec::new() } else { rest[1..].to_vec() };
+            let extra = if rest.is_empty() {
+                Vec::new()
+            } else {
+                rest[1..].to_vec()
+            };
             return Route::Apk(action.to_string(), extra);
         }
         "--install-alias" => return Route::InstallAlias,
@@ -180,15 +243,12 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
         return Route::Make(args.to_vec());
     }
     if CARGO_COMMANDS.contains(&cmd) {
-        if cmd == "publish"
-            && !rest.iter().any(|a| a == "--yes" || a == "--dry-run")
-        {
+        if cmd == "publish" && !rest.iter().any(|a| a == "--yes" || a == "--dry-run") {
             return Route::Error(
                 "cola publish: publikacja jest nieodwracalna; dodaj --yes (albo --dry-run do próby)".into(),
             );
         }
-        let cleaned: Vec<String> =
-            args.iter().filter(|a| *a != "--yes").cloned().collect();
+        let cleaned: Vec<String> = args.iter().filter(|a| *a != "--yes").cloned().collect();
         return Route::Cargo(cleaned);
     }
     if SHARED_COMMANDS.contains(&cmd) {
@@ -203,8 +263,7 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
                     ))
                 }
             };
-            let extra: Vec<String> =
-                rest.iter().filter(|a| *a != "--apk").cloned().collect();
+            let extra: Vec<String> = rest.iter().filter(|a| *a != "--apk").cloned().collect();
             return Route::Apk(action.into(), extra);
         }
         if has_cargo_flag(rest) {
@@ -274,7 +333,9 @@ fn find_tool(env_key: &str, name: &str) -> Option<PathBuf> {
 
 /// Komendy cargo, które nie są buildem: sandbox builda ich nie
 /// obejmuje (run = uruchomienie aplikacji, login/publish = token).
-const NON_BUILD_CARGO: &[&str] = &["run", "login", "logout", "publish", "search", "owner", "yank"];
+const NON_BUILD_CARGO: &[&str] = &[
+    "run", "login", "logout", "publish", "search", "owner", "yank",
+];
 
 /// Delegacja do narzędzia z tymi samymi argumentami; zwraca kod wyjścia.
 /// Buildy (cargo build/test/..., make) idą przez wybrany sandbox
@@ -306,19 +367,9 @@ fn delegate(env_key: &str, name: &str, args: &[String], root: &Path) -> Result<i
         return Ok(status.code().unwrap_or(1));
     }
     let mode = crate::sandbox::resolve_mode(None)?;
-    let spec = crate::sandbox::SandboxSpec::new(
-        mode,
-        root,
-        Some(std::time::Duration::from_secs(3600)),
-    );
-    let status = crate::sandbox::run(
-        &spec,
-        &program,
-        args,
-        root,
-        &[],
-        &format!("cola {name}"),
-    )?;
+    let spec =
+        crate::sandbox::SandboxSpec::new(mode, root, Some(std::time::Duration::from_secs(3600)));
+    let status = crate::sandbox::run(&spec, &program, args, root, &[], &format!("cola {name}"))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -439,7 +490,10 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
     // build|run|test|check tłumaczy go na Rust automatycznie
     // (Translations) i kompiluje; run uruchamia binarkę.
     if !project.cargo_toml
-        && matches!(rest.first().map(String::as_str), Some("build" | "run" | "test" | "check"))
+        && matches!(
+            rest.first().map(String::as_str),
+            Some("build" | "run" | "test" | "check")
+        )
         && !rest.iter().any(|a| a == "--apk")
     {
         if let Some(bin) = auto_translate_entrypoint(&root)? {
@@ -480,7 +534,12 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
         return delegate("COLA_REAL_CARGO", "cargo", &map_target_args(&rest), &root);
     }
     match route(&rest, project) {
-        Route::Cargo(cargo_args) => delegate("COLA_REAL_CARGO", "cargo", &map_target_args(&cargo_args), &root),
+        Route::Cargo(cargo_args) => delegate(
+            "COLA_REAL_CARGO",
+            "cargo",
+            &map_target_args(&cargo_args),
+            &root,
+        ),
         Route::Make(make_args) => delegate("COLA_MAKE_BIN", "make", &make_args, &root),
         Route::Descriptor(action, extra) => {
             if matches!(action.as_str(), "build" | "test" | "check" | "rebuild") {
@@ -503,7 +562,9 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
         Route::Maltego(extra) => maltego_command(&extra).map(|()| 0),
         Route::Help(_) => {
             if std::env::var("COLA_LANG").as_deref() == Ok("en")
-                || std::env::var("LANG").map(|l| l.starts_with("en")).unwrap_or(false)
+                || std::env::var("LANG")
+                    .map(|l| l.starts_with("en"))
+                    .unwrap_or(false)
             {
                 println!("{HELP_EN}");
             } else {
@@ -546,12 +607,31 @@ fn dir_arg(args: &[String]) -> PathBuf {
 /// albo RDZA_NO_AUTOTRANSLATE=1 oznacza brak działania.
 pub fn auto_translate_entrypoint(root: &Path) -> Result<Option<PathBuf>, String> {
     const ENTRYPOINTS: &[&str] = &[
-        "main.py", "app.py", "main.rb", "main.js", "main.mjs", "main.kt",
-        "main.kts", "main.c", "main.cpp", "main.cc",
+        "main.mould",
+        "app.mould",
+        "main.py",
+        "app.py",
+        "main.rb",
+        "main.js",
+        "main.mjs",
+        "main.kt",
+        "main.kts",
+        "main.c",
+        "main.cpp",
+        "main.cc",
     ];
     for name in ENTRYPOINTS {
         let entry = root.join(name);
         if entry.is_file() {
+            if crate::auto_translate::is_mould("rust", Some(&entry)) {
+                let bin = root
+                    .canonicalize()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "app".to_string());
+                return crate::auto_translate::translate_and_build_mould(root, &entry, &bin)
+                    .map(Some);
+            }
             if let Some(lang) =
                 crate::auto_translate::needs_translation_for_file("rust", Some(&entry), &entry)
             {
@@ -585,11 +665,8 @@ fn run_tool(program: &str, args: &[&str], root: &Path) -> Result<(), String> {
         crate::sandbox::redact_args(&owned).join(" ")
     );
     let mode = crate::sandbox::resolve_mode(None)?;
-    let spec = crate::sandbox::SandboxSpec::new(
-        mode,
-        root,
-        Some(std::time::Duration::from_secs(3600)),
-    );
+    let spec =
+        crate::sandbox::SandboxSpec::new(mode, root, Some(std::time::Duration::from_secs(3600)));
     let status = crate::sandbox::run(&spec, Path::new(program), &owned, root, &[], program)
         .map_err(|e| format!("{e} (zainstaluj: cargo install cargo-apk, Android SDK/NDK)"))?;
     if status.success() {
@@ -630,8 +707,7 @@ pub fn apk_command(args: &[String]) -> Result<(), String> {
 pub fn apk_command_root(args: &[String], root: &Path) -> Result<(), String> {
     let action = args.first().map(String::as_str).unwrap_or("build");
     let extra: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
-    let root = root;
-    if !is_apk_project(&root) {
+    if !is_apk_project(root) {
         return Err(
             "cola apk: brak sekcji [package.metadata.android] w Cargo.toml (patrz examples/cola-apk)"
                 .into(),
@@ -695,8 +771,8 @@ pub fn parse_chimera(source: &str) -> Result<ChimeraPipeline, String> {
 /// deskryptora, kopiuje artefakty do target/chimera/ i pisze raport.
 pub fn chimera_command(args: &[String]) -> Result<(), String> {
     let root = dir_arg(args);
-    let descriptor = descriptor_path(&root)
-        .ok_or("cola chimera: brak deskryptora Cola.rdza w projekcie")?;
+    let descriptor =
+        descriptor_path(&root).ok_or("cola chimera: brak deskryptora Cola.rdza w projekcie")?;
     let source = fs::read_to_string(&descriptor).map_err(|e| e.to_string())?;
     let pipeline = parse_chimera(&source)?;
     let out_dir = root.join("target").join("chimera");
@@ -751,11 +827,13 @@ pub struct PkgNode {
 }
 
 fn spec_name(spec: &str) -> String {
-    spec.split(|c: char| c.is_whitespace() || c == '@' || c == '(' || c == '<' || c == '>' || c == '=')
-        .next()
-        .unwrap_or(spec)
-        .trim()
-        .to_string()
+    spec.split(|c: char| {
+        c.is_whitespace() || c == '@' || c == '(' || c == '<' || c == '>' || c == '='
+    })
+    .next()
+    .unwrap_or(spec)
+    .trim()
+    .to_string()
 }
 
 /// Zainstalowane pakiety z bazy statusu RDZA (~/.rdza/status.rdza,
@@ -807,7 +885,10 @@ pub fn maltego_export(nodes: &[PkgNode]) -> String {
             node.name, node.version, node.manual
         ));
         for dep in &node.depends {
-            out.push_str(&format!("rdza.Dependency,{dep},required by {}\n", node.name));
+            out.push_str(&format!(
+                "rdza.Dependency,{dep},required by {}\n",
+                node.name
+            ));
         }
         for provided in &node.provides {
             out.push_str(&format!(
@@ -891,80 +972,147 @@ mod tests {
         .unwrap();
         assert!(is_apk_project(dir.path()));
     }
-    fn args(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
     fn proj(descriptor: bool, cargo: bool, make: bool) -> ProjectKind {
-        ProjectKind { descriptor, cargo_toml: cargo, makefile: make, apk: false }
+        ProjectKind {
+            descriptor,
+            cargo_toml: cargo,
+            makefile: make,
+            apk: false,
+        }
     }
 
     #[test]
     fn cargo_commands_delegate_identical_args() {
-        assert_eq!(route(&args(&["add", "serde", "--features", "derive"]), proj(false, true, false)),
-            Route::Cargo(args(&["add", "serde", "--features", "derive"])));
-        assert_eq!(route(&args(&["run", "--", "--help"]), proj(true, true, false)),
-            Route::Cargo(args(&["run", "--", "--help"])));
-        assert_eq!(route(&args(&["fmt", "--check"]), proj(false, false, false)),
-            Route::Cargo(args(&["fmt", "--check"])));
+        assert_eq!(
+            route(
+                &args(&["add", "serde", "--features", "derive"]),
+                proj(false, true, false)
+            ),
+            Route::Cargo(args(&["add", "serde", "--features", "derive"]))
+        );
+        assert_eq!(
+            route(&args(&["run", "--", "--help"]), proj(true, true, false)),
+            Route::Cargo(args(&["run", "--", "--help"]))
+        );
+        assert_eq!(
+            route(&args(&["fmt", "--check"]), proj(false, false, false)),
+            Route::Cargo(args(&["fmt", "--check"]))
+        );
     }
 
     #[test]
     fn shared_command_priority_flags_descriptor_cargo_make() {
         // Flagi cargo wygrywają nawet z deskryptorem.
-        assert_eq!(route(&args(&["build", "--release"]), proj(true, true, false)),
-            Route::Cargo(args(&["build", "--release"])));
-        assert_eq!(route(&args(&["test", "-p", "rdza"]), proj(true, true, false)),
-            Route::Cargo(args(&["test", "-p", "rdza"])));
+        assert_eq!(
+            route(&args(&["build", "--release"]), proj(true, true, false)),
+            Route::Cargo(args(&["build", "--release"]))
+        );
+        assert_eq!(
+            route(&args(&["test", "-p", "rdza"]), proj(true, true, false)),
+            Route::Cargo(args(&["test", "-p", "rdza"]))
+        );
         // Bez flag: deskryptor, potem Cargo.toml, potem Makefile.
-        assert_eq!(route(&args(&["build"]), proj(true, true, true)),
-            Route::Descriptor("build".into(), Vec::new()));
-        assert_eq!(route(&args(&["build"]), proj(false, true, true)),
-            Route::Cargo(args(&["build"])));
-        assert_eq!(route(&args(&["build"]), proj(false, false, true)),
-            Route::Make(args(&["build"])));
+        assert_eq!(
+            route(&args(&["build"]), proj(true, true, true)),
+            Route::Descriptor("build".into(), Vec::new())
+        );
+        assert_eq!(
+            route(&args(&["build"]), proj(false, true, true)),
+            Route::Cargo(args(&["build"]))
+        );
+        assert_eq!(
+            route(&args(&["build"]), proj(false, false, true)),
+            Route::Make(args(&["build"]))
+        );
     }
 
     #[test]
     fn make_style_targets_vars_and_default() {
-        assert_eq!(route(&args(&[]), proj(false, false, true)), Route::Make(Vec::new()));
-        assert_eq!(route(&args(&["all", "install"]), proj(false, false, true)),
-            Route::Make(args(&["all", "install"])));
-        assert_eq!(route(&args(&["-j4", "all", "PREFIX=/tmp/x"]), proj(false, false, true)),
-            Route::Make(args(&["-j4", "all", "PREFIX=/tmp/x"])));
-        assert_eq!(route(&args(&["-f", "Makefile.alt", "all"]), proj(false, true, false)),
-            Route::Make(args(&["-f", "Makefile.alt", "all"])));
-        assert_eq!(route(&args(&[]), proj(true, true, true)),
-            Route::Descriptor("build".into(), Vec::new()));
-        assert_eq!(route(&args(&[]), proj(false, true, false)),
-            Route::Cargo(args(&["build"])));
+        assert_eq!(
+            route(&args(&[]), proj(false, false, true)),
+            Route::Make(Vec::new())
+        );
+        assert_eq!(
+            route(&args(&["all", "install"]), proj(false, false, true)),
+            Route::Make(args(&["all", "install"]))
+        );
+        assert_eq!(
+            route(
+                &args(&["-j4", "all", "PREFIX=/tmp/x"]),
+                proj(false, false, true)
+            ),
+            Route::Make(args(&["-j4", "all", "PREFIX=/tmp/x"]))
+        );
+        assert_eq!(
+            route(
+                &args(&["-f", "Makefile.alt", "all"]),
+                proj(false, true, false)
+            ),
+            Route::Make(args(&["-f", "Makefile.alt", "all"]))
+        );
+        assert_eq!(
+            route(&args(&[]), proj(true, true, true)),
+            Route::Descriptor("build".into(), Vec::new())
+        );
+        assert_eq!(
+            route(&args(&[]), proj(false, true, false)),
+            Route::Cargo(args(&["build"]))
+        );
     }
 
     #[test]
     fn publish_guard_and_apk_shortcut() {
-        assert!(matches!(route(&args(&["publish"]), proj(false, true, false)), Route::Error(_)));
-        assert_eq!(route(&args(&["publish", "--yes"]), proj(false, true, false)),
-            Route::Cargo(args(&["publish"])));
-        assert_eq!(route(&args(&["publish", "--dry-run"]), proj(false, true, false)),
-            Route::Cargo(args(&["publish", "--dry-run"])));
-        assert_eq!(route(&args(&["build", "--apk"]), proj(false, true, false)),
-            Route::Apk("build".into(), Vec::new()));
-        assert_eq!(route(&args(&["apk", "run"]), proj(false, true, false)),
-            Route::Apk("run".into(), Vec::new()));
+        assert!(matches!(
+            route(&args(&["publish"]), proj(false, true, false)),
+            Route::Error(_)
+        ));
+        assert_eq!(
+            route(&args(&["publish", "--yes"]), proj(false, true, false)),
+            Route::Cargo(args(&["publish"]))
+        );
+        assert_eq!(
+            route(&args(&["publish", "--dry-run"]), proj(false, true, false)),
+            Route::Cargo(args(&["publish", "--dry-run"]))
+        );
+        assert_eq!(
+            route(&args(&["build", "--apk"]), proj(false, true, false)),
+            Route::Apk("build".into(), Vec::new())
+        );
+        assert_eq!(
+            route(&args(&["apk", "run"]), proj(false, true, false)),
+            Route::Apk("run".into(), Vec::new())
+        );
     }
 
     #[test]
     fn doctor_route() {
-        assert_eq!(route(&args(&["doctor", "--offline"]), proj(false, false, false)),
-            Route::Doctor(args(&["--offline"])));
+        assert_eq!(
+            route(&args(&["doctor", "--offline"]), proj(false, false, false)),
+            Route::Doctor(args(&["--offline"]))
+        );
         assert!(HELP_PL.contains("cola doctor") && HELP_EN.contains("cola doctor"));
     }
 
     #[test]
     fn help_topic_and_unknown_external_cargo() {
-        assert_eq!(route(&args(&["help", "build"]), proj(false, true, false)),
-            Route::Cargo(args(&["help", "build"])));
-        assert_eq!(route(&args(&["help"]), proj(false, true, false)), Route::Help(None));
-        assert_eq!(route(&args(&["expand"]), proj(false, true, false)),
-            Route::Cargo(args(&["expand"])));
-        assert_eq!(route(&args(&["deps"]), proj(true, false, false)),
-            Route::Descriptor("deps".into(), Vec::new()));
+        assert_eq!(
+            route(&args(&["help", "build"]), proj(false, true, false)),
+            Route::Cargo(args(&["help", "build"]))
+        );
+        assert_eq!(
+            route(&args(&["help"]), proj(false, true, false)),
+            Route::Help(None)
+        );
+        assert_eq!(
+            route(&args(&["expand"]), proj(false, true, false)),
+            Route::Cargo(args(&["expand"]))
+        );
+        assert_eq!(
+            route(&args(&["deps"]), proj(true, false, false)),
+            Route::Descriptor("deps".into(), Vec::new())
+        );
     }
 }

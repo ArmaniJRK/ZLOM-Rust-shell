@@ -20,12 +20,18 @@ pub enum Type {
 }
 
 impl Type {
-    pub fn list_of(elem: Type) -> Type { Type::List(Box::new(elem)) }
-    pub fn is_numeric(&self) -> bool { matches!(self, Type::Int | Type::Float) }
+    pub fn list_of(elem: Type) -> Type {
+        Type::List(Box::new(elem))
+    }
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Type::Int | Type::Float)
+    }
     /// Promocja numeryczna: int+float -> float, zgodne typy -> ten typ.
     pub fn promote(a: &Type, b: &Type) -> Type {
         match (a, b) {
-            (Type::Float, Type::Int) | (Type::Int, Type::Float) | (Type::Float, Type::Float) => Type::Float,
+            (Type::Float, Type::Int) | (Type::Int, Type::Float) | (Type::Float, Type::Float) => {
+                Type::Float
+            }
             _ if a == b => a.clone(),
             (Type::Unknown, t) | (t, Type::Unknown) => t.clone(),
             _ => Type::Unknown,
@@ -130,12 +136,31 @@ pub enum Stmt {
     ExprStmt(Expr),
     Break,
     Continue,
-    ForEach { var: String, iter: Expr, body: Vec<Stmt> },
-    Try { body: Vec<Stmt>, err_var: Option<String>, handler: Vec<Stmt>, finally: Vec<Stmt> },
+    ForEach {
+        var: String,
+        iter: Expr,
+        body: Vec<Stmt>,
+    },
+    Try {
+        body: Vec<Stmt>,
+        err_var: Option<String>,
+        handler: Vec<Stmt>,
+        finally: Vec<Stmt>,
+    },
     Throw(Expr),
-    SetIndex { target: Expr, index: Expr, op: Option<String>, value: Expr },
+    SetIndex {
+        target: Expr,
+        index: Expr,
+        op: Option<String>,
+        value: Expr,
+    },
     /// Przypisanie do pola: obj.field (=|+=|...) value.
-    SetField { target: Expr, field: String, op: Option<String>, value: Expr },
+    SetField {
+        target: Expr,
+        field: String,
+        op: Option<String>,
+        value: Expr,
+    },
     Comment(String),
 }
 
@@ -156,7 +181,13 @@ impl Function {
         ret: Option<Type>,
         body: Vec<Stmt>,
     ) -> Self {
-        Function { name, params, ret, body, is_static: false }
+        Function {
+            name,
+            params,
+            ret,
+            body,
+            is_static: false,
+        }
     }
 }
 

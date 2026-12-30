@@ -20,7 +20,7 @@ every pair works, including Python -> Ruby without Rust involved.
   (brace covers Rust/Kotlin/JS/C/C++).
 - `src/emit.rs` — backends for all languages.
 - `src/lib.rs` — library API, `src/main.rs` — the `translate` CLI,
-  `src/cli.rs` — shared language-to-language CLI, `src/bin/` — 42 programs.
+  `src/cli.rs` — shared language-to-language CLI, `src/bin/` — 56 programs.
 
 ## CLI
 
@@ -123,7 +123,7 @@ after translation and compare stdout.
 
 ## Language-to-language programs
 
-Besides `translate`, the crate builds 42 separate programs, one per
+Besides `translate`, the crate builds 56 separate programs, one per
 ordered language pair (7 languages, every direction). Names are
 `<from>2<to>` in short names: `py` = Python, `node` = JavaScript,
 the rest unabbreviated (`rust`, `kotlin`, `c`, `cpp`, `ruby`).
@@ -220,3 +220,18 @@ user's privileges — it is not a sandbox.
 
 cd Translations
 cargo test
+
+
+## MOULD
+
+MOULD is the eighth Translations language: a `.mould` -> IR frontend
+(square-bracket syntax, `mould` shapes, manifest and capabilities
+in source, type and permission validation) and an IR -> `.mould`
+backend (method-less classes emitted as `mould` shapes, capabilities
+detected from calls go into the in-source manifest). 14 new programs:
+`mould2rust`, `mould2py`, `mould2kotlin`, `mould2node`, `mould2c`,
+`mould2cpp`, `mould2ruby` and the reverse `rust2mould`, `py2mould`,
+`kotlin2mould`, `node2mould`, `c2mould`, `cpp2mould`, `ruby2mould`.
+56 language-to-language programs in total. C target limits
+(lists/dicts/for-each) also apply to `mould2c`; `--run` for a MOULD
+target calls `mouldc run`.

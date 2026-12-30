@@ -161,10 +161,7 @@ impl Parser {
 
     fn error(&self, message: &str) -> String {
         let token = self.current();
-        format!(
-            "{message} at line {}, column {}",
-            token.line, token.column
-        )
+        format!("{message} at line {}, column {}", token.line, token.column)
     }
 
     fn expect(&mut self, kind: TokenKind, message: &str) -> Result<Token, String> {
@@ -335,10 +332,7 @@ requirements {
         let deps = doc.block("dependencies").unwrap();
         assert_eq!(deps.get("some-library").unwrap().as_str(), Some("^1.2"));
         let nested = doc.block("requirements").unwrap().child("nested").unwrap();
-        assert_eq!(
-            nested.get("level"),
-            Some(&Value::Number("2".to_string()))
-        );
+        assert_eq!(nested.get("level"), Some(&Value::Number("2".to_string())));
     }
 
     #[test]

@@ -115,8 +115,8 @@ fn mode_from_config() -> Result<Option<SandboxMode>, String> {
     if text.len() > 1024 * 1024 {
         return Err(format!("config {} is too large", path.display()));
     }
-    let document = crate::format::parse(&text)
-        .map_err(|e| format!("invalid {}: {e}", path.display()))?;
+    let document =
+        crate::format::parse(&text).map_err(|e| format!("invalid {}: {e}", path.display()))?;
     let raw = document
         .block("sandbox")
         .and_then(|block| block.get_str("mode"))
@@ -161,7 +161,11 @@ impl SandboxSpec {
     pub fn new(mode: SandboxMode, workdir: &Path, timeout: Option<Duration>) -> Self {
         Self {
             mode,
-            timeout: if mode == SandboxMode::Off { None } else { timeout },
+            timeout: if mode == SandboxMode::Off {
+                None
+            } else {
+                timeout
+            },
             workdir: workdir.to_path_buf(),
             cpu_seconds: timeout.map(|t| t.as_secs().max(1)).unwrap_or(3600),
             max_file_bytes: 4 * 1024 * 1024 * 1024,
@@ -171,20 +175,62 @@ impl SandboxSpec {
 }
 
 const ENV_ALLOW: &[&str] = &[
-    "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
-    "PREFIX", "USER", "LOGNAME", "SHELL", "TZ", "CC", "CXX", "AR",
-    "RANLIB", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "LIBS",
-    "MAKEFLAGS", "CARGO_HOME", "RUSTUP_HOME", "RUSTC", "RUSTFLAGS",
-    "RUSTDOCFLAGS", "JAVA_HOME", "GRADLE_USER_HOME", "ANDROID_HOME",
-    "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME", "NDK_HOME", "GOPATH",
-    "GOROOT", "PYTHONPATH", "VIRTUAL_ENV", "NODE_PATH", "PKG_CONFIG_PATH",
-    "CMAKE_PREFIX_PATH", "DESTDIR", "INSTALL_PREFIX", "COLA_REAL_CARGO",
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "PREFIX",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TZ",
+    "CC",
+    "CXX",
+    "AR",
+    "RANLIB",
+    "CFLAGS",
+    "CXXFLAGS",
+    "CPPFLAGS",
+    "LDFLAGS",
+    "LIBS",
+    "MAKEFLAGS",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTC",
+    "RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "JAVA_HOME",
+    "GRADLE_USER_HOME",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "ANDROID_NDK_HOME",
+    "NDK_HOME",
+    "GOPATH",
+    "GOROOT",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "NODE_PATH",
+    "PKG_CONFIG_PATH",
+    "CMAKE_PREFIX_PATH",
+    "DESTDIR",
+    "INSTALL_PREFIX",
+    "COLA_REAL_CARGO",
     "COLA_MAKE_BIN",
 ];
 
 const ENV_ALLOW_PREFIX: &[&str] = &[
-    "LC_", "CARGO_BUILD_", "CARGO_TARGET_", "CC_", "CXX_", "TARGET_",
-    "ANDROID_", "CMAKE_", "npm_config_",
+    "LC_",
+    "CARGO_BUILD_",
+    "CARGO_TARGET_",
+    "CC_",
+    "CXX_",
+    "TARGET_",
+    "ANDROID_",
+    "CMAKE_",
+    "npm_config_",
 ];
 
 /// Klucze, które nigdy nie przechodzą do sandboxa, także gdy ustawia
@@ -196,8 +242,16 @@ pub fn env_key_dangerous(key: &str) -> bool {
         || upper.starts_with("GIT_SSH")
         || upper.starts_with('_')
         || [
-            "TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "PRIVATE_KEY",
-            "CREDENTIAL", "AUTH_SOCK", "SSH_AUTH_SOCK", "GPG_AGENT_INFO",
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "API_KEY",
+            "PRIVATE_KEY",
+            "CREDENTIAL",
+            "AUTH_SOCK",
+            "SSH_AUTH_SOCK",
+            "GPG_AGENT_INFO",
         ]
         .iter()
         .any(|needle| upper.contains(needle))
@@ -208,7 +262,9 @@ pub fn env_allowed(key: &str) -> bool {
         return false;
     }
     ENV_ALLOW.contains(&key)
-        || ENV_ALLOW_PREFIX.iter().any(|prefix| key.starts_with(prefix))
+        || ENV_ALLOW_PREFIX
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
 }
 
 /// Środowisko dla limits/full: allowlista z bieżącego środowiska plus
@@ -252,18 +308,16 @@ fn seccomp_filter() -> Option<Vec<u8>> {
         (
             0xC000_003E,
             &[
-                165, 166, 155, 101, 310, 311, 250, 248, 249, 321, 175, 176,
-                177, 246, 169, 167, 168, 170, 171, 172, 173, 304, 298, 323,
-                428, 429, 430, 431, 432, 433,
+                165, 166, 155, 101, 310, 311, 250, 248, 249, 321, 175, 176, 177, 246, 169, 167,
+                168, 170, 171, 172, 173, 304, 298, 323, 428, 429, 430, 431, 432, 433,
             ],
         )
     } else if cfg!(target_arch = "aarch64") {
         (
             0xC000_00B7,
             &[
-                40, 39, 41, 117, 270, 271, 219, 217, 218, 280, 105, 106,
-                107, 142, 104, 36, 37, 160, 161, 162, 163, 265, 241, 294,
-                428, 429, 430, 431, 432, 433,
+                40, 39, 41, 117, 270, 271, 219, 217, 218, 280, 105, 106, 107, 142, 104, 36, 37,
+                160, 161, 162, 163, 265, 241, 294, 428, 429, 430, 431, 432, 433,
             ],
         )
     } else {
@@ -347,11 +401,17 @@ mod unix_imp {
             command.pre_exec(move || {
                 setpgid(0, 0);
                 if let Some(cpu) = cpu {
-                    let limit = RLimit { cur: cpu, max: cpu.saturating_add(5) };
+                    let limit = RLimit {
+                        cur: cpu,
+                        max: cpu.saturating_add(5),
+                    };
                     setrlimit(res::CPU, &limit);
                 }
                 if let Some(fsize) = fsize {
-                    let limit = RLimit { cur: fsize, max: fsize };
+                    let limit = RLimit {
+                        cur: fsize,
+                        max: fsize,
+                    };
                     setrlimit(res::FSIZE, &limit);
                 }
                 if cpu.is_some() {
@@ -361,7 +421,10 @@ mod unix_imp {
                     if getrlimit(res::NOFILE, &mut nofile) == 0 {
                         let wanted = 4096u64.min(nofile.max);
                         if wanted > 0 && wanted < nofile.cur {
-                            let limit = RLimit { cur: wanted, max: nofile.max };
+                            let limit = RLimit {
+                                cur: wanted,
+                                max: nofile.max,
+                            };
                             setrlimit(res::NOFILE, &limit);
                         }
                     }
@@ -432,7 +495,10 @@ fn prepare_command(
     match spec.mode {
         SandboxMode::Off => {
             let mut command = Command::new(program);
-            command.args(args).current_dir(cwd).envs(extra_env.iter().cloned());
+            command
+                .args(args)
+                .current_dir(cwd)
+                .envs(extra_env.iter().cloned());
             #[cfg(unix)]
             unix_imp::prepare(&mut command, None, None, None);
             Ok(Prepared {
@@ -506,9 +572,8 @@ fn prepare_full(
             full_unavailable("bubblewrap (bwrap) is not installed or not in PATH")
         })?,
     };
-    let filter = seccomp_filter().ok_or_else(|| {
-        full_unavailable("no seccomp syscall table for this CPU architecture")
-    })?;
+    let filter = seccomp_filter()
+        .ok_or_else(|| full_unavailable("no seccomp syscall table for this CPU architecture"))?;
     let workdir = std::fs::canonicalize(&spec.workdir).map_err(|e| {
         full_unavailable(&format!(
             "sandbox workdir {} cannot be resolved: {e}",
@@ -592,7 +657,11 @@ fn prepare_full(
         probe_error = format!(
             "bubblewrap probe failed ({}): {}",
             output.status,
-            if detail.is_empty() { "no output" } else { detail }
+            if detail.is_empty() {
+                "no output"
+            } else {
+                detail
+            }
         );
         if !attempt {
             return Err(full_unavailable(&probe_error));
@@ -720,10 +789,16 @@ pub fn run_output(
         })
     };
     let stdout_thread = read_capped(
-        child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
     );
     let stderr_thread = read_capped(
-        child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn Read + Send>),
     );
     let status = wait_with_timeout(&mut child, spec, label)?;
     Ok(std::process::Output {
@@ -751,8 +826,7 @@ mod tests {
             extract_flag(&strings(&["build", "--sandbox=full", "--release"])).unwrap();
         assert_eq!(mode, Some(SandboxMode::Full));
         assert_eq!(rest, strings(&["build", "--release"]));
-        let (mode, rest) =
-            extract_flag(&strings(&["run", "--", "--sandbox=full"])).unwrap();
+        let (mode, rest) = extract_flag(&strings(&["run", "--", "--sandbox=full"])).unwrap();
         assert_eq!(mode, None);
         assert_eq!(rest, strings(&["run", "--", "--sandbox=full"]));
         assert!(extract_flag(&strings(&["--sandbox"])).is_err());
@@ -774,11 +848,7 @@ mod tests {
     #[test]
     fn full_unavailable_is_a_clear_error_not_a_downgrade() {
         let dir = std::env::temp_dir();
-        let mut spec = SandboxSpec::new(
-            SandboxMode::Full,
-            &dir,
-            Some(Duration::from_secs(5)),
-        );
+        let mut spec = SandboxSpec::new(SandboxMode::Full, &dir, Some(Duration::from_secs(5)));
         spec.bwrap = Some(PathBuf::from("/definitely/not/bwrap"));
         let error = run(
             &spec,
@@ -797,18 +867,10 @@ mod tests {
     #[test]
     fn limits_runs_with_timeout_and_env_filter() {
         let dir = std::env::temp_dir();
-        let spec = SandboxSpec::new(
-            SandboxMode::Limits,
-            &dir,
-            Some(Duration::from_secs(10)),
-        );
+        let spec = SandboxSpec::new(SandboxMode::Limits, &dir, Some(Duration::from_secs(10)));
         let status = run(&spec, Path::new("/bin/true"), &[], &dir, &[], "true").unwrap();
         assert!(status.success());
-        let spec = SandboxSpec::new(
-            SandboxMode::Limits,
-            &dir,
-            Some(Duration::from_millis(200)),
-        );
+        let spec = SandboxSpec::new(SandboxMode::Limits, &dir, Some(Duration::from_millis(200)));
         let error = run(
             &spec,
             Path::new("/bin/sleep"),

@@ -57,6 +57,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("source", "source plik [argumenty] — wykonaj plik w bieżącej powłoce (też: .)"),
     ("test", "test wyrażenie / [ wyrażenie ] — -e -f -d -z -n = != -eq -lt ! -a -o"),
     ("time", "time komenda — zmierz czas wykonania (real)"),
+    ("mould", "mould check|info|emit|run plik.mould — rdzeń MOULD obok rdzenia Rust (kształty, capability)"),
     ("translate", "translate [--from J] [--to J] [-o plik] [plik] / translate --run plik.py [args] — tłumacz kodu (translate --help)"),
     ("swapsrv", "swapsrv [argumenty] — serwer modułów SWAPSRV z PATH albo bundlowany Programs/swapsrv; SWAPSRV_URL/SWAPSRV_TOKEN"),
     ("tor", "tor on|off|status [host:port] — transport Tor dla komend potomnych (ALL_PROXY=socks5h://127.0.0.1:9050, RDZA_TOR=1)"),
@@ -91,7 +92,7 @@ pub fn run(
             let physical = args.iter().any(|a| a == "-P");
             let cwd = if physical {
                 std::env::current_dir()
-                    .and_then(|p| std::fs::canonicalize(p))
+                    .and_then(std::fs::canonicalize)
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default()
             } else {
@@ -199,6 +200,19 @@ pub fn run(
         "umask" => cmd_umask(args, out, err),
         "config" => cmd_config(shell, args, out, err),
         "tui" => cmd_tui(shell, args, out, err),
+        "mould" => match crate::mould_core::mould_command(args) {
+            Ok(text) => {
+                let _ = write!(out, "{text}");
+                if !text.ends_with('\n') {
+                    let _ = writeln!(out);
+                }
+                0
+            }
+            Err(e) => {
+                let _ = writeln!(err, "mould: {e}");
+                1
+            }
+        },
         "translate" => crate::translate_cmd::cmd_translate(shell, args, out, err),
         "rdza" => cmd_rdza(shell, args, err),
         "tor" => cmd_tor(shell, args, out, err),
@@ -221,7 +235,6 @@ pub fn run(
     };
     Some(status)
 }
-
 
 /// `config` — konfiguracja ~/.zlom/config.rdza w formacie .rdza
 /// (z RDZA): bez argumentów pokazuje skuteczną konfigurację,
@@ -274,18 +287,33 @@ fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
                     use std::os::unix::fs::OpenOptionsExt;
                     options.mode(0o600);
                 }
-                options.open(&path).and_then(|mut file| {
-                    file.write_all(crate::config::example().as_bytes())
-                })
+                options
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(crate::config::example().as_bytes()))
             };
             match created {
                 Ok(()) => {
-                    let lang = crate::i18n::language_from(shell.get_var("ZLOM_LANG"), shell.get_var("LANG"));
-                    let _ = writeln!(out, "{}", crate::i18n::trf_lang(lang, "config_written", &[&path.display().to_string()]));
+                    let lang = crate::i18n::language_from(
+                        shell.get_var("ZLOM_LANG"),
+                        shell.get_var("LANG"),
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        crate::i18n::trf_lang(
+                            lang,
+                            "config_written",
+                            &[&path.display().to_string()]
+                        )
+                    );
                     0
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = writeln!(err, "zlom: config: {} już istnieje, nie nadpisuję", path.display());
+                    let _ = writeln!(
+                        err,
+                        "zlom: config: {} już istnieje, nie nadpisuję",
+                        path.display()
+                    );
                     1
                 }
                 Err(e) => {
@@ -296,7 +324,11 @@ fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
         }
         Some("edit") => {
             if !path.exists() {
-                let _ = writeln!(err, "zlom: config: brak {}, najpierw: config init", path.display());
+                let _ = writeln!(
+                    err,
+                    "zlom: config: brak {}, najpierw: config init",
+                    path.display()
+                );
                 return 1;
             }
             let editor = shell.get_var("EDITOR").unwrap_or("vi").to_string();
@@ -317,7 +349,10 @@ fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
             }
         }
         Some(other) => {
-            let _ = writeln!(err, "zlom: config: nieznana opcja: {other} (init|edit|path)");
+            let _ = writeln!(
+                err,
+                "zlom: config: nieznana opcja: {other} (init|edit|path)"
+            );
             2
         }
     }
@@ -334,7 +369,11 @@ fn cmd_tui(shell: &mut Shell, _args: &[String], _out: &mut dyn Write, err: &mut 
             shell.last_status
         }
         Ok(crate::tui::TuiAction::Cd(path)) => {
-            if change_dir(shell, &path, err) { 0 } else { 1 }
+            if change_dir(shell, &path, err) {
+                0
+            } else {
+                1
+            }
         }
         Err(e) => {
             let _ = writeln!(err, "zlom: {e}");
@@ -360,8 +399,7 @@ fn trusted_bundled(path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         match std::fs::metadata(path) {
             Ok(meta) => {
-                (meta.uid() == crate::sys::getuid() || meta.uid() == 0)
-                    && meta.mode() & 0o022 == 0
+                (meta.uid() == crate::sys::getuid() || meta.uid() == 0) && meta.mode() & 0o022 == 0
             }
             Err(_) => false,
         }
@@ -447,7 +485,10 @@ fn cmd_swapsrv(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         }
         None => {
             let _ = writeln!(err, "zlom: swapsrv: nie znaleziono `swapsrv` w PATH ani bundlowanej Programs/swapsrv/target/release/swapsrv");
-            let _ = writeln!(err, "  zbuduj: cd Programs/swapsrv && cargo build --release");
+            let _ = writeln!(
+                err,
+                "  zbuduj: cd Programs/swapsrv && cargo build --release"
+            );
             127
         }
     }
@@ -482,15 +523,12 @@ fn cmd_rdza(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         }
         None => {
             let _ = writeln!(err, "zlom: rdza: nie znaleziono `rdza` w PATH ani bundlowanej Programs/rdza/target/release/rdza");
+            let _ = writeln!(err, "RDZA to menedżer pakietów w Rust. Żeby go używać:");
+            let _ = writeln!(err, "  1. RDZA jest w tym repo: Programs/rdza");
             let _ = writeln!(
                 err,
-                "RDZA to menedżer pakietów w Rust. Żeby go używać:"
+                "  2. zbuduj: cd Programs/rdza && cargo build --release"
             );
-            let _ = writeln!(
-                err,
-                "  1. RDZA jest w tym repo: Programs/rdza"
-            );
-            let _ = writeln!(err, "  2. zbuduj: cd Programs/rdza && cargo build --release");
             let _ = writeln!(
                 err,
                 "  3. potem `rdza` w zlom znajdzie ją sam, albo dodaj target/release do PATH"
@@ -500,7 +538,6 @@ fn cmd_rdza(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         }
     }
 }
-
 
 /// `tor on|off|status [host:port]` — transport Tor/HTTPS powłoki.
 /// `on` eksportuje do komend potomnych ALL_PROXY/all_proxy
@@ -546,7 +583,10 @@ fn cmd_tor(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dy
         "on" | "enable" => {
             let addr = tor_socks_addr(shell, args.get(1).map(|s| s.as_str()));
             if !addr.contains(':') {
-                let _ = writeln!(err, "zlom: tor: adres SOCKS musi być host:port, np. 127.0.0.1:9050");
+                let _ = writeln!(
+                    err,
+                    "zlom: tor: adres SOCKS musi być host:port, np. 127.0.0.1:9050"
+                );
                 return 2;
             }
             let proxy = format!("socks5h://{addr}");
@@ -557,7 +597,10 @@ fn cmd_tor(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dy
             shell.set_var("NO_PROXY", "localhost,127.0.0.1", true);
             shell.set_var("no_proxy", "localhost,127.0.0.1", true);
             if tor_reachable(&addr) {
-                let _ = writeln!(out, "tor: włączony, SOCKS {proxy} odpowiada; komendy potomne idą przez Tora");
+                let _ = writeln!(
+                    out,
+                    "tor: włączony, SOCKS {proxy} odpowiada; komendy potomne idą przez Tora"
+                );
                 0
             } else {
                 let _ = writeln!(err, "zlom: tor: zmienne ustawione ({proxy}), ale SOCKS {addr} nie odpowiada — Tor nie działa");
@@ -566,21 +609,42 @@ fn cmd_tor(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dy
             }
         }
         "off" | "disable" => {
-            for name in ["ALL_PROXY", "all_proxy", "RDZA_TOR", "RDZA_TOR_PROXY", "NO_PROXY", "no_proxy"] {
+            for name in [
+                "ALL_PROXY",
+                "all_proxy",
+                "RDZA_TOR",
+                "RDZA_TOR_PROXY",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
                 shell.unset_var(name);
             }
-            let _ = writeln!(out, "tor: wyłączony, komendy potomne łączą się wprost (HTTPS)");
+            let _ = writeln!(
+                out,
+                "tor: wyłączony, komendy potomne łączą się wprost (HTTPS)"
+            );
             0
         }
         "status" => {
             let addr = tor_socks_addr(shell, args.get(1).map(|s| s.as_str()));
             let proxy = shell.get_var("ALL_PROXY").unwrap_or("(brak)").to_string();
-            let _ = writeln!(out, "tor: ALL_PROXY={proxy} RDZA_TOR={}", shell.get_var("RDZA_TOR").unwrap_or("(brak)"));
-            let _ = writeln!(out, "tor: SOCKS {addr} osiągalny: {}", if tor_reachable(&addr) { "tak" } else { "nie" });
+            let _ = writeln!(
+                out,
+                "tor: ALL_PROXY={proxy} RDZA_TOR={}",
+                shell.get_var("RDZA_TOR").unwrap_or("(brak)")
+            );
+            let _ = writeln!(
+                out,
+                "tor: SOCKS {addr} osiągalny: {}",
+                if tor_reachable(&addr) { "tak" } else { "nie" }
+            );
             0
         }
         other => {
-            let _ = writeln!(err, "zlom: tor: nieznana opcja: {other} (on|off|status [host:port])");
+            let _ = writeln!(
+                err,
+                "zlom: tor: nieznana opcja: {other} (on|off|status [host:port])"
+            );
             2
         }
     }
@@ -767,8 +831,14 @@ fn cmd_export(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
 fn cmd_help(shell: &Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match args.first() {
         None => {
-            let lang = crate::i18n::language_from(shell.get_var("ZLOM_LANG"), shell.get_var("LANG"));
-            let _ = writeln!(out, "ZLOM {} — {}", env!("CARGO_PKG_VERSION"), crate::i18n::tr_lang(lang, "help_heading"));
+            let lang =
+                crate::i18n::language_from(shell.get_var("ZLOM_LANG"), shell.get_var("LANG"));
+            let _ = writeln!(
+                out,
+                "ZLOM {} — {}",
+                env!("CARGO_PKG_VERSION"),
+                crate::i18n::tr_lang(lang, "help_heading")
+            );
             for (_, desc) in BUILTINS {
                 let _ = writeln!(out, "  {desc}");
             }
@@ -827,7 +897,10 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         }
     };
     if shell.source_depth >= 64 {
-        let _ = writeln!(err, "zlom: source: za głębokie zagnieżdżenie (limit 64, cykl?)");
+        let _ = writeln!(
+            err,
+            "zlom: source: za głębokie zagnieżdżenie (limit 64, cykl?)"
+        );
         return 1;
     }
     // Bez / szukamy najpierw w PATH, potem w bieżącym katalogu (jak
@@ -849,8 +922,7 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             err,
             "zlom: source: {path}: plik obcego języka — uruchamiam w podprocesie przez auto-tłumaczenie, zmienne powłoki bez zmian"
         );
-        if let Some(status) =
-            crate::translate_cmd::try_auto_run(shell, &resolved, &args[1..], err)
+        if let Some(status) = crate::translate_cmd::try_auto_run(shell, &resolved, &args[1..], err)
         {
             return status;
         }
@@ -991,16 +1063,47 @@ fn eval_test_primary(args: &[String], pos: &mut usize) -> Result<bool, String> {
 fn is_unary_file_op(op: &str) -> bool {
     matches!(
         op,
-        "-e" | "-f" | "-d" | "-z" | "-n" | "-r" | "-w" | "-x" | "-s" | "-L" | "-h" | "-b"
-            | "-c" | "-p" | "-S" | "-g" | "-u" | "-k" | "-O" | "-G" | "-N" | "-a" | "-t"
+        "-e" | "-f"
+            | "-d"
+            | "-z"
+            | "-n"
+            | "-r"
+            | "-w"
+            | "-x"
+            | "-s"
+            | "-L"
+            | "-h"
+            | "-b"
+            | "-c"
+            | "-p"
+            | "-S"
+            | "-g"
+            | "-u"
+            | "-k"
+            | "-O"
+            | "-G"
+            | "-N"
+            | "-a"
+            | "-t"
     )
 }
 
 fn is_binary_test_op_str(op: &str) -> bool {
     matches!(
         op,
-        "=" | "==" | "!=" | "<" | ">" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
-            | "-nt" | "-ot" | "-ef"
+        "=" | "=="
+            | "!="
+            | "<"
+            | ">"
+            | "-eq"
+            | "-ne"
+            | "-lt"
+            | "-le"
+            | "-gt"
+            | "-ge"
+            | "-nt"
+            | "-ot"
+            | "-ef"
     )
 }
 
@@ -1012,7 +1115,9 @@ fn eval_unary_test(op: &str, arg: &str) -> bool {
         "-e" | "-a" => path.exists(),
         "-f" => path.is_file(),
         "-d" => path.is_dir(),
-        "-s" => std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false),
+        "-s" => std::fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false),
         "-L" | "-h" => std::fs::symlink_metadata(path)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false),
@@ -1153,7 +1258,11 @@ fn eval_binary_test(a: &str, op: &str, b: &str) -> Result<bool, String> {
 pub fn find_in_path(shell: &Shell, name: &str) -> Option<PathBuf> {
     if name.contains('/') {
         let path = PathBuf::from(name);
-        return if is_executable(&path) { Some(path) } else { None };
+        return if is_executable(&path) {
+            Some(path)
+        } else {
+            None
+        };
     }
     let path_var = shell.get_var("PATH").unwrap_or("");
     for dir in path_var.split(':') {
@@ -1234,8 +1343,19 @@ fn cmd_which(
             }
             if matches!(
                 name.as_str(),
-                "if" | "then" | "else" | "fi" | "for" | "while" | "until" | "do" | "done"
-                    | "case" | "esac" | "function" | "select" | "in"
+                "if" | "then"
+                    | "else"
+                    | "fi"
+                    | "for"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "case"
+                    | "esac"
+                    | "function"
+                    | "select"
+                    | "in"
             ) && !path_only
             {
                 let _ = writeln!(out, "keyword");
@@ -1264,9 +1384,25 @@ fn cmd_which(
             }
             if matches!(
                 name.as_str(),
-                "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until" | "do"
-                    | "done" | "case" | "esac" | "in" | "function" | "select" | "{" | "}"
-                    | "!" | "[[" | "]]"
+                "if" | "then"
+                    | "elif"
+                    | "else"
+                    | "fi"
+                    | "for"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "case"
+                    | "esac"
+                    | "in"
+                    | "function"
+                    | "select"
+                    | "{"
+                    | "}"
+                    | "!"
+                    | "[["
+                    | "]]"
             ) {
                 let _ = writeln!(out, "{name} jest słowem kluczowym powłoki");
                 continue;
@@ -1289,7 +1425,11 @@ fn cmd_which(
                 }
             }
             None => {
-                let _ = writeln!(err, "zlom: {}: {name}: nie znaleziono", if type_mode { "type" } else { "which" });
+                let _ = writeln!(
+                    err,
+                    "zlom: {}: {name}: nie znaleziono",
+                    if type_mode { "type" } else { "which" }
+                );
                 status = 1;
             }
         }
@@ -1396,7 +1536,7 @@ fn cmd_fg(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn
 fn cmd_wait(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     if args.is_empty() {
         let mut status = 0;
-        let jobs: Vec<_> = shell.jobs.drain(..).collect();
+        let jobs: Vec<_> = std::mem::take(&mut shell.jobs);
         for job in jobs {
             let (code, stopped) = crate::exec::wait_for_pids(&job.remaining);
             status = code;
@@ -1445,7 +1585,10 @@ fn cmd_trap(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut d
         return 0;
     }
     if args.len() < 2 {
-        let _ = writeln!(err, "zlom: trap: użycie: trap 'komenda' EXIT|INT albo trap - EXIT|INT");
+        let _ = writeln!(
+            err,
+            "zlom: trap: użycie: trap 'komenda' EXIT|INT albo trap - EXIT|INT"
+        );
         return 2;
     }
     let action = &args[0];
@@ -1488,12 +1631,36 @@ fn cmd_trap(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut d
 
 /// Sygnały Linux (x86_64/ARM64): numer -> nazwa bez SIG.
 const SIGNALS: &[(i32, &str)] = &[
-    (1, "HUP"), (2, "INT"), (3, "QUIT"), (4, "ILL"), (5, "TRAP"),
-    (6, "ABRT"), (7, "BUS"), (8, "FPE"), (9, "KILL"), (10, "USR1"),
-    (11, "SEGV"), (12, "USR2"), (13, "PIPE"), (14, "ALRM"), (15, "TERM"),
-    (16, "STKFLT"), (17, "CHLD"), (18, "CONT"), (19, "STOP"), (20, "TSTP"),
-    (21, "TTIN"), (22, "TTOU"), (23, "URG"), (24, "XCPU"), (25, "XFSZ"),
-    (26, "VTALRM"), (27, "PROF"), (28, "WINCH"), (29, "IO"), (30, "PWR"),
+    (1, "HUP"),
+    (2, "INT"),
+    (3, "QUIT"),
+    (4, "ILL"),
+    (5, "TRAP"),
+    (6, "ABRT"),
+    (7, "BUS"),
+    (8, "FPE"),
+    (9, "KILL"),
+    (10, "USR1"),
+    (11, "SEGV"),
+    (12, "USR2"),
+    (13, "PIPE"),
+    (14, "ALRM"),
+    (15, "TERM"),
+    (16, "STKFLT"),
+    (17, "CHLD"),
+    (18, "CONT"),
+    (19, "STOP"),
+    (20, "TSTP"),
+    (21, "TTIN"),
+    (22, "TTOU"),
+    (23, "URG"),
+    (24, "XCPU"),
+    (25, "XFSZ"),
+    (26, "VTALRM"),
+    (27, "PROF"),
+    (28, "WINCH"),
+    (29, "IO"),
+    (30, "PWR"),
     (31, "SYS"),
 ];
 
@@ -1611,7 +1778,10 @@ fn cmd_kill(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut d
         }
     }
     if targets.is_empty() {
-        let _ = writeln!(err, "zlom: kill: brak pid (użycie: kill [-sygnał] pid|%id...)");
+        let _ = writeln!(
+            err,
+            "zlom: kill: brak pid (użycie: kill [-sygnał] pid|%id...)"
+        );
         return 2;
     }
     let mut status = 0;
@@ -1768,13 +1938,11 @@ fn cmd_set(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dy
                             ("pipefail", shell.pipefail),
                         ] {
                             if enable {
-                                let _ = writeln!(out, "{name}\t{}", if value { "on" } else { "off" });
+                                let _ =
+                                    writeln!(out, "{name}\t{}", if value { "on" } else { "off" });
                             } else {
-                                let _ = writeln!(
-                                    out,
-                                    "set {}o {name}",
-                                    if value { "-" } else { "+" }
-                                );
+                                let _ =
+                                    writeln!(out, "set {}o {name}", if value { "-" } else { "+" });
                             }
                         }
                         return 0;
@@ -1865,8 +2033,7 @@ fn cmd_unset(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
                 match crate::arith::eval(shell, index_text) {
                     Ok(index) => {
                         let resolved = shell.resolve_name(var);
-                        if let Some(idx) = crate::arith::resolve_index(shell, &resolved, index)
-                        {
+                        if let Some(idx) = crate::arith::resolve_index(shell, &resolved, index) {
                             if let Some(array) = shell.arrays.get_mut(&resolved) {
                                 array.remove(&idx);
                             }
@@ -1973,10 +2140,7 @@ fn cmd_break_continue(
 ) -> i32 {
     let name = if is_break { "break" } else { "continue" };
     if shell.loop_depth == 0 {
-        let _ = writeln!(
-            err,
-            "zlom: {name}: ma sens tylko w pętli for/while/until"
-        );
+        let _ = writeln!(err, "zlom: {name}: ma sens tylko w pętli for/while/until");
         return 0;
     }
     let levels: usize = match args.first() {
@@ -2151,11 +2315,8 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
                                     value.clone()
                                 }
                                 None => {
-                                    let _ = writeln!(
-                                        err,
-                                        "zlom: read: -{} wymaga argumentu",
-                                        flags[j]
-                                    );
+                                    let _ =
+                                        writeln!(err, "zlom: read: -{} wymaga argumentu", flags[j]);
                                     return 2;
                                 }
                             }
@@ -2169,30 +2330,23 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
                             'n' | 'N' => match value.parse::<usize>() {
                                 Ok(n) => max_chars = Some(n),
                                 Err(_) => {
-                                    let _ = writeln!(
-                                        err,
-                                        "zlom: read: {value}: nieprawidłowa liczba"
-                                    );
+                                    let _ =
+                                        writeln!(err, "zlom: read: {value}: nieprawidłowa liczba");
                                     return 2;
                                 }
                             },
                             'u' => match value.parse::<i32>() {
                                 Ok(n) => fd = n,
                                 Err(_) => {
-                                    let _ = writeln!(
-                                        err,
-                                        "zlom: read: {value}: nieprawidłowy fd"
-                                    );
+                                    let _ = writeln!(err, "zlom: read: {value}: nieprawidłowy fd");
                                     return 2;
                                 }
                             },
                             't' => match value.parse::<f64>() {
                                 Ok(secs) if secs >= 0.0 => timeout_secs = Some(secs),
                                 _ => {
-                                    let _ = writeln!(
-                                        err,
-                                        "zlom: read: {value}: nieprawidłowy timeout"
-                                    );
+                                    let _ =
+                                        writeln!(err, "zlom: read: {value}: nieprawidłowy timeout");
                                     return 2;
                                 }
                             },
@@ -2221,11 +2375,7 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
 
     // read -s: echo terminala wyłączone do końca czytania
     // (strażnik przywraca termios przy dropie, też przy return).
-    let _echo_guard = if silent {
-        EchoGuard::disable(fd)
-    } else {
-        None
-    };
+    let _echo_guard = if silent { EchoGuard::disable(fd) } else { None };
     let deadline = timeout_secs
         .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs_f64(secs));
     // read -t 0: nie czyta, tylko sprawdza, czy dane są dostępne.
@@ -2397,7 +2547,8 @@ fn fd_readable(fd: i32, timeout_ms: i32) -> bool {
             revents: i16,
         }
         extern "C" {
-            fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+            #[link_name = "poll"]
+            fn poll_ffi(fds: *mut std::ffi::c_void, nfds: u64, timeout: i32) -> i32;
             #[cfg(target_os = "android")]
             fn __errno() -> *mut i32;
             #[cfg(not(target_os = "android"))]
@@ -2406,8 +2557,8 @@ fn fd_readable(fd: i32, timeout_ms: i32) -> bool {
         const POLLIN: i16 = 0x1;
         const POLLHUP: i16 = 0x10;
         const POLLERR: i16 = 0x8;
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
         loop {
             let mut pfd = PollFd {
                 fd,
@@ -2419,7 +2570,13 @@ fn fd_readable(fd: i32, timeout_ms: i32) -> bool {
                 .as_millis()
                 + 1)
             .min(i32::MAX as u128) as i32;
-            let result = unsafe { poll(&mut pfd, 1, remaining) };
+            let result = unsafe {
+                poll_ffi(
+                    &mut pfd as *mut PollFd as *mut std::ffi::c_void,
+                    1,
+                    remaining,
+                )
+            };
             if result > 0 {
                 return pfd.revents & (POLLIN | POLLHUP | POLLERR) != 0;
             }
@@ -2514,9 +2671,8 @@ impl Drop for EchoGuard {
 /// brzegowy biały IFS jest przycinany. Znaki chronione `\` nie dzielą.
 fn split_read_fields(chars: &[(char, bool)], ifs: &[char], max_fields: usize) -> Vec<String> {
     let is_ifs = |c: char, escaped: bool| !escaped && ifs.contains(&c);
-    let is_ifs_ws = |c: char, escaped: bool| {
-        !escaped && ifs.contains(&c) && matches!(c, ' ' | '\t' | '\n')
-    };
+    let is_ifs_ws =
+        |c: char, escaped: bool| !escaped && ifs.contains(&c) && matches!(c, ' ' | '\t' | '\n');
     let mut fields = Vec::new();
     let mut i = 0;
     // Pomiń wiodący biały IFS.
@@ -2568,12 +2724,7 @@ fn split_read_fields(chars: &[(char, bool)], ifs: &[char], max_fields: usize) ->
 /// `printf format [argumenty]` — %s %d %i %x %X %o %c %f %e %g %b %q %%,
 /// szerokość/precyzja (%-10s, %05d, %.2f), format powtarza się dla
 /// kolejnych argumentów, sekwencje \n \t itd. w formacie.
-fn cmd_printf(
-    shell: &mut Shell,
-    args: &[String],
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> i32 {
+fn cmd_printf(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (target_var, args) = if args.first().map(|s| s.as_str()) == Some("-v") {
         match args.get(1) {
             Some(name) => (Some(name.clone()), &args[2..]),
@@ -2597,8 +2748,7 @@ fn cmd_printf(
     let mut status = 0;
     let mut result = String::new();
     loop {
-        let (text, consumed, cycle_status) =
-            printf_cycle(&format, values, &mut arg_index, err);
+        let (text, consumed, cycle_status) = printf_cycle(&format, values, &mut arg_index, err);
         result.push_str(&text);
         if cycle_status != 0 {
             status = cycle_status;
@@ -2777,10 +2927,7 @@ fn printf_escape(chars: &[char], i: usize) -> (String, usize) {
                     }
                 }
                 if digits > 0 {
-                    return (
-                        char::from_u32(value).unwrap_or('\u{fffd}').to_string(),
-                        j,
-                    );
+                    return (char::from_u32(value).unwrap_or('\u{fffd}').to_string(), j);
                 }
             }
             if c.is_ascii_digit() && c != '8' && c != '9' {
@@ -2798,10 +2945,7 @@ fn printf_escape(chars: &[char], i: usize) -> (String, usize) {
                         None => break,
                     }
                 }
-                return (
-                    char::from_u32(value).unwrap_or('\u{fffd}').to_string(),
-                    j,
-                );
+                return (char::from_u32(value).unwrap_or('\u{fffd}').to_string(), j);
             }
             (format!("\\{c}"), i + 2)
         }
@@ -2851,7 +2995,11 @@ fn format_printf_arg(
             text
         }
         'q' => crate::expand::quote_single(arg),
-        'c' => arg.chars().next().map(|c| c.to_string()).unwrap_or_default(),
+        'c' => arg
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
         'd' | 'i' => {
             let number = parse_printf_int(arg, err, status);
             let mut text = number.abs().to_string();
@@ -2936,7 +3084,12 @@ fn format_printf_arg(
     let padding = width - len;
     if left_align {
         format!("{body}{}", " ".repeat(padding))
-    } else if zero_pad && matches!(conversion, 'd' | 'i' | 'x' | 'X' | 'o' | 'u' | 'f' | 'e' | 'g') {
+    } else if zero_pad
+        && matches!(
+            conversion,
+            'd' | 'i' | 'x' | 'X' | 'o' | 'u' | 'f' | 'e' | 'g'
+        )
+    {
         // Zera po znaku/prefiksie.
         let (prefix, rest) = if let Some(rest) = body.strip_prefix('-') {
             ("-", rest)
@@ -2966,7 +3119,8 @@ fn parse_printf_int(arg: &str, err: &mut dyn Write, status: &mut i32) -> i64 {
     }
     let parsed = if let Some(hex) = arg.strip_prefix("0x").or_else(|| arg.strip_prefix("0X")) {
         i64::from_str_radix(hex, 16)
-    } else if arg.len() > 1 && arg.starts_with('0') && arg[1..].chars().all(|c| c.is_ascii_digit()) {
+    } else if arg.len() > 1 && arg.starts_with('0') && arg[1..].chars().all(|c| c.is_ascii_digit())
+    {
         i64::from_str_radix(arg, 8)
     } else {
         arg.parse::<i64>()

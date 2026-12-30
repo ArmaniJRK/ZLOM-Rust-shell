@@ -110,11 +110,8 @@ pub(crate) fn execute(program: &str, args: &[String], cwd: &Path) -> Result<(), 
         crate::sandbox::redact_args(args).join(" ")
     );
     let mode = crate::sandbox::resolve_mode(None)?;
-    let spec = crate::sandbox::SandboxSpec::new(
-        mode,
-        cwd,
-        Some(std::time::Duration::from_secs(3600)),
-    );
+    let spec =
+        crate::sandbox::SandboxSpec::new(mode, cwd, Some(std::time::Duration::from_secs(3600)));
     let status = crate::sandbox::run(
         &spec,
         Path::new(program),
@@ -280,7 +277,9 @@ pub(crate) fn clean_with(backend: Backend, root: &Path) -> Result<(), String> {
     }
 }
 
-pub(crate) fn project_root(args: &[String]) -> Result<(PathBuf, Option<String>, Vec<String>), String> {
+pub(crate) fn project_root(
+    args: &[String],
+) -> Result<(PathBuf, Option<String>, Vec<String>), String> {
     let mut root = env::current_dir().map_err(|e| e.to_string())?;
     let mut system = None;
     let mut extra = Vec::new();
@@ -432,12 +431,19 @@ mod tests {
     #[test]
     fn cola_is_the_one_descriptor_backend() {
         let d = tempfile::tempdir().unwrap();
-        fs::write(d.path().join("Cola.rdza"), "build {
+        fs::write(
+            d.path().join("Cola.rdza"),
+            "build {
 }
-").unwrap();
+",
+        )
+        .unwrap();
         assert_eq!(detect_backend(d.path(), None).unwrap(), Backend::Cola);
         assert_eq!(Backend::Cola.name(), "cola");
-        assert_eq!(detect_backend(d.path(), Some("cola")).unwrap(), Backend::Cola);
+        assert_eq!(
+            detect_backend(d.path(), Some("cola")).unwrap(),
+            Backend::Cola
+        );
         assert!(detect_backend(d.path(), Some("odrdza")).is_err());
     }
 
@@ -452,6 +458,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("build.sh"), "echo hi\n").unwrap();
         assert_eq!(detect_backend(d.path(), None).unwrap(), Backend::Script);
-        assert_eq!(detect_backend(d.path(), Some("script")).unwrap(), Backend::Script);
+        assert_eq!(
+            detect_backend(d.path(), Some("script")).unwrap(),
+            Backend::Script
+        );
     }
 }

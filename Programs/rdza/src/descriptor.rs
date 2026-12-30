@@ -123,14 +123,14 @@ fn parse_descriptor(source: &str) -> Result<Descriptor, String> {
     })
 }
 
+#[allow(dead_code)] // publiczne API deskryptora
 fn read_descriptor(root: &Path) -> Result<Descriptor, String> {
     read_descriptor_named(root, DESCRIPTOR_NAMES)
 }
 
 fn read_descriptor_named(root: &Path, names: &[&str]) -> Result<Descriptor, String> {
-    let path = descriptor_path_named(root, names).ok_or_else(|| {
-        format!("missing descriptor ({})", names.join(", "))
-    })?;
+    let path = descriptor_path_named(root, names)
+        .ok_or_else(|| format!("missing descriptor ({})", names.join(", ")))?;
     let source =
         fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     parse_descriptor(&source).map_err(|e| format!("invalid {}: {e}", path.display()))
@@ -388,10 +388,7 @@ fn execute_plan(
             &format!("COLA step '{}'", step.program),
         )?;
         if !status.success() {
-            return Err(format!(
-                "COLA step '{}' failed with {status}",
-                step.program
-            ));
+            return Err(format!("COLA step '{}' failed with {status}", step.program));
         }
     }
     Ok(())
@@ -595,7 +592,10 @@ clean {
         assert_eq!(descriptor.dependencies.steps[0].args, vec!["fetch"]);
         assert_eq!(descriptor.configure.unwrap().steps[0].program, "cmake");
         assert_eq!(
-            descriptor.build.steps[0].env.get("MAKEFLAGS").map(String::as_str),
+            descriptor.build.steps[0]
+                .env
+                .get("MAKEFLAGS")
+                .map(String::as_str),
             Some("-j2")
         );
         assert_eq!(
@@ -620,7 +620,11 @@ clean {
     #[test]
     fn rejects_missing_build_plan() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(DESCRIPTOR), "dependencies {\n    tools = []\n}\n").unwrap();
+        fs::write(
+            dir.path().join(DESCRIPTOR),
+            "dependencies {\n    tools = []\n}\n",
+        )
+        .unwrap();
         assert!(read_descriptor(dir.path()).is_err());
     }
 

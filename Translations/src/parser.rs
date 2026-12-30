@@ -122,6 +122,7 @@ impl Parser {
         }
     }
     /// Blok Ruby przez callback frontendu Ruby.
+    #[allow(clippy::type_complexity)]
     pub fn ruby_block(&mut self) -> Result<(Vec<(String, Option<Type>)>, Vec<Stmt>), Error> {
         match self.ruby_block {
             Some(f) => f(self),
@@ -133,9 +134,7 @@ impl Parser {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             self.depth -= 1;
-            return Err(self.err(&format!(
-                "nesting too deep (limit {MAX_DEPTH})"
-            )));
+            return Err(self.err(&format!("nesting too deep (limit {MAX_DEPTH})")));
         }
         Ok(())
     }
@@ -232,7 +231,10 @@ impl Parser {
             // językach '..' kończy wyrażenie (nagłówki pętli frontendu).
             let is_range_op = matches!(op.as_str(), ".." | "..=" | "..." | "until" | "step");
             if is_range_op
-                && !matches!(self.lang, Language::Rust | Language::Kotlin | Language::Ruby)
+                && !matches!(
+                    self.lang,
+                    Language::Rust | Language::Kotlin | Language::Ruby
+                )
             {
                 break;
             }
@@ -282,17 +284,15 @@ impl Parser {
             lhs = match op.as_str() {
                 // '..' jest wyłączne w Rust, włączne w Ruby/Kotlinie;
                 // '...' (Ruby) i 'until' (Kotlin) są wyłączne.
-                ".." if matches!(self.lang, Language::Ruby | Language::Kotlin) => {
-                    Expr::Range {
-                        start: Box::new(lhs),
-                        end: Box::new(Expr::Bin(
-                            Box::new(rhs),
-                            "+".into(),
-                            Box::new(Expr::Int("1".into())),
-                        )),
-                        step: None,
-                    }
-                }
+                ".." if matches!(self.lang, Language::Ruby | Language::Kotlin) => Expr::Range {
+                    start: Box::new(lhs),
+                    end: Box::new(Expr::Bin(
+                        Box::new(rhs),
+                        "+".into(),
+                        Box::new(Expr::Int("1".into())),
+                    )),
+                    step: None,
+                },
                 ".." | "..." | "until" => Expr::Range {
                     start: Box::new(lhs),
                     end: Box::new(rhs),
@@ -357,10 +357,7 @@ impl Parser {
         // Referencja/adres i dereferencja: semantyka wartości IR
         // nie rozróżnia &x / *p od x / p (limity w README).
         if (self.is_sym("&") || self.is_sym("*"))
-            && matches!(
-                self.lang,
-                Language::Rust | Language::C | Language::Cpp
-            )
+            && matches!(self.lang, Language::Rust | Language::C | Language::Cpp)
         {
             self.bump();
             self.eat_ident("mut");
@@ -380,10 +377,7 @@ impl Parser {
         loop {
             chain += 1;
             if chain > 128 {
-                return Err(self.err(&format!(
-                    "postfix chain too long (limit {})",
-                    128
-                )));
+                return Err(self.err(&format!("postfix chain too long (limit {})", 128)));
             }
             if self.is_sym("[") {
                 self.bump();
@@ -416,11 +410,9 @@ impl Parser {
                 }
                 self.expect_sym("]")?;
                 e = match idx {
-                    Expr::Range { start, end, .. } => Expr::Method(
-                        Box::new(e),
-                        "slice".into(),
-                        vec![*start, *end],
-                    ),
+                    Expr::Range { start, end, .. } => {
+                        Expr::Method(Box::new(e), "slice".into(), vec![*start, *end])
+                    }
                     idx => Expr::Index(Box::new(e), Box::new(idx)),
                 };
                 continue;
@@ -528,8 +520,7 @@ impl Parser {
                     }
                     let mut args = self.arg_list()?;
                     // Ruby/Kotlin: xs.reduce(0) { |a, x| ... } / xs.fold(0) { ... }
-                    if ((self.lang == Language::Ruby
-                        && (self.is_sym("{") || self.is_ident("do")))
+                    if ((self.lang == Language::Ruby && (self.is_sym("{") || self.is_ident("do")))
                         || (self.lang == Language::Kotlin && self.is_sym("{")))
                         && matches!(
                             canonical_method(&method),
@@ -547,15 +538,31 @@ impl Parser {
                     // fold(init, f) / reduce(init) { } -> kanonicznie [f, init]
                     if canonical_method(&method) == Some("reduce")
                         && args.len() == 2
-                        && matches!(self.lang, Language::Rust | Language::Kotlin | Language::Ruby)
+                        && matches!(
+                            self.lang,
+                            Language::Rust | Language::Kotlin | Language::Ruby
+                        )
                     {
                         args.swap(0, 1);
                     }
                     // konwersje przezroczyste / na listę
-                    if ["to_string", "toString", "to_s", "clone", "dup", "toList",
-                        "toMutableList", "to_a", "to_vec", "collect", "iter",
-                        "into_iter", "cloned", "copied"]
-                        .contains(&method.as_str())
+                    if [
+                        "to_string",
+                        "toString",
+                        "to_s",
+                        "clone",
+                        "dup",
+                        "toList",
+                        "toMutableList",
+                        "to_a",
+                        "to_vec",
+                        "collect",
+                        "iter",
+                        "into_iter",
+                        "cloned",
+                        "copied",
+                    ]
+                    .contains(&method.as_str())
                         && args.is_empty()
                     {
                         continue;
@@ -578,9 +585,7 @@ impl Parser {
                         match canonical_method(&method)
                             .filter(|canon| stdlib_arity_ok(canon, args.len()))
                         {
-                            Some(canon) => {
-                                Expr::Method(Box::new(e), canon.into(), args)
-                            }
+                            Some(canon) => Expr::Method(Box::new(e), canon.into(), args),
                             None => Expr::MethodCall(Box::new(e), method, args),
                         }
                     };
@@ -607,9 +612,7 @@ impl Parser {
                         }
                     }
                     e = match canonical_method(&method) {
-                        Some(canon) => {
-                            Expr::Method(Box::new(e), canon.into(), vec![lambda])
-                        }
+                        Some(canon) => Expr::Method(Box::new(e), canon.into(), vec![lambda]),
                         None => Expr::MethodCall(Box::new(e), method, vec![lambda]),
                     };
                     continue;
@@ -617,15 +620,11 @@ impl Parser {
                 // Ruby: wywołanie bez nawiasów — metoda stdlib bez
                 // argumentów (xs.sum) albo znana metoda klasy (c.inc),
                 // o ile nazwa nie jest polem żadnej klasy.
-                if self.lang == Language::Ruby
-                    && !matches!(&e, Expr::Var(n) if n == "self")
-                {
+                if self.lang == Language::Ruby && !matches!(&e, Expr::Var(n) if n == "self") {
                     if let Some(canon) = canonical_method(&method) {
                         // count/length/size bez nawiasów to pole/metoda
                         // użytkownika, nie długość (c.count)
-                        if stdlib_arity_ok(canon, 0)
-                            && !["len"].contains(&canon)
-                        {
+                        if stdlib_arity_ok(canon, 0) && !["len"].contains(&canon) {
                             for _ in 0..after {
                                 self.bump();
                             }
@@ -633,14 +632,8 @@ impl Parser {
                             continue;
                         }
                     }
-                    let is_method = self
-                        .class_methods
-                        .values()
-                        .any(|ms| ms.contains(&method));
-                    let is_field = self
-                        .classes
-                        .values()
-                        .any(|fs| fs.contains(&method));
+                    let is_method = self.class_methods.values().any(|ms| ms.contains(&method));
+                    let is_field = self.classes.values().any(|fs| fs.contains(&method));
                     if is_method && !is_field {
                         for _ in 0..after {
                             self.bump();
@@ -680,6 +673,7 @@ impl Parser {
     }
 
     /// Lambda Kotlina; bieżący token to '{'.
+    #[allow(clippy::while_let_loop)] // skanowanie tokenow z indeksem scan
     pub fn parse_kotlin_lambda(&mut self) -> Result<Expr, Error> {
         self.expect_sym("{")?;
         // Skan: ident (':' typ)? (',' ...)* '->' przed końcem bloku?
@@ -691,7 +685,8 @@ impl Parser {
                 Tok::Ident(name) => {
                     let mut ty = None;
                     let mut next = scan + 1;
-                    if matches!(&self.tokens[next.min(self.tokens.len() - 1)].tok, Tok::Sym(s) if s == ":") {
+                    if matches!(&self.tokens[next.min(self.tokens.len() - 1)].tok, Tok::Sym(s) if s == ":")
+                    {
                         if let Tok::Ident(t) =
                             &self.tokens[(next + 1).min(self.tokens.len() - 1)].tok
                         {
@@ -821,30 +816,55 @@ impl Parser {
                 if !self.is_sym("]") {
                     loop {
                         items.push(self.expr()?);
-                        if !self.eat_sym(",") { break; }
-                        if self.is_sym("]") { break; }
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                        if self.is_sym("]") {
+                            break;
+                        }
                     }
                 }
                 self.expect_sym("]")?;
                 Ok(Expr::List(items))
             }
-            Tok::Sym(ref s) if s == "{" && matches!(self.lang, Language::Python | Language::Ruby | Language::JavaScript) => {
+            Tok::Sym(ref s)
+                if s == "{"
+                    && matches!(
+                        self.lang,
+                        Language::Python | Language::Ruby | Language::JavaScript
+                    ) =>
+            {
                 let mut pairs = Vec::new();
                 if !self.is_sym("}") {
                     loop {
                         // JS: {klucz: v} — goła nazwa to string
                         let key = if self.lang == Language::JavaScript
-                            && matches!(self.cur().tok, Tok::Ident(_)) && self.peek_is_sym(1, ":") {
-                            match self.bump().tok { Tok::Ident(n) => Expr::Str(n), _ => unreachable!() }
-                        } else { self.expr()? };
+                            && matches!(self.cur().tok, Tok::Ident(_))
+                            && self.peek_is_sym(1, ":")
+                        {
+                            match self.bump().tok {
+                                Tok::Ident(n) => Expr::Str(n),
+                                _ => unreachable!(),
+                            }
+                        } else {
+                            self.expr()?
+                        };
                         if !self.eat_sym(":") && !self.eat_sym("=>") {
-                            return Err(Error::construct(token.line, token.col + 1, "set literal",
-                                "unsupported construct: set literal '{...}' without ':'"));
+                            return Err(Error::construct(
+                                token.line,
+                                token.col + 1,
+                                "set literal",
+                                "unsupported construct: set literal '{...}' without ':'",
+                            ));
                         }
                         let value = self.expr()?;
                         pairs.push((key, value));
-                        if !self.eat_sym(",") { break; }
-                        if self.is_sym("}") { break; }
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                        if self.is_sym("}") {
+                            break;
+                        }
                     }
                 }
                 self.expect_sym("}")?;
@@ -872,7 +892,10 @@ impl Parser {
                 let result = self.ruby_block();
                 self.leave();
                 let (params, body) = result?;
-                return Ok(Expr::Lambda { params, body: implicit_return(body) });
+                return Ok(Expr::Lambda {
+                    params,
+                    body: implicit_return(body),
+                });
             }
             "function" if self.lang == Language::JavaScript => {
                 // function [nazwa] (params) { ... }
@@ -884,7 +907,10 @@ impl Parser {
                 self.enter()?;
                 let body = self.brace_block(&names);
                 self.leave();
-                return Ok(Expr::Lambda { params, body: body? });
+                return Ok(Expr::Lambda {
+                    params,
+                    body: body?,
+                });
             }
             "new" if matches!(self.lang, Language::JavaScript | Language::Cpp) => {
                 let class = self.ident()?;
@@ -915,7 +941,10 @@ impl Parser {
                 ));
             }
             // Ruby @pole
-            return Ok(Expr::Field(Box::new(Expr::Var("self".into())), field.to_string()));
+            return Ok(Expr::Field(
+                Box::new(Expr::Var("self".into())),
+                field.to_string(),
+            ));
         }
         // JS: x => wyrażenie / x => { ... }
         if self.lang == Language::JavaScript && self.is_sym("=>") {
@@ -943,20 +972,27 @@ impl Parser {
             }
         }
         if name == "vec" && self.is_sym("!") && self.peek_is_sym(1, "[") {
-            self.bump(); self.bump();
+            self.bump();
+            self.bump();
             let mut items = Vec::new();
             if !self.is_sym("]") {
                 loop {
                     items.push(self.expr()?);
-                    if !self.eat_sym(",") { break; }
-                    if self.is_sym("]") { break; }
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                    if self.is_sym("]") {
+                        break;
+                    }
                 }
             }
             self.expect_sym("]")?;
             return Ok(Expr::List(items));
         }
-        if (name == "Math" || name == "math") && self.is_sym(".")
-            && matches!(self.peek(1).tok, Tok::Ident(_)) {
+        if (name == "Math" || name == "math")
+            && self.is_sym(".")
+            && matches!(self.peek(1).tok, Tok::Ident(_))
+        {
             self.bump();
             let m = self.ident()?;
             let args = self.arg_list()?;
@@ -984,7 +1020,12 @@ impl Parser {
 
     /// Wywołanie nazwy: konstrukcja klasy, funkcje stdlib o innej
     /// kolejności argumentów, konwersje, zwykłe wywołanie.
-    fn call_or_new(&mut self, name: String, mut args: Vec<Expr>, line: usize) -> Result<Expr, Error> {
+    fn call_or_new(
+        &mut self,
+        name: String,
+        mut args: Vec<Expr>,
+        line: usize,
+    ) -> Result<Expr, Error> {
         if name == "format" && self.lang == Language::Rust {
             return parse_format_call(args, line);
         }
@@ -999,10 +1040,18 @@ impl Parser {
                 return Ok(Expr::Method(Box::new(iter), name, vec![f]));
             }
             (Language::Python, "sorted") if args.len() == 1 => {
-                return Ok(Expr::Method(Box::new(args.remove(0)), "sort".into(), Vec::new()));
+                return Ok(Expr::Method(
+                    Box::new(args.remove(0)),
+                    "sort".into(),
+                    Vec::new(),
+                ));
             }
             (Language::Python, "reversed") if args.len() == 1 => {
-                return Ok(Expr::Method(Box::new(args.remove(0)), "reverse".into(), Vec::new()));
+                return Ok(Expr::Method(
+                    Box::new(args.remove(0)),
+                    "reverse".into(),
+                    Vec::new(),
+                ));
             }
             (Language::Python, "sum" | "any" | "all") if args.len() == 1 => {
                 return Ok(Expr::Method(Box::new(args.remove(0)), name, Vec::new()));
@@ -1021,7 +1070,11 @@ impl Parser {
                     }
                     _ => return Err(Error::at(line, "range() takes 1-3 arguments")),
                 };
-                return Ok(Expr::Range { start: Box::new(start), end: Box::new(end), step });
+                return Ok(Expr::Range {
+                    start: Box::new(start),
+                    end: Box::new(end),
+                    step,
+                });
             }
             _ => {}
         }
@@ -1043,9 +1096,10 @@ impl Parser {
             match &args[0] {
                 Expr::Range { .. } => return Ok(args.remove(0)),
                 Expr::Method(_, m, _)
-                    if ["map", "filter", "sort", "reverse", "slice", "split", "keys",
-                        "values"]
-                        .contains(&m.as_str()) =>
+                    if [
+                        "map", "filter", "sort", "reverse", "slice", "split", "keys", "values",
+                    ]
+                    .contains(&m.as_str()) =>
                 {
                     return Ok(args.remove(0))
                 }
@@ -1128,9 +1182,7 @@ impl Parser {
                 let body = p.brace_block(&[])?;
                 match body.as_slice() {
                     [Stmt::Return(Some(e))] | [Stmt::ExprStmt(e)] => Ok(e.clone()),
-                    _ => Err(p.err(
-                        "unsupported: multi-statement branch in if expression",
-                    )),
+                    _ => Err(p.err("unsupported: multi-statement branch in if expression")),
                 }
             } else {
                 p.expr()
@@ -1184,9 +1236,9 @@ impl Parser {
                         "double" | "float" => Type::Float,
                         "bool" => Type::Bool,
                         "auto" => Type::Unknown,
-                        other => type_from_name_or_named(
-                            other.rsplit("::").next().unwrap_or(other),
-                        ),
+                        other => {
+                            type_from_name_or_named(other.rsplit("::").next().unwrap_or(other))
+                        }
                     });
                     params.push((pname, ty));
                 } else if self.eat_sym(":") {
@@ -1209,10 +1261,7 @@ impl Parser {
         Ok(params)
     }
 
-    fn js_arrow_body(
-        &mut self,
-        params: &[(String, Option<Type>)],
-    ) -> Result<Vec<Stmt>, Error> {
+    fn js_arrow_body(&mut self, params: &[(String, Option<Type>)]) -> Result<Vec<Stmt>, Error> {
         self.enter()?;
         let result = if self.is_sym("{") {
             let names: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
@@ -1275,7 +1324,10 @@ impl Parser {
         self.enter()?;
         let result = self.expr();
         self.leave();
-        Ok(Expr::Lambda { params, body: vec![Stmt::Return(Some(result?))] })
+        Ok(Expr::Lambda {
+            params,
+            body: vec![Stmt::Return(Some(result?))],
+        })
     }
 
     fn parse_rust_closure(&mut self) -> Result<Expr, Error> {
@@ -1317,7 +1369,10 @@ impl Parser {
             Ok(vec![Stmt::Return(Some(self.expr()?))])
         };
         self.leave();
-        Ok(Expr::Lambda { params, body: result? })
+        Ok(Expr::Lambda {
+            params,
+            body: result?,
+        })
     }
 
     fn parse_ruby_stabby(&mut self) -> Result<Expr, Error> {
@@ -1332,8 +1387,15 @@ impl Parser {
         let result = self.ruby_block();
         self.leave();
         let (block_params, body) = result?;
-        let params = if params.is_empty() { block_params } else { params };
-        Ok(Expr::Lambda { params, body: implicit_return(body) })
+        let params = if params.is_empty() {
+            block_params
+        } else {
+            params
+        };
+        Ok(Expr::Lambda {
+            params,
+            body: implicit_return(body),
+        })
     }
 
     /// Czy '[' zaczyna lambdę C++: [capture] (params) ...
@@ -1370,7 +1432,10 @@ impl Parser {
         self.enter()?;
         let body = self.brace_block(&names);
         self.leave();
-        Ok(Expr::Lambda { params, body: body? })
+        Ok(Expr::Lambda {
+            params,
+            body: body?,
+        })
     }
 
     /// Lista argumentów w nawiasach: (a, b, c) — bieżący token to '('.
@@ -1398,14 +1463,23 @@ pub fn parse_format_call(args: Vec<Expr>, line: usize) -> Result<Expr, Error> {
     let mut iter = args.into_iter();
     let fmt = match iter.next() {
         Some(Expr::Str(s)) => s,
-        _ => return Err(Error::at(line, "unsupported: format! without string literal")),
+        _ => {
+            return Err(Error::at(
+                line,
+                "unsupported: format! without string literal",
+            ))
+        }
     };
     let values: Vec<Expr> = iter.collect();
     interp_from_format(&fmt, values, line)
 }
 
 /// printf-style: "tekst %d i %s\n" + wartości -> (Interp, czy newline na końcu)
-pub fn interp_from_printf(fmt: &str, values: Vec<Expr>, line: usize) -> Result<(Expr, bool), Error> {
+pub fn interp_from_printf(
+    fmt: &str,
+    values: Vec<Expr>,
+    line: usize,
+) -> Result<(Expr, bool), Error> {
     let mut parts = Vec::new();
     let mut text = String::new();
     let mut values = values.into_iter();
@@ -1436,7 +1510,10 @@ pub fn interp_from_printf(fmt: &str, values: Vec<Expr>, line: usize) -> Result<(
                 i = j + 1;
                 continue;
             }
-            return Err(Error::at(line, &format!("unsupported: printf specifier %{spec}")));
+            return Err(Error::at(
+                line,
+                &format!("unsupported: printf specifier %{spec}"),
+            ));
         }
         text.push(chars[i]);
         i += 1;
@@ -1503,8 +1580,8 @@ fn interp_from_format(fmt: &str, values: Vec<Expr>, line: usize) -> Result<Expr,
 /// Nazwa typu źródłowego -> IR Type (None = nieznany/nieobsługiwany).
 pub fn type_from_name(name: &str) -> Option<Type> {
     Some(match name {
-        "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "isize" | "usize"
-        | "int" | "long" | "short" | "Int" | "Long" | "Short" | "Byte" => Type::Int,
+        "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "isize" | "usize" | "int"
+        | "long" | "short" | "Int" | "Long" | "Short" | "Byte" => Type::Int,
         "f64" | "f32" | "double" | "float" | "Double" | "Float" => Type::Float,
         "String" | "str" | "char" => Type::Str,
         "bool" | "Boolean" => Type::Bool,
@@ -1576,13 +1653,13 @@ pub fn canonical_method(name: &str) -> Option<&'static str> {
 /// metoda użytkownika o tej samej nazwie (np. c.get() bez argumentów).
 pub fn stdlib_arity_ok(canon: &str, argc: usize) -> bool {
     match canon {
-        "upper" | "lower" | "trim" | "len" | "keys" | "values" | "sort" | "reverse"
-        | "sum" | "min" | "max" | "first" | "last" | "capitalize" | "title"
-        | "is_empty" | "abs" => argc == 0,
+        "upper" | "lower" | "trim" | "len" | "keys" | "values" | "sort" | "reverse" | "sum"
+        | "min" | "max" | "first" | "last" | "capitalize" | "title" | "is_empty" | "abs" => {
+            argc == 0
+        }
         "split" | "pop" | "any" | "all" => argc <= 1,
-        "join" | "contains" | "starts_with" | "ends_with" | "append" | "index_of"
-        | "remove_at" | "has_key" | "repeat" | "count_of" | "map" | "filter"
-        | "find" | "each" => argc == 1,
+        "join" | "contains" | "starts_with" | "ends_with" | "append" | "index_of" | "remove_at"
+        | "has_key" | "repeat" | "count_of" | "map" | "filter" | "find" | "each" => argc == 1,
         "replace" | "insert" | "slice" => argc == 2,
         "get" => (1..=2).contains(&argc),
         "reduce" => (1..=2).contains(&argc),
@@ -1685,7 +1762,13 @@ pub fn rename_var_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
                 expr(cond, from, to);
                 rename_var_stmts(body, from, to);
             }
-            Stmt::ForRange { start, end, step, body, .. } => {
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
                 expr(start, from, to);
                 expr(end, from, to);
                 if let Some(step) = step {
@@ -1698,12 +1781,22 @@ pub fn rename_var_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
                 rename_var_stmts(body, from, to);
             }
             Stmt::Return(Some(e)) | Stmt::ExprStmt(e) | Stmt::Throw(e) => expr(e, from, to),
-            Stmt::Try { body, handler, finally, .. } => {
+            Stmt::Try {
+                body,
+                handler,
+                finally,
+                ..
+            } => {
                 rename_var_stmts(body, from, to);
                 rename_var_stmts(handler, from, to);
                 rename_var_stmts(finally, from, to);
             }
-            Stmt::SetIndex { target, index, value, .. } => {
+            Stmt::SetIndex {
+                target,
+                index,
+                value,
+                ..
+            } => {
                 expr(target, from, to);
                 expr(index, from, to);
                 expr(value, from, to);
@@ -1805,7 +1898,13 @@ pub fn infer_fields(class: &mut Class) {
                     expr(cond, out);
                     stmts(body, out);
                 }
-                Stmt::ForRange { start, end, step, body, .. } => {
+                Stmt::ForRange {
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
                     expr(start, out);
                     expr(end, out);
                     if let Some(step) = step {
@@ -1818,17 +1917,32 @@ pub fn infer_fields(class: &mut Class) {
                     stmts(body, out);
                 }
                 Stmt::Return(Some(e)) | Stmt::ExprStmt(e) | Stmt::Throw(e) => expr(e, out),
-                Stmt::Try { body, handler, finally, .. } => {
+                Stmt::Try {
+                    body,
+                    handler,
+                    finally,
+                    ..
+                } => {
                     stmts(body, out);
                     stmts(handler, out);
                     stmts(finally, out);
                 }
-                Stmt::SetIndex { target, index, value, .. } => {
+                Stmt::SetIndex {
+                    target,
+                    index,
+                    value,
+                    ..
+                } => {
                     expr(target, out);
                     expr(index, out);
                     expr(value, out);
                 }
-                Stmt::SetField { target, field, value, .. } => {
+                Stmt::SetField {
+                    target,
+                    field,
+                    value,
+                    ..
+                } => {
                     if matches!(target, Expr::Var(n) if n == "self") && !out.contains(field) {
                         out.push(field.clone());
                     }
@@ -1848,7 +1962,11 @@ pub fn infer_fields(class: &mut Class) {
     }
     for name in found {
         if !class.fields.iter().any(|f| f.name == name) {
-            class.fields.push(crate::ir::Field { name, ty: None, default: None });
+            class.fields.push(crate::ir::Field {
+                name,
+                ty: None,
+                default: None,
+            });
         }
     }
 }
@@ -1880,7 +1998,14 @@ pub fn normalize_class(class: &mut Class, bare_fields: bool, bare_methods: bool)
     }
     for (body, params) in bodies.into_iter().zip(param_sets) {
         let mut locals = params;
-        normalize_stmts(body, &fields, &methods, bare_fields, bare_methods, &mut locals);
+        normalize_stmts(
+            body,
+            &fields,
+            &methods,
+            bare_fields,
+            bare_methods,
+            &mut locals,
+        );
     }
 }
 
@@ -1934,7 +2059,13 @@ fn normalize_stmts(
                 normalize_expr(cond, fields, methods, bare_fields, bare_methods, locals);
                 normalize_stmts(body, fields, methods, bare_fields, bare_methods, locals);
             }
-            Stmt::ForRange { var, start, end, step, body } => {
+            Stmt::ForRange {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => {
                 normalize_expr(start, fields, methods, bare_fields, bare_methods, locals);
                 normalize_expr(end, fields, methods, bare_fields, bare_methods, locals);
                 if let Some(step) = step {
@@ -1953,12 +2084,22 @@ fn normalize_stmts(
             Stmt::Return(Some(e)) | Stmt::ExprStmt(e) | Stmt::Throw(e) => {
                 normalize_expr(e, fields, methods, bare_fields, bare_methods, locals)
             }
-            Stmt::Try { body, handler, finally, .. } => {
+            Stmt::Try {
+                body,
+                handler,
+                finally,
+                ..
+            } => {
                 normalize_stmts(body, fields, methods, bare_fields, bare_methods, locals);
                 normalize_stmts(handler, fields, methods, bare_fields, bare_methods, locals);
                 normalize_stmts(finally, fields, methods, bare_fields, bare_methods, locals);
             }
-            Stmt::SetIndex { target, index, value, .. } => {
+            Stmt::SetIndex {
+                target,
+                index,
+                value,
+                ..
+            } => {
                 normalize_expr(target, fields, methods, bare_fields, bare_methods, locals);
                 normalize_expr(index, fields, methods, bare_fields, bare_methods, locals);
                 normalize_expr(value, fields, methods, bare_fields, bare_methods, locals);
@@ -2060,14 +2201,64 @@ fn normalize_expr(
 }
 
 pub const UNSUPPORTED_KEYWORDS: &[&str] = &[
-    "class", "struct", "enum", "interface", "trait", "impl", "import", "from", "require",
-    "include", "using", "namespace", "package", "async", "await", "yield", "match",
-    "switch", "throws", "delete", "public", "private",
-    "protected", "static", "virtual", "template", "module", "extends", "implements", "object",
-    "companion", "data", "sealed", "abstract", "final", "override", "suspend",
-    "with", "del", "assert", "case", "when",
-    "until", "unless", "elsif", "loop", "do", "goto", "typedef", "union", "extern", "volatile",
-    "register", "sizeof", "typeof", "instanceof", "in", "of",
+    "class",
+    "struct",
+    "enum",
+    "interface",
+    "trait",
+    "impl",
+    "import",
+    "from",
+    "require",
+    "include",
+    "using",
+    "namespace",
+    "package",
+    "async",
+    "await",
+    "yield",
+    "match",
+    "switch",
+    "throws",
+    "delete",
+    "public",
+    "private",
+    "protected",
+    "static",
+    "virtual",
+    "template",
+    "module",
+    "extends",
+    "implements",
+    "object",
+    "companion",
+    "data",
+    "sealed",
+    "abstract",
+    "final",
+    "override",
+    "suspend",
+    "with",
+    "del",
+    "assert",
+    "case",
+    "when",
+    "until",
+    "unless",
+    "elsif",
+    "loop",
+    "do",
+    "goto",
+    "typedef",
+    "union",
+    "extern",
+    "volatile",
+    "register",
+    "sizeof",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
 ];
 
 pub fn check_unsupported(p: &Parser) -> Result<(), Error> {

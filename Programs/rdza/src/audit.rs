@@ -157,11 +157,8 @@ fn execute(spec: &ModuleSpec, run_check: bool) -> Result<String, String> {
     }
     let cwd = env::current_dir().map_err(|e| e.to_string())?;
     let mode = crate::sandbox::resolve_mode(None)?;
-    let sandbox = crate::sandbox::SandboxSpec::new(
-        mode,
-        &cwd,
-        Some(std::time::Duration::from_secs(30)),
-    );
+    let sandbox =
+        crate::sandbox::SandboxSpec::new(mode, &cwd, Some(std::time::Duration::from_secs(30)));
     let output = crate::sandbox::run_output(
         &sandbox,
         std::path::Path::new(&spec.program),

@@ -119,12 +119,7 @@ impl RateLimiter {
     /// Rejestruje zapytanie; Err(retry_after_secs), gdy limit
     /// zapytań na minutę jest już wyczerpany (zapytanie odrzucone
     /// nie jest liczone, więc okno się nie wydłuża w nieskończoność).
-    pub fn check_request(
-        &self,
-        key: &str,
-        limit: Option<u64>,
-        now: u64,
-    ) -> Result<(), u64> {
+    pub fn check_request(&self, key: &str, limit: Option<u64>, now: u64) -> Result<(), u64> {
         let Some(limit) = limit else { return Ok(()) };
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let bucket = buckets.entry(key.to_string()).or_default();

@@ -4,7 +4,10 @@ mod backend_template;
 mod build;
 mod crypto;
 mod i18n;
-pub use rdza::{autopsy, auto_translate, cola, descriptor, ffi, format, meth, module_registry, release, repositories, sandbox};
+pub use rdza::{
+    auto_translate, autopsy, cola, descriptor, ffi, format, meth, module_registry, mould_core,
+    release, repositories, sandbox,
+};
 mod polish;
 mod translation_ir;
 mod translations;
@@ -250,8 +253,7 @@ fn legacy_toml_hint(new_path: &Path, old_name: &str, example: &str) -> Option<St
 }
 
 const CONFIG_EXAMPLE: &str = "registries {\n    default = \"https://example.test/index.json\"\n}\ntransport {\n    tor = auto\n    socks5 = \"127.0.0.1:9050\"\n    tor_required = false\n}";
-const MANIFEST_EXAMPLE: &str =
-    "package {\n    name = \"my-package\"\n    version = \"0.1.0\"\n}";
+const MANIFEST_EXAMPLE: &str = "package {\n    name = \"my-package\"\n    version = \"0.1.0\"\n}";
 
 fn load_config() -> Result<format::Document, String> {
     let path = config_path();
@@ -259,9 +261,7 @@ fn load_config() -> Result<format::Document, String> {
         return Err(hint);
     }
     match fs::read_to_string(&path) {
-        Ok(text) => {
-            format::parse(&text).map_err(|e| format!("invalid {}: {e}", path.display()))
-        }
+        Ok(text) => format::parse(&text).map_err(|e| format!("invalid {}: {e}", path.display())),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             Ok(format::Document { blocks: Vec::new() })
         }
@@ -370,16 +370,14 @@ fn normalize_tor_proxy(raw: &str) -> Result<String, String> {
     } else if let Some(rest) = raw.strip_prefix("socks5://") {
         rest
     } else if raw.contains("://") {
-        return Err(
-            "Tor proxy must be socks5h://HOST:PORT or bare HOST:PORT".into(),
-        );
+        return Err("Tor proxy must be socks5h://HOST:PORT or bare HOST:PORT".into());
     } else {
         raw
     };
     let host_port = host_port.trim_end_matches('/');
     let (host, port) = host_port
         .rsplit_once(':')
-        .ok_or_else(|| format!("Tor proxy must include a port, e.g. 127.0.0.1:9050"))?;
+        .ok_or_else(|| "Tor proxy must include a port, e.g. 127.0.0.1:9050".to_string())?;
     // Bez poświadczeń, ścieżek i białych znaków: proxy z user:pass@
     // trafiałby do logów/statusu, a host ze znakami specjalnymi mógłby
     // zmienić znaczenie URL-a SOCKS.
@@ -389,13 +387,13 @@ fn normalize_tor_proxy(raw: &str) -> Result<String, String> {
             .all(|b| b.is_ascii_alphanumeric() || b"-._[]:".contains(&b));
     if !host_ok || port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
         return Err(
-            "Tor proxy must be HOST:PORT without credentials or path, e.g. 127.0.0.1:9050"
-                .into(),
+            "Tor proxy must be HOST:PORT without credentials or path, e.g. 127.0.0.1:9050".into(),
         );
     }
     Ok(format!("socks5h://{host_port}"))
 }
 
+#[allow(dead_code)] // walidacja proxy Tor, uzywana w testach i konfiguracji
 fn valid_tor_proxy(proxy: &str) -> bool {
     normalize_tor_proxy(proxy).is_ok()
 }
@@ -416,8 +414,7 @@ fn tor_reachable(proxy: &str) -> bool {
         return false;
     };
     addrs.any(|addr| {
-        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(1500))
-            .is_ok()
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(1500)).is_ok()
     })
 }
 
@@ -464,13 +461,11 @@ fn validate_download_url(url: &str) -> Result<(), String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._[]:".contains(&b))
     });
-    if clean && !has_userinfo && host_ok && url.starts_with("https://") {
-        Ok(())
-    } else if clean
+    if clean
         && !has_userinfo
         && host_ok
-        && url.starts_with("http://")
-        && (url_is_onion(url) || url_is_loopback(url))
+        && (url.starts_with("https://")
+            || (url.starts_with("http://") && (url_is_onion(url) || url_is_loopback(url))))
     {
         Ok(())
     } else {
@@ -509,32 +504,26 @@ fn decide_tor(
         };
     }
     if required && mode == TorMode::Off {
-        return Err(
-            "transport.tor_required is set but Tor transport is off; \
+        return Err("transport.tor_required is set but Tor transport is off; \
              refusing clearnet download (fail closed)"
-                .into(),
-        );
+            .into());
     }
     match mode {
         TorMode::Off => Ok(false),
         TorMode::On => match reachable {
-            Some(false) => Err(
-                "Tor transport is on but the SOCKS proxy is not reachable; \
+            Some(false) => Err("Tor transport is on but the SOCKS proxy is not reachable; \
                  start Tor first (Termux: pkg install tor, then run: tor; or Orbot), \
                  no clearnet fallback"
-                    .into(),
-            ),
+                .into()),
             _ => Ok(true),
         },
         TorMode::Auto => {
             if reachable == Some(true) {
                 Ok(true)
             } else if required {
-                Err(
-                    "transport.tor_required is set and Tor is not reachable; \
+                Err("transport.tor_required is set and Tor is not reachable; \
                      refusing clearnet download (fail closed)"
-                        .into(),
-                )
+                    .into())
             } else {
                 Ok(false)
             }
@@ -600,10 +589,7 @@ fn set_tor_transport(mode: TorMode, proxy: Option<&str>) -> Result<(), String> {
     if let Some(proxy) = normalized {
         section.set("socks5", format::Value::String(proxy));
     } else if section.get("socks5").is_none() && section.get("proxy").is_none() {
-        section.set(
-            "socks5",
-            format::Value::String("127.0.0.1:9050".into()),
-        );
+        section.set("socks5", format::Value::String("127.0.0.1:9050".into()));
     }
     save_config(&config)
 }
@@ -689,12 +675,11 @@ fn client_for_transport(
             settings.mode = TorMode::On;
             settings.required = true;
         }
-        Some(repositories::RepoTransport::Https)
-        | Some(repositories::RepoTransport::Direct) => {
-            if !url_is_onion(url) {
-                settings.mode = TorMode::Off;
-                settings.required = false;
-            }
+        Some(repositories::RepoTransport::Https) | Some(repositories::RepoTransport::Direct)
+            if !url_is_onion(url) =>
+        {
+            settings.mode = TorMode::Off;
+            settings.required = false;
         }
         _ => {}
     }
@@ -704,14 +689,13 @@ fn client_for_transport(
     } else {
         None
     };
-    let use_tor = decide_tor(settings.mode, settings.required, url, reachable)
-        .map_err(|e| {
-            if reachable == Some(false) {
-                format!("{e} [{}]", settings.proxy)
-            } else {
-                e
-            }
-        })?;
+    let use_tor = decide_tor(settings.mode, settings.required, url, reachable).map_err(|e| {
+        if reachable == Some(false) {
+            format!("{e} [{}]", settings.proxy)
+        } else {
+            e
+        }
+    })?;
     let mut builder = Client::builder()
         .user_agent(concat!("rdza/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(30))
@@ -737,11 +721,7 @@ fn client_for_transport(
     builder.build().map_err(|e| e.to_string())
 }
 
-fn required_str(
-    block: &format::Block,
-    key: &str,
-    context: &str,
-) -> Result<String, String> {
+fn required_str(block: &format::Block, key: &str, context: &str) -> Result<String, String> {
     block
         .get_str(key)
         .map(str::to_owned)
@@ -831,16 +811,23 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
 /// Zgodność platform pakietu z hostem: pusta lista = wszystkie.
 /// Nieznana nazwa platformy w manifeście to błąd, nie ciche przejście.
 fn check_platforms(manifest: &Manifest) -> Result<(), String> {
-    if manifest.package.platforms.is_empty() { return Ok(()); }
+    if manifest.package.platforms.is_empty() {
+        return Ok(());
+    }
     let mut parsed = Vec::new();
     for name in &manifest.package.platforms {
-        parsed.push(rdza::platform::Platform::parse(name)
-            .ok_or_else(|| format!("nieznana platforma w rdza.rdza: {name}"))?);
+        parsed.push(
+            rdza::platform::Platform::parse(name)
+                .ok_or_else(|| format!("nieznana platforma w rdza.rdza: {name}"))?,
+        );
     }
     if let Some(host) = rdza::platform::Platform::detect() {
         if !parsed.iter().any(|p| p.runs_on(host)) {
-            return Err(format!("pakiet {} nie obsługuje platformy hosta {host} (deklarowane: {})",
-                manifest.package.name, manifest.package.platforms.join(", ")));
+            return Err(format!(
+                "pakiet {} nie obsługuje platformy hosta {host} (deklarowane: {})",
+                manifest.package.name,
+                manifest.package.platforms.join(", ")
+            ));
         }
     }
     Ok(())
@@ -851,8 +838,8 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
     if let Some(hint) = legacy_toml_hint(&manifest_path, "rdza.toml", MANIFEST_EXAMPLE) {
         return Err(hint);
     }
-    let metadata = fs::metadata(&manifest_path)
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let metadata =
+        fs::metadata(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     if metadata.len() > 1024 * 1024 {
         return Err(format!(
             "{}: manifest exceeds the 1 MiB size limit",
@@ -917,9 +904,9 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
         !value.is_empty()
             && value.len() <= 512
             && !Path::new(value).is_absolute()
-            && Path::new(value).components().all(|part| {
-                matches!(part, Component::Normal(_) | Component::CurDir)
-            })
+            && Path::new(value)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
     };
     for conffile in &m.conffiles {
         if !relative_ok(conffile) {
@@ -1082,7 +1069,12 @@ fn download_repo(repo: &repositories::Repository) -> Result<Vec<u8>, String> {
         .send()
         .map_err(|e| format!("download {}: {e}", sanitize_url_for_display(&repo.url)))?
         .error_for_status()
-        .map_err(|e| format!("HTTP error for {}: {e}", sanitize_url_for_display(&repo.url)))?;
+        .map_err(|e| {
+            format!(
+                "HTTP error for {}: {e}",
+                sanitize_url_for_display(&repo.url)
+            )
+        })?;
     if response
         .content_length()
         .is_some_and(|size| size > MAX_DOWNLOAD_BYTES)
@@ -1235,11 +1227,8 @@ fn write_extracted_file<R: Read>(
         }
     }
     let mut file = fs::File::create(&target).map_err(|e| e.to_string())?;
-    let written = io::copy(
-        &mut reader.take(MAX_EXTRACTED_FILE_BYTES + 1),
-        &mut file,
-    )
-    .map_err(|e| e.to_string())?;
+    let written = io::copy(&mut reader.take(MAX_EXTRACTED_FILE_BYTES + 1), &mut file)
+        .map_err(|e| e.to_string())?;
     if written > MAX_EXTRACTED_FILE_BYTES {
         let _ = fs::remove_file(&target);
         return Err(format!(
@@ -1302,10 +1291,7 @@ fn extract_tar_reader<R: Read>(reader: R, dest: &Path) -> Result<(), String> {
                     .map(|meta| meta.file_type().is_symlink())
                     .unwrap_or(false)
                 {
-                    return Err(format!(
-                        "archive directory is a symlink: {}",
-                        rel.display()
-                    ));
+                    return Err(format!("archive directory is a symlink: {}", rel.display()));
                 }
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -1523,9 +1509,10 @@ fn verify_registry_index_signed(
         packages_json
     };
     // verify_strict odrzuca słabe klucze i niekanoniczne podpisy.
-    key.verify_strict(&payload, &parsed_signature).map_err(|_| {
-        format!("Ed25519 signature verification failed for repository '{repository}'")
-    })?;
+    key.verify_strict(&payload, &parsed_signature)
+        .map_err(|_| {
+            format!("Ed25519 signature verification failed for repository '{repository}'")
+        })?;
     Ok(())
 }
 
@@ -1550,9 +1537,7 @@ pub(crate) fn validate_registry_package(release: &RegistryPackage) -> Result<(),
     }
     Version::parse(&release.version)
         .map_err(|_| format!("invalid package version in index: '{}'", release.version))?;
-    if release.sha256.len() != 64
-        || !release.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if release.sha256.len() != 64 || !release.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
             "invalid SHA-256 in index for {} {}",
             release.name, release.version
@@ -1626,8 +1611,11 @@ fn cached_index() -> Option<RegistryIndex> {
                         continue;
                     }
                     release.repository = name.clone();
-                    release.priority = configured_repositories().iter()
-                        .find(|r| r.name == name).map(|r| r.priority).unwrap_or(0);
+                    release.priority = configured_repositories()
+                        .iter()
+                        .find(|r| r.name == name)
+                        .map(|r| r.priority)
+                        .unwrap_or(0);
                     merged
                         .entry((release.name.clone(), release.version.clone(), name.clone()))
                         .or_insert(release);
@@ -1657,7 +1645,7 @@ fn fetch_index() -> Result<RegistryIndex, String> {
     let mut successful = 0usize;
     let mut errors = Vec::new();
     for repo in repositories {
-        let (name, url) = (repo.name.clone(), repo.url.clone());
+        let (name, _url) = (repo.name.clone(), repo.url.clone());
         // Błąd sieci = repo niedostępne (fallback na cache/inne repo).
         // Błąd parsowania/weryfikacji podpisu = twardy błąd: sukces
         // innego repo nie może maskować sfałszowanego indeksu.
@@ -1991,7 +1979,6 @@ fn append_history(action: &str, packages: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot append history: {e}"))
 }
 
-
 fn package_directories() -> Result<BTreeSet<PathBuf>, String> {
     let base = packages_dir();
     let mut paths = BTreeSet::new();
@@ -2135,7 +2122,9 @@ fn install_local(
     // Zachowanie conffiles z poprzedniej wersji (jak dpkg --force-confold).
     let mut preserved_conffiles: Vec<(String, Vec<u8>)> = Vec::new();
     if !manifest.conffiles.is_empty()
-        && !env::var("RDZA_FORCE_CONFNEW").map(|v| v == "1").unwrap_or(false)
+        && !env::var("RDZA_FORCE_CONFNEW")
+            .map(|v| v == "1")
+            .unwrap_or(false)
     {
         if let Ok(versions) = fs::read_dir(packages_dir().join(&name)) {
             for entry in versions.flatten() {
@@ -2167,11 +2156,8 @@ fn install_local(
         // Build pakietu to wykonanie kodu pakietu (build.rs): ten sam
         // wybór sandboxa co skrypty maintainerów.
         let mode = sandbox::resolve_mode(None)?;
-        let spec = sandbox::SandboxSpec::new(
-            mode,
-            &dest,
-            Some(std::time::Duration::from_secs(3600)),
-        );
+        let spec =
+            sandbox::SandboxSpec::new(mode, &dest, Some(std::time::Duration::from_secs(3600)));
         let status = sandbox::run(
             &spec,
             Path::new("cargo"),
@@ -2192,7 +2178,15 @@ fn install_local(
             let script_path = entry
                 .map(|entry| safe_package_path(&dest, entry, "application.entrypoint"))
                 .transpose()?;
-            if let Some(lang) = script_path.as_deref().and_then(|script| {
+            if auto_translate::is_mould(&manifest.package.language, entry) {
+                if let Some(script) = &script_path {
+                    let bin = app.bin.clone().unwrap_or_else(|| name.replace('-', "_"));
+                    if let Err(e) = auto_translate::translate_and_build_mould(&dest, script, &bin) {
+                        let _ = fs::remove_dir_all(&dest);
+                        return Err(e);
+                    }
+                }
+            } else if let Some(lang) = script_path.as_deref().and_then(|script| {
                 auto_translate::needs_translation_for_file(
                     &manifest.package.language,
                     entry,
@@ -2200,13 +2194,8 @@ fn install_local(
                 )
             }) {
                 let script = script_path.expect("script checked above");
-                let bin = app
-                    .bin
-                    .clone()
-                    .unwrap_or_else(|| name.replace('-', "_"));
-                if let Err(e) =
-                    auto_translate::translate_and_build(&dest, &script, lang, &bin)
-                {
+                let bin = app.bin.clone().unwrap_or_else(|| name.replace('-', "_"));
+                if let Err(e) = auto_translate::translate_and_build(&dest, &script, lang, &bin) {
                     let _ = fs::remove_dir_all(&dest);
                     return Err(e);
                 }
@@ -2274,7 +2263,10 @@ fn validate_git_url(url: &str) -> Result<(), String> {
     if !clean {
         return Err("invalid git URL".into());
     }
-    if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("ssh://")) {
+    if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("ssh://"))
+    {
         let authority = rest.split('/').next().unwrap_or("");
         let host = authority.rsplit('@').next().unwrap_or("");
         if url.starts_with("https://") && authority.contains('@') {
@@ -2390,16 +2382,11 @@ fn run_app(name: &str, args: &[String]) -> Result<(), String> {
     .is_some()
         && auto_translate::translated_binary(
             &dir,
-            &app.bin
-                .clone()
-                .unwrap_or_else(|| name.replace('-', "_")),
+            &app.bin.clone().unwrap_or_else(|| name.replace('-', "_")),
         )
         .is_file()
     {
-        let bin = app
-            .bin
-            .clone()
-            .unwrap_or_else(|| name.replace('-', "_"));
+        let bin = app.bin.clone().unwrap_or_else(|| name.replace('-', "_"));
         let executable = safe_package_path(
             &dir,
             &Path::new("target").join("release").join(bin),
@@ -2571,14 +2558,12 @@ fn plan_package(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
-
 fn repository_command(args: &[String]) -> Result<(), String> {
     let action = args.first().map(String::as_str).unwrap_or("list");
     let mut config = load_config()?;
     // Brak repozytoriów w configu: wygeneruj domyślny zestaw
     // (main/testing/swapsrv/mirror) i zapisz, żeby było co edytować.
-    let has_repos = config.block("repositories").is_some()
-        || config.block("registries").is_some();
+    let has_repos = config.block("repositories").is_some() || config.block("registries").is_some();
     if !has_repos && action != "list" {
         config.blocks.push(repositories::default_config_block());
         save_config(&config)?;
@@ -2631,7 +2616,10 @@ fn repository_command(args: &[String]) -> Result<(), String> {
                         i += 2;
                     }
                     "--transport" => {
-                        transport = args.get(i + 1).cloned().ok_or("--transport needs a value")?;
+                        transport = args
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or("--transport needs a value")?;
                         repositories::RepoTransport::parse(&transport)?;
                         i += 2;
                     }
@@ -2647,11 +2635,31 @@ fn repository_command(args: &[String]) -> Result<(), String> {
             block.children.push(format::Block {
                 name: name.clone(),
                 assignments: vec![
-                    format::Assignment { key: "url".into(), value: format::Value::String(url.clone()), line: 0 },
-                    format::Assignment { key: "priority".into(), value: format::Value::Number(priority.to_string()), line: 0 },
-                    format::Assignment { key: "enabled".into(), value: format::Value::Bool(true), line: 0 },
-                    format::Assignment { key: "transport".into(), value: format::Value::String(transport), line: 0 },
-                    format::Assignment { key: "signed".into(), value: format::Value::Bool(signed), line: 0 },
+                    format::Assignment {
+                        key: "url".into(),
+                        value: format::Value::String(url.clone()),
+                        line: 0,
+                    },
+                    format::Assignment {
+                        key: "priority".into(),
+                        value: format::Value::Number(priority.to_string()),
+                        line: 0,
+                    },
+                    format::Assignment {
+                        key: "enabled".into(),
+                        value: format::Value::Bool(true),
+                        line: 0,
+                    },
+                    format::Assignment {
+                        key: "transport".into(),
+                        value: format::Value::String(transport),
+                        line: 0,
+                    },
+                    format::Assignment {
+                        key: "signed".into(),
+                        value: format::Value::Bool(signed),
+                        line: 0,
+                    },
                 ],
                 children: Vec::new(),
                 line: 0,
@@ -2708,6 +2716,7 @@ fn repository_command(args: &[String]) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)] // odswiezanie rejestru, API komend repo
 fn refresh_registry() -> Result<(), String> {
     let index = fetch_index()?;
     println!(
@@ -3198,11 +3207,7 @@ fn parse_opts(args: &[String]) -> Result<(AptOpts, Vec<String>), String> {
             }
             "--prefix" => {
                 i += 1;
-                opts.prefix = Some(
-                    args.get(i)
-                        .ok_or("--prefix requires a directory")?
-                        .clone(),
-                );
+                opts.prefix = Some(args.get(i).ok_or("--prefix requires a directory")?.clone());
             }
             _ if arg.starts_with("--prefix=") => {
                 opts.prefix = Some(arg["--prefix=".len()..].to_string());
@@ -3225,7 +3230,10 @@ fn confirm(opts: &AptOpts, question: &str) -> bool {
     if io::stdin().read_line(&mut line).is_err() {
         return false;
     }
-    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes" | "t" | "tak")
+    matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "t" | "tak"
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3258,10 +3266,7 @@ fn load_status() -> Vec<StatusEntry> {
         .map(|block| StatusEntry {
             name: block.get_str("name").unwrap_or_default().to_string(),
             version: block.get_str("version").unwrap_or_default().to_string(),
-            state: block
-                .get_str("state")
-                .unwrap_or("installed")
-                .to_string(),
+            state: block.get_str("state").unwrap_or("installed").to_string(),
             manual: block.get_bool("manual").unwrap_or(true),
             hold: block.get_bool("hold").unwrap_or(false),
             pin: block.get_str("pin").unwrap_or_default().to_string(),
@@ -3368,7 +3373,11 @@ fn sync_status(manual_names: &[String], auto_names: &[String]) -> Result<(), Str
             .map(|m| m.conffiles.clone())
             .unwrap_or_default();
         let mut files = Vec::new();
-        walk_files(&package_dir(name, version), &package_dir(name, version), &mut files);
+        walk_files(
+            &package_dir(name, version),
+            &package_dir(name, version),
+            &mut files,
+        );
         files.sort();
         if let Some(entry) = entries.iter_mut().find(|e| &e.name == name) {
             entry.version = version.clone();
@@ -3434,7 +3443,11 @@ fn spec_matches(spec: &str, name: &str, version: &str) -> bool {
         return false;
     }
     VersionReq::parse(&req)
-        .map(|r| Version::parse(version).map(|v| r.matches(&v)).unwrap_or(false))
+        .map(|r| {
+            Version::parse(version)
+                .map(|v| r.matches(&v))
+                .unwrap_or(false)
+        })
         .unwrap_or(false)
 }
 
@@ -3450,10 +3463,13 @@ fn check_conflicts(
         }
         for spec in conflicts {
             if spec_matches(spec, &manifest.package.name, &manifest.package.version)
-                || manifest
-                    .provides
-                    .iter()
-                    .any(|p| spec_matches(spec, p.split('@').next().unwrap_or(p), &manifest.package.version))
+                || manifest.provides.iter().any(|p| {
+                    spec_matches(
+                        spec,
+                        p.split('@').next().unwrap_or(p),
+                        &manifest.package.version,
+                    )
+                })
             {
                 return Err(format!(
                     "{name} conflicts with installed {} {}",
@@ -3599,7 +3615,9 @@ fn run_maintainer_script(
     // Zgoda: tylko jawna zgoda na skrypty. RDZA_YES / -y (zgoda na
     // instalację) NIE jest zgodą na wykonanie kodu maintainerów;
     // wcześniej RDZA_YES=1 po cichu włączało skrypty.
-    let allowed = env::var("RDZA_ALLOW_SCRIPTS").map(|v| v == "1").unwrap_or(false);
+    let allowed = env::var("RDZA_ALLOW_SCRIPTS")
+        .map(|v| v == "1")
+        .unwrap_or(false);
     let mode = sandbox::resolve_mode(None)?;
     if !allowed {
         let opts = AptOpts::default();
@@ -3622,11 +3640,7 @@ fn run_maintainer_script(
     // zweryfikowany wewnątrz niego przez safe_package_path.
     let cwd = fs::canonicalize(package_dir_path)
         .map_err(|e| format!("cannot resolve package directory: {e}"))?;
-    let spec = sandbox::SandboxSpec::new(
-        mode,
-        &cwd,
-        Some(std::time::Duration::from_secs(30)),
-    );
+    let spec = sandbox::SandboxSpec::new(mode, &cwd, Some(std::time::Duration::from_secs(30)));
     let extra_env = vec![
         ("RDZA_PACKAGE".to_string(), package.to_string()),
         ("RDZA_PHASE".to_string(), phase.to_string()),
@@ -3638,10 +3652,7 @@ fn run_maintainer_script(
     let status = sandbox::run(
         &spec,
         Path::new("sh"),
-        &[
-            script.to_string_lossy().into_owned(),
-            phase.to_string(),
-        ],
+        &[script.to_string_lossy().into_owned(), phase.to_string()],
         &cwd,
         &extra_env,
         &format!("{phase} script of {package}"),
@@ -3764,14 +3775,22 @@ fn install_swapsrv_binary(name: &str, version: &str) -> Result<(), String> {
     let meta = download(&format!("{base}/module/{name}?kind=binary"))?;
     let meta = String::from_utf8_lossy(&meta).into_owned();
     // Wpis wybranej wersji (albo ostatni) i jego sha256.
-    let entry = meta.split("{\"version\"").filter(|e| version == "latest"
-        || e.starts_with(&format!(":\"{version}\""))).last()
+    let entry = meta
+        .split("{\"version\"")
+        .filter(|e| version == "latest" || e.starts_with(&format!(":\"{version}\"")))
+        .last()
         .ok_or_else(|| format!("swapsrv: no binary {name} {version}"))?;
-    let expected = entry.split("\"sha256\":\"").nth(1)
-        .and_then(|x| x.split('"').next()).unwrap_or("").to_string();
+    let expected = entry
+        .split("\"sha256\":\"")
+        .nth(1)
+        .and_then(|x| x.split('"').next())
+        .unwrap_or("")
+        .to_string();
     let ver = if version == "latest" {
         entry.split('"').nth(1).unwrap_or(version).to_string()
-    } else { version.to_string() };
+    } else {
+        version.to_string()
+    };
     let bytes = download(&format!("{base}/module/{name}/{ver}?kind=binary"))?;
     if expected.is_empty() || sha256(&bytes) != expected {
         return Err(format!("swapsrv: SHA-256 mismatch for {name} {ver}"));
@@ -3790,7 +3809,10 @@ fn install_swapsrv_binary(name: &str, version: &str) -> Result<(), String> {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
     fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-    println!("installed {name} {ver} (swapsrv binary) -> {}", dest.display());
+    println!(
+        "installed {name} {ver} (swapsrv binary) -> {}",
+        dest.display()
+    );
     Ok(())
 }
 
@@ -3819,7 +3841,10 @@ fn apt_install(args: &[String]) -> Result<(), String> {
             let mut checked = BTreeSet::new();
             let mut plan = Vec::new();
             preflight_local(path, idx.as_ref(), &mut visiting, &mut checked, &mut plan)?;
-            println!("Install plan (dependencies first):\n  {}", plan.join("\n  "));
+            println!(
+                "Install plan (dependencies first):\n  {}",
+                plan.join("\n  ")
+            );
             if !confirm(&opts, "Continue?") {
                 println!("Aborted.");
                 continue;
@@ -3827,7 +3852,7 @@ fn apt_install(args: &[String]) -> Result<(), String> {
             let manifest = read_manifest(path)?;
             check_conflicts(&manifest.package.name, &manifest.conflicts, &[])?;
             install_transaction(|| install_local(path, &mut BTreeSet::new(), idx.as_ref()))?;
-            sync_status(&[manifest.package.name.clone()], &[])?;
+            sync_status(std::slice::from_ref(&manifest.package.name), &[])?;
         } else if let Some(rest) = source.strip_prefix("swapsrv:") {
             // Gotowa binarka ze SWAPSRV: rdza install swapsrv:nazwa@wersja
             let (name, version) = rest.split_once('@').unwrap_or((rest, "latest"));
@@ -3838,7 +3863,10 @@ fn apt_install(args: &[String]) -> Result<(), String> {
                 println!("  + {name} {version} (swapsrv binary, simulation)");
                 continue;
             }
-            if !confirm(&opts, &format!("Install binary {name} {version} from SWAPSRV?")) {
+            if !confirm(
+                &opts,
+                &format!("Install binary {name} {version} from SWAPSRV?"),
+            ) {
                 println!("Aborted.");
                 continue;
             }
@@ -3902,10 +3930,7 @@ fn apt_install(args: &[String]) -> Result<(), String> {
     for release in &plan {
         install_registry_transaction(release, &index)?;
     }
-    let manual: Vec<String> = registry_requests
-        .iter()
-        .map(|r| spec_parse(r).0)
-        .collect();
+    let manual: Vec<String> = registry_requests.iter().map(|r| spec_parse(r).0).collect();
     let auto: Vec<String> = plan
         .iter()
         .map(|p| p.name.clone())
@@ -3926,7 +3951,10 @@ fn apt_remove(args: &[String], purge: bool) -> Result<(), String> {
             return Err(format!("invalid package name: {name}"));
         }
         if opts.simulate {
-            println!("  - {name}{} (simulation)", if opts.purge { " + config" } else { "" });
+            println!(
+                "  - {name}{} (simulation)",
+                if opts.purge { " + config" } else { "" }
+            );
             continue;
         }
         if !confirm(&opts, &format!("Remove {name}?")) {
@@ -3960,7 +3988,10 @@ fn apt_remove(args: &[String], purge: bool) -> Result<(), String> {
             sync_status(&[], &[])?;
             println!("Removed {name} (configuration kept, rdza purge {name} deletes it)");
         }
-        let _ = append_history(if opts.purge { "purge" } else { "remove" }, &[name.clone()]);
+        let _ = append_history(
+            if opts.purge { "purge" } else { "remove" },
+            std::slice::from_ref(name),
+        );
     }
     Ok(())
 }
@@ -3984,11 +4015,7 @@ fn orphan_packages(entries: &[StatusEntry]) -> Vec<String> {
         }
         // provides: zależność może wskazywać nazwę wirtualną.
         for entry in entries {
-            if entry
-                .provides
-                .iter()
-                .any(|p| spec_parse(p).0 == name)
-            {
+            if entry.provides.iter().any(|p| spec_parse(p).0 == name) {
                 queue.push(entry.name.clone());
             }
         }
@@ -4036,15 +4063,9 @@ fn apt_depends(args: &[String], reverse: bool) -> Result<(), String> {
         let mut found = false;
         for manifest in installed_manifests() {
             if manifest.dependencies.contains_key(name)
-                || manifest
-                    .recommends
-                    .iter()
-                    .any(|s| spec_parse(s).0 == *name)
+                || manifest.recommends.iter().any(|s| spec_parse(s).0 == *name)
             {
-                println!(
-                    "{} {}",
-                    manifest.package.name, manifest.package.version
-                );
+                println!("{} {}", manifest.package.name, manifest.package.version);
                 found = true;
             }
         }
@@ -4138,7 +4159,11 @@ fn apt_policy(args: &[String]) -> Result<(), String> {
             }
             println!(
                 "  Manual: {}",
-                if entry.manual { "yes" } else { "no (automatic)" }
+                if entry.manual {
+                    "yes"
+                } else {
+                    "no (automatic)"
+                }
             );
         }
         let mut versions: Vec<&RegistryPackage> =
@@ -4169,7 +4194,9 @@ fn apt_hold(args: &[String], hold: bool) -> Result<(), String> {
 }
 
 fn apt_pin(args: &[String]) -> Result<(), String> {
-    let name = args.first().ok_or("usage: rdza pin <PACKAGE> [VERSION_REQ]")?;
+    let name = args
+        .first()
+        .ok_or("usage: rdza pin <PACKAGE> [VERSION_REQ]")?;
     sync_status(&[], &[])?;
     let mut entries = load_status();
     let entry = entries
@@ -4178,8 +4205,7 @@ fn apt_pin(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("package not installed: {name}"))?;
     entry.pin = args.get(1).cloned().unwrap_or_default();
     if !entry.pin.is_empty() {
-        VersionReq::parse(&entry.pin)
-            .map_err(|e| format!("invalid pin requirement: {e}"))?;
+        VersionReq::parse(&entry.pin).map_err(|e| format!("invalid pin requirement: {e}"))?;
     }
     let pin = entry.pin.clone();
     save_status(&entries)?;
@@ -4341,7 +4367,10 @@ fn apt_build_dep(args: &[String]) -> Result<(), String> {
     for item in &plan {
         install_registry_transaction(item, &index)?;
     }
-    sync_status(&[], &plan.iter().map(|p| p.name.clone()).collect::<Vec<_>>())?;
+    sync_status(
+        &[],
+        &plan.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+    )?;
     Ok(())
 }
 
@@ -4354,7 +4383,11 @@ fn apt_sbom() -> Result<(), String> {
     let installed_entries: Vec<&StatusEntry> =
         entries.iter().filter(|e| e.state == "installed").collect();
     for (i, entry) in installed_entries.iter().enumerate() {
-        let comma = if i + 1 < installed_entries.len() { "," } else { "" };
+        let comma = if i + 1 < installed_entries.len() {
+            ","
+        } else {
+            ""
+        };
         println!(
             "    {{\"type\": \"application\", \"name\": \"{}\", \"version\": \"{}\", \"purl\": \"pkg:rdza/{}@{}\"}}{}",
             entry.name, entry.version, entry.name, entry.version, comma
@@ -4583,10 +4616,8 @@ fn validate_extracted(dest: &Path) -> Result<(), String> {
                     use std::os::unix::fs::PermissionsExt;
                     let mode = meta.permissions().mode();
                     if mode & 0o7000 != 0 {
-                        let _ = fs::set_permissions(
-                            &path,
-                            fs::Permissions::from_mode(mode & 0o777),
-                        );
+                        let _ =
+                            fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777));
                     }
                 }
             } else {
@@ -4717,8 +4748,7 @@ fn extract_zip_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
         let mut extra_pos = 0usize;
         while extra_pos + 4 <= extra.len() {
             let tag = u16::from_le_bytes([extra[extra_pos], extra[extra_pos + 1]]);
-            let len =
-                u16::from_le_bytes([extra[extra_pos + 2], extra[extra_pos + 3]]) as usize;
+            let len = u16::from_le_bytes([extra[extra_pos + 2], extra[extra_pos + 3]]) as usize;
             let data = extra
                 .get(extra_pos + 4..extra_pos + 4 + len)
                 .ok_or("invalid zip: truncated extra field")?;
@@ -4733,12 +4763,10 @@ fn extract_zip_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
                     size = read_u64(data, &mut pos).ok_or("invalid zip64 size")?;
                 }
                 if compressed_size == 0xFFFF_FFFF {
-                    compressed_size =
-                        read_u64(data, &mut pos).ok_or("invalid zip64 size")?;
+                    compressed_size = read_u64(data, &mut pos).ok_or("invalid zip64 size")?;
                 }
                 if local_offset == 0xFFFF_FFFF {
-                    local_offset =
-                        read_u64(data, &mut pos).ok_or("invalid zip64 offset")?;
+                    local_offset = read_u64(data, &mut pos).ok_or("invalid zip64 offset")?;
                 }
             }
             extra_pos += 4 + len;
@@ -4888,9 +4916,7 @@ fn preflight_external_listing(kind: &ArchiveKind, path: &Path) -> Result<(), Str
             || lower == "type: hard link"
             || lower.contains("attributes = l")
         {
-            return Err(
-                "archive contains link entries; refusing external extraction".into(),
-            );
+            return Err("archive contains link entries; refusing external extraction".into());
         }
     }
     Ok(())
@@ -4908,7 +4934,8 @@ fn extract_archive_file_full(
     path: &Path,
     dest: &Path,
 ) -> Result<(ArchiveKind, Option<PathBuf>), String> {
-    let metadata = fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let metadata =
+        fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if metadata.len() > MAX_DOWNLOAD_BYTES {
         return Err("archive exceeds the size limit".into());
     }
@@ -4984,8 +5011,7 @@ fn extract_archive_file_full(
                 .map_err(|e| e.to_string())?;
             let mut stdout = child.stdout.take().ok_or("decompressor stdout missing")?;
             // Strumieniowo z limitem, nie całość do pamięci (bomba).
-            let written =
-                write_extracted_file(dest, Path::new(&stem), &mut stdout, 0o644)?;
+            let written = write_extracted_file(dest, Path::new(&stem), &mut stdout, 0o644)?;
             let status = child.wait().map_err(|e| e.to_string())?;
             if !status.success() {
                 return Err(format!("{tool} failed to decompress {}", path.display()));
@@ -5210,8 +5236,7 @@ fn archive_package_identity(
 ) -> (String, String, String) {
     // (nazwa, wersja, opis)
     if *kind == ArchiveKind::Deb {
-        if let Some(text) = control_dir
-            .and_then(|dir| fs::read_to_string(dir.join("control")).ok())
+        if let Some(text) = control_dir.and_then(|dir| fs::read_to_string(dir.join("control")).ok())
         {
             let control = parse_deb_control(&text);
             let name = control
@@ -5223,7 +5248,11 @@ fn archive_package_identity(
                 .cloned()
                 .unwrap_or_else(|| "0.0.0".into());
             let description = control.get("Description").cloned().unwrap_or_default();
-            return (sanitize_name(&name), sanitize_version(&version), description);
+            return (
+                sanitize_name(&name),
+                sanitize_version(&version),
+                description,
+            );
         }
     }
     if *kind == ArchiveKind::ApkAlpine {
@@ -5241,7 +5270,11 @@ fn archive_package_identity(
                     }
                 }
             }
-            return (sanitize_name(&name), sanitize_version(&version), description);
+            return (
+                sanitize_name(&name),
+                sanitize_version(&version),
+                description,
+            );
         }
     }
     if let Ok(manifest) = read_manifest(extracted) {
@@ -5316,7 +5349,8 @@ fn sanitize_version(version: &str) -> String {
 }
 
 fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
-    let metadata = fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let metadata =
+        fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if metadata.len() > MAX_DOWNLOAD_BYTES {
         return Err("archive exceeds the size limit".into());
     }
@@ -5325,7 +5359,9 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
     let archive_sha = sha256(&bytes);
     if kind == ArchiveKind::Flatpak {
         if !executable_on_path("flatpak") {
-            return Err(".flatpak bundles need the flatpak tool; RDZA does not install them itself".into());
+            return Err(
+                ".flatpak bundles need the flatpak tool; RDZA does not install them itself".into(),
+            );
         }
         if opts.simulate {
             println!("  + {} (flatpak, simulation)", path.display());
@@ -5436,10 +5472,7 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
             {
                 use std::os::unix::fs::PermissionsExt;
                 for entry in fs::read_dir(&dest).map_err(|e| e.to_string())?.flatten() {
-                    let _ = fs::set_permissions(
-                        entry.path(),
-                        fs::Permissions::from_mode(0o755),
-                    );
+                    let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o755));
                 }
             }
         }
@@ -5465,16 +5498,11 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
             } else {
                 blocks[0].set(
                     "description",
-                    format::Value::String(
-                        description.lines().next().unwrap_or("").to_string(),
-                    ),
+                    format::Value::String(description.lines().next().unwrap_or("").to_string()),
                 );
                 blocks[0].set("kind", format::Value::String("application".into()));
                 blocks[0].set("language", format::Value::String("native".into()));
-                blocks[0].set(
-                    "target",
-                    format::Value::String(host_target().to_string()),
-                );
+                blocks[0].set("target", format::Value::String(host_target().to_string()));
                 let mut application = format::Block {
                     name: "application".into(),
                     assignments: Vec::new(),
@@ -5569,7 +5597,11 @@ fn pack_command(args: &[String]) -> Result<(), String> {
             let out = output.unwrap_or_else(|| format!("{name}-{version}.tar.gz"));
             let bytes = make_tar_gz(&dir, &format!("{name}-{version}"))?;
             fs::write(&out, &bytes).map_err(|e| e.to_string())?;
-            println!("Created {out} ({} bytes, sha256 {})", bytes.len(), sha256(&bytes));
+            println!(
+                "Created {out} ({} bytes, sha256 {})",
+                bytes.len(),
+                sha256(&bytes)
+            );
             Ok(())
         }
         "deb" => {
@@ -5577,11 +5609,7 @@ fn pack_command(args: &[String]) -> Result<(), String> {
             let control_dir = temp_dir("rdza-pack-control");
             let _ = fs::remove_dir_all(&control_dir);
             fs::create_dir_all(&control_dir).map_err(|e| e.to_string())?;
-            let depends: Vec<String> = manifest
-                .dependencies
-                .keys()
-                .cloned()
-                .collect();
+            let depends: Vec<String> = manifest.dependencies.keys().cloned().collect();
             let control = format!(
                 "Package: {name}\nVersion: {version}\nArchitecture: all\nMaintainer: RDZA\nDepends: {}\nDescription: {}\n",
                 depends.join(", "),
@@ -5613,10 +5641,16 @@ fn pack_command(args: &[String]) -> Result<(), String> {
             deb.extend(ar_member("control.tar.gz", &control_tar));
             deb.extend(ar_member("data.tar.gz", &data_tar));
             fs::write(&out, &deb).map_err(|e| e.to_string())?;
-            println!("Created {out} ({} bytes, sha256 {})", deb.len(), sha256(&deb));
+            println!(
+                "Created {out} ({} bytes, sha256 {})",
+                deb.len(),
+                sha256(&deb)
+            );
             Ok(())
         }
-        other => Err(format!("unknown pack format '{other}' (available: tar.gz, deb)")),
+        other => Err(format!(
+            "unknown pack format '{other}' (available: tar.gz, deb)"
+        )),
     }
 }
 
@@ -5631,7 +5665,10 @@ fn usage() {
 fn ffi_command(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("info");
     let rest = &args[args.len().min(1)..];
-    let desc_path = rest.iter().find(|a| !a.starts_with("--")).cloned()
+    let desc_path = rest
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .cloned()
         .ok_or("usage: rdza ffi info|call|gen <deskryptor.rdza> [funkcja] [argumenty...]")?;
     let text = std::fs::read_to_string(&desc_path).map_err(|e| e.to_string())?;
     let desc = ffi::parse_descriptor(&text)?;
@@ -5639,21 +5676,47 @@ fn ffi_command(args: &[String]) -> Result<(), String> {
         "info" => {
             println!("library: {}", desc.library);
             for f in &desc.functions {
-                println!("{}({}) -> {}", f.name,
-                    f.args.iter().map(|t| t.name()).collect::<Vec<_>>().join(", "), f.returns.name());
+                println!(
+                    "{}({}) -> {}",
+                    f.name,
+                    f.args
+                        .iter()
+                        .map(|t| t.name())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    f.returns.name()
+                );
             }
         }
         "gen" => {
-            let lang = rest.windows(2).find(|w| w[0] == "--lang").map(|w| w[1].as_str()).unwrap_or("rust");
-            print!("{}", if lang == "python" { ffi::gen_python_wrapper(&desc) } else { ffi::gen_rust_wrapper(&desc) });
+            let lang = rest
+                .windows(2)
+                .find(|w| w[0] == "--lang")
+                .map(|w| w[1].as_str())
+                .unwrap_or("rust");
+            print!(
+                "{}",
+                if lang == "python" {
+                    ffi::gen_python_wrapper(&desc)
+                } else {
+                    ffi::gen_rust_wrapper(&desc)
+                }
+            );
         }
         "call" => {
-            let fname = rest.get(1).ok_or("usage: rdza ffi call <deskryptor.rdza> <funkcja> [argumenty...]")?;
-            let func = desc.functions.iter().find(|f| &f.name == fname)
+            let fname = rest
+                .get(1)
+                .ok_or("usage: rdza ffi call <deskryptor.rdza> <funkcja> [argumenty...]")?;
+            let func = desc
+                .functions
+                .iter()
+                .find(|f| &f.name == fname)
                 .ok_or_else(|| format!("brak funkcji {fname} w deskryptorze"))?;
-            let parent = std::path::Path::new(&desc_path).parent()
+            let parent = std::path::Path::new(&desc_path)
+                .parent()
                 .filter(|d| !d.as_os_str().is_empty());
-            let lib_path = parent.map(|d| d.join(&desc.library))
+            let lib_path = parent
+                .map(|d| d.join(&desc.library))
                 .unwrap_or_else(|| std::path::PathBuf::from(".").join(&desc.library));
             let lib = ffi::Library::open(&lib_path)?;
             let mut values = Vec::new();
@@ -5720,8 +5783,10 @@ fn main() {
         "backend" => backend::backend_command(&rest).unwrap_or_else(|e| fail(e)),
         "transport-tor" => transport_tor_command(&rest).unwrap_or_else(|e| fail(e)),
         "translate" => {
-            if matches!(rest.first().map(String::as_str), Some("routes" | "plan" | "python2rust"))
-            {
+            if matches!(
+                rest.first().map(String::as_str),
+                Some("routes" | "plan" | "python2rust")
+            ) {
                 translations::run(&rest).unwrap_or_else(|e| fail(e))
             } else {
                 auto_translate::translate_command(&rest).unwrap_or_else(|e| fail(e))
@@ -5798,7 +5863,13 @@ fn main() {
         "registry" => println!("{}", i18n::tr("registry", &registry_url())),
         "repo" => repository_command(&rest).unwrap_or_else(|e| fail(e)),
         "module" => module_registry::module_command(&rest).unwrap_or_else(|e| fail(e)),
-        "release" => release::release_command(&rest, env!("CARGO_PKG_VERSION")).unwrap_or_else(|e| fail(e)),
+        "mould" => match mould_core::mould_command(&rest) {
+            Ok(text) => print!("{text}"),
+            Err(e) => fail(e),
+        },
+        "release" => {
+            release::release_command(&rest, env!("CARGO_PKG_VERSION")).unwrap_or_else(|e| fail(e))
+        }
         "ffi" => ffi_command(&rest).unwrap_or_else(|e| fail(e)),
         "key" => polish::key_command_polish(&rest).unwrap_or_else(|e| fail(e)),
         "snapshot" => polish::snapshot_command(&rest).unwrap_or_else(|e| fail(e)),
@@ -6118,10 +6189,9 @@ mod tests {
 
     #[test]
     fn config_document_roundtrips_through_format() {
-        let mut config = format::parse(
-            "registries {\n    default = \"https://example.test/index.json\"\n}\n",
-        )
-        .unwrap();
+        let mut config =
+            format::parse("registries {\n    default = \"https://example.test/index.json\"\n}\n")
+                .unwrap();
         config
             .ensure_block("transport")
             .set("tor", format::Value::Bool(true));
@@ -6216,7 +6286,9 @@ mod tests {
         };
         let plan = resolve_plan(&index, &["app".into()], &AptOpts::default()).unwrap();
         assert!(plan.iter().any(|p| p.name == "impl"));
-        assert!(check_conflicts("x", &["core".into()], &[("core".into(), "1.0.0".into())]).is_err());
+        assert!(
+            check_conflicts("x", &["core".into()], &[("core".into(), "1.0.0".into())]).is_err()
+        );
     }
 
     #[test]
@@ -6237,7 +6309,10 @@ mod tests {
             entry("orphan-dep", false, &[]),
         ];
         let orphans = orphan_packages(&entries);
-        assert_eq!(orphans, vec!["orphan".to_string(), "orphan-dep".to_string()]);
+        assert_eq!(
+            orphans,
+            vec!["orphan".to_string(), "orphan-dep".to_string()]
+        );
     }
 
     #[test]
@@ -6333,8 +6408,7 @@ mod tests {
     #[test]
     fn tar_gz_archive_extracts_and_blocks_traversal() {
         let dir = tempfile::tempdir().unwrap();
-        let encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut builder = tar::Builder::new(encoder);
         let mut header = tar::Header::new_gnu();
         header.set_size(5);
@@ -6366,7 +6440,6 @@ mod tests {
         );
         assert_eq!(manifest.conffiles, vec!["etc/demo.conf"]);
     }
-
 
     #[test]
     fn registry_package_name_traversal_is_rejected() {
@@ -6516,7 +6589,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dest.join("entry")).unwrap().permissions().mode();
+            let mode = fs::metadata(dest.join("entry"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o7000, 0, "setuid bit must be stripped");
         }
     }

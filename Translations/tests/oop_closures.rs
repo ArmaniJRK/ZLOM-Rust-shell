@@ -38,8 +38,7 @@ fn have(tool: &str) -> bool {
 }
 
 fn tmpdir(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("translations-oop-{}-{tag}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("translations-oop-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -122,6 +121,12 @@ fn execute_translated(src: &str, from: Language, to: Language, tag: &str) -> Opt
             run("c++", &["-o", b, f]);
             run(b, &[])
         }
+        Language::Mould => {
+            if !have("mouldc") {
+                return None;
+            }
+            run("mouldc", &["run", f])
+        }
         Language::Kotlin => return None,
     })
 }
@@ -137,8 +142,7 @@ fn python_class_and_closures_same_output() {
         Language::Cpp,
         Language::Ruby,
     ] {
-        if let Some(out) =
-            execute_translated(PY_COUNTER, Language::Python, to, &format!("py-{to}"))
+        if let Some(out) = execute_translated(PY_COUNTER, Language::Python, to, &format!("py-{to}"))
         {
             assert_eq!(out, expected, "python->{to} output differs");
         }
@@ -191,10 +195,14 @@ f = make_counter()
 print(f())
 print(f())
 ";
-    let expected =
-        execute_translated(src, Language::Python, Language::Python, "cap-py").unwrap();
+    let expected = execute_translated(src, Language::Python, Language::Python, "cap-py").unwrap();
     assert_eq!(expected, "1\n2");
-    for to in [Language::Rust, Language::JavaScript, Language::Cpp, Language::Ruby] {
+    for to in [
+        Language::Rust,
+        Language::JavaScript,
+        Language::Cpp,
+        Language::Ruby,
+    ] {
         if let Some(out) = execute_translated(src, Language::Python, to, &format!("cap-{to}")) {
             assert_eq!(out, expected, "python->{to} output differs");
         }
@@ -230,9 +238,13 @@ print(sum(list(range(4))))
 label = \"big\" if sum(xs) > 10 else \"small\"
 print(label)
 ";
-    let expected =
-        execute_translated(src, Language::Python, Language::Python, "std-py").unwrap();
-    for to in [Language::Rust, Language::JavaScript, Language::Cpp, Language::Ruby] {
+    let expected = execute_translated(src, Language::Python, Language::Python, "std-py").unwrap();
+    for to in [
+        Language::Rust,
+        Language::JavaScript,
+        Language::Cpp,
+        Language::Ruby,
+    ] {
         if let Some(out) = execute_translated(src, Language::Python, to, &format!("std-{to}")) {
             assert_eq!(out, expected, "python->{to} output differs");
         }
@@ -269,7 +281,12 @@ fn every_source_language_class_to_python_and_rust() {
         ),
     ];
     for (lang, src) in samples {
-        for to in [Language::Python, Language::Rust, Language::JavaScript, Language::Cpp] {
+        for to in [
+            Language::Python,
+            Language::Rust,
+            Language::JavaScript,
+            Language::Cpp,
+        ] {
             let out = execute_translated(src, lang, to, &format!("{lang}-{to}"))
                 .unwrap_or_else(|| panic!("{lang}->{to}: brak narzędzia"));
             assert!(
@@ -279,8 +296,7 @@ fn every_source_language_class_to_python_and_rust() {
         }
         // cel Kotlin/Ruby: przynajmniej tłumaczenie bez błędu
         for to in [Language::Kotlin, Language::Ruby] {
-            let code = translate(src, lang, to)
-                .unwrap_or_else(|e| panic!("{lang}->{to}: {e}"));
+            let code = translate(src, lang, to).unwrap_or_else(|e| panic!("{lang}->{to}: {e}"));
             assert!(code.contains("Counter"), "{lang}->{to}:\n{code}");
         }
     }
@@ -305,7 +321,10 @@ fn class_markers_in_every_target() {
             PY_COUNTER
         };
         let out = translate(src, Language::Python, to).unwrap();
-        assert!(out.contains(marker), "python->{to}: brak {marker} w:\n{out}");
+        assert!(
+            out.contains(marker),
+            "python->{to}: brak {marker} w:\n{out}"
+        );
     }
 }
 
@@ -332,9 +351,7 @@ print(p.age + 1)
             assert!(translate(src, Language::Python, to).is_err());
             continue;
         }
-        if let Some(out) =
-            execute_translated(src, Language::Python, to, &format!("person-{to}"))
-        {
+        if let Some(out) = execute_translated(src, Language::Python, to, &format!("person-{to}")) {
             assert_eq!(out, expected, "python->{to} output differs");
         }
     }
@@ -351,10 +368,7 @@ fn inheritance_is_clear_error() {
     ];
     for (lang, src) in cases {
         let err = translate(src, lang, Language::Python).unwrap_err();
-        assert!(
-            err.to_string().contains("inheritance"),
-            "{lang}: {err}"
-        );
+        assert!(err.to_string().contains("inheritance"), "{lang}: {err}");
     }
 }
 
@@ -365,7 +379,8 @@ fn closure_limits_are_clear_errors() {
     let err = translate(js, Language::JavaScript, Language::Python).unwrap_err();
     assert!(err.to_string().contains("multi-statement closure"), "{err}");
     // przechwytujące domknięcie -> C
-    let js2 = "let count = 0;\nlet inc = () => { count += 1; return count; };\nconsole.log(inc());\n";
+    let js2 =
+        "let count = 0;\nlet inc = () => { count += 1; return count; };\nconsole.log(inc());\n";
     let err = translate(js2, Language::JavaScript, Language::C).unwrap_err();
     assert!(err.to_string().contains("capturing closure"), "{err}");
     // bez przechwycenia -> C działa przez hoistowaną funkcję

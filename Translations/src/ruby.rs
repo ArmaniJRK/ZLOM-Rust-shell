@@ -2,9 +2,7 @@
 
 use crate::ir::{Class, Expr, Field, Function, Item, Program, Stmt, Type};
 use crate::lexer::Tok;
-use crate::parser::{
-    check_unsupported, implicit_return, infer_fields, normalize_class, Parser,
-};
+use crate::parser::{check_unsupported, implicit_return, infer_fields, normalize_class, Parser};
 use crate::{Error, Language};
 use std::collections::HashSet;
 
@@ -20,7 +18,9 @@ pub fn parse(source: &str) -> Result<Program, Error> {
         } else if p.is_ident("class") {
             program.items.push(Item::Class(parse_class(&mut p)?));
         } else {
-            program.items.push(Item::Stmt(parse_stmt(&mut p, &mut declared)?));
+            program
+                .items
+                .push(Item::Stmt(parse_stmt(&mut p, &mut declared)?));
         }
         p.skip_seps();
     }
@@ -32,7 +32,13 @@ fn parse_block(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Vec<Stm
     let mut stmts = Vec::new();
     loop {
         p.skip_seps();
-        if p.at_eof() || p.is_ident("end") || p.is_ident("else") || p.is_ident("elsif") || p.is_ident("rescue") || p.is_ident("ensure") {
+        if p.at_eof()
+            || p.is_ident("end")
+            || p.is_ident("else")
+            || p.is_ident("elsif")
+            || p.is_ident("rescue")
+            || p.is_ident("ensure")
+        {
             break;
         }
         stmts.push(parse_stmt(p, declared)?);
@@ -51,7 +57,7 @@ fn expect_end(p: &mut Parser) -> Result<(), Error> {
 
 fn parse_function(p: &mut Parser) -> Result<Function, Error> {
     p.bump(); // def
-    // def self.nazwa — metoda statyczna (w klasie)
+              // def self.nazwa — metoda statyczna (w klasie)
     let mut is_static = false;
     if p.is_ident("self") && p.peek_is_sym(1, ".") {
         p.bump();
@@ -92,6 +98,7 @@ fn parse_function(p: &mut Parser) -> Result<Function, Error> {
 }
 
 /// Blok Ruby: { |x, y| ... } albo do |x| ... end (też bez parametrów).
+#[allow(clippy::type_complexity)]
 fn ruby_block(p: &mut Parser) -> Result<(Vec<(String, Option<Type>)>, Vec<Stmt>), Error> {
     let brace = if p.eat_sym("{") {
         true
@@ -155,7 +162,12 @@ fn parse_class_inner(p: &mut Parser) -> Result<Class, Error> {
         ));
     }
     p.register_class(&name, Vec::new());
-    let mut class = Class { name: name.clone(), fields: Vec::new(), ctor: None, methods: Vec::new() };
+    let mut class = Class {
+        name: name.clone(),
+        fields: Vec::new(),
+        ctor: None,
+        methods: Vec::new(),
+    };
     loop {
         p.skip_seps();
         if p.at_eof() {
@@ -183,7 +195,11 @@ fn parse_class_inner(p: &mut Parser) -> Result<Class, Error> {
             loop {
                 p.expect_sym(":")?;
                 let field = p.ident()?;
-                class.fields.push(Field { name: field, ty: None, default: None });
+                class.fields.push(Field {
+                    name: field,
+                    ty: None,
+                    default: None,
+                });
                 if !p.eat_sym(",") {
                     break;
                 }
@@ -245,7 +261,13 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
         inner.insert(var.clone());
         let body = parse_block(p, &mut inner)?;
         expect_end(p)?;
-        return Ok(Stmt::ForRange { var, start, end, step: None, body });
+        return Ok(Stmt::ForRange {
+            var,
+            start,
+            end,
+            step: None,
+            body,
+        });
     }
     // (a..b).each do |i| ... end
     if p.is_sym("(") {
@@ -260,7 +282,13 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
                 inner.insert(var.clone());
                 let body = parse_block(p, &mut inner)?;
                 expect_end(p)?;
-                return Ok(Stmt::ForRange { var, start, end, step: None, body });
+                return Ok(Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    step: None,
+                    body,
+                });
             }
         }
         p.pos = save;
@@ -272,7 +300,9 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
         let mut handler = Vec::new();
         let mut finally = Vec::new();
         if p.eat_ident("rescue") {
-            if p.eat_sym("=>") { err_var = Some(p.ident()?); }
+            if p.eat_sym("=>") {
+                err_var = Some(p.ident()?);
+            }
             handler = parse_block(p, declared)?;
             p.skip_seps();
         }
@@ -280,7 +310,12 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
             finally = parse_block(p, declared)?;
         }
         expect_end(p)?;
-        return Ok(Stmt::Try { body, err_var, handler, finally });
+        return Ok(Stmt::Try {
+            body,
+            err_var,
+            handler,
+            finally,
+        });
     }
     if p.eat_ident("raise") {
         return Ok(Stmt::Throw(p.expr()?));
@@ -289,7 +324,9 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
     if let Tok::Ident(name) = &p.cur().tok {
         if p.peek_is_sym(1, ".") && p.peek_is_ident(2, "each") {
             let name = name.clone();
-            p.bump(); p.bump(); p.bump();
+            p.bump();
+            p.bump();
+            p.bump();
             p.eat_ident("do");
             p.expect_sym("|")?;
             let var = p.ident()?;
@@ -298,19 +335,35 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
             inner.insert(var.clone());
             let body = parse_block(p, &mut inner)?;
             expect_end(p)?;
-            return Ok(Stmt::ForEach { var, iter: Expr::Var(name), body });
+            return Ok(Stmt::ForEach {
+                var,
+                iter: Expr::Var(name),
+                body,
+            });
         }
         if p.peek_is_sym(1, "[") {
             // może być setindex; sprawdź po ] jest =
             let save = p.pos;
             let name = name.clone();
-            p.bump(); p.bump();
+            p.bump();
+            p.bump();
             if let Ok(index) = p.expr() {
-                if p.eat_sym("]") && (p.is_sym("=") || matches!(&p.cur().tok, Tok::Sym(x) if x.ends_with('=') && x.len()==2)) {
-                    let aug = match &p.cur().tok { Tok::Sym(x) if x.len()==2 => Some(x.trim_end_matches('=').to_string()), _ => None };
+                if p.eat_sym("]")
+                    && (p.is_sym("=")
+                        || matches!(&p.cur().tok, Tok::Sym(x) if x.ends_with('=') && x.len()==2))
+                {
+                    let aug = match &p.cur().tok {
+                        Tok::Sym(x) if x.len() == 2 => Some(x.trim_end_matches('=').to_string()),
+                        _ => None,
+                    };
                     p.bump();
                     let value = p.expr()?;
-                    return Ok(Stmt::SetIndex { target: Expr::Var(name), index, op: aug, value });
+                    return Ok(Stmt::SetIndex {
+                        target: Expr::Var(name),
+                        index,
+                        op: aug,
+                        value,
+                    });
                 }
             }
             p.pos = save;
@@ -362,7 +415,12 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
                 } else {
                     Expr::Var(obj)
                 };
-                return Ok(Stmt::SetField { target, field, op: aug, value });
+                return Ok(Stmt::SetField {
+                    target,
+                    field,
+                    op: aug,
+                    value,
+                });
             }
         }
     }
@@ -381,9 +439,7 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
     if p.is_ident("def") {
         return Err(p.err("unsupported: nested function definition"));
     }
-    if (p.is_ident("puts") || p.is_ident("print"))
-        && !p.peek_is_sym(1, "=")
-    {
+    if (p.is_ident("puts") || p.is_ident("print")) && !p.peek_is_sym(1, "=") {
         let newline = p.is_ident("puts");
         p.bump();
         let args = if p.is_sym("(") {
@@ -408,10 +464,18 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
             p.bump();
             let value = p.expr()?;
             if aug.is_some() || declared.contains(&name) {
-                return Ok(Stmt::Assign { name, op: aug, value });
+                return Ok(Stmt::Assign {
+                    name,
+                    op: aug,
+                    value,
+                });
             }
             declared.insert(name.clone());
-            return Ok(Stmt::Let { name, ty: None, value });
+            return Ok(Stmt::Let {
+                name,
+                ty: None,
+                value,
+            });
         }
     }
     Ok(Stmt::ExprStmt(p.expr()?))

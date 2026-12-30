@@ -63,7 +63,8 @@ fn parse_block(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Vec<Stm
         if p.at_eof() || p.cur().col < indent {
             break;
         }
-        if p.is_ident("elif") || p.is_ident("else") || p.is_ident("except") || p.is_ident("finally") {
+        if p.is_ident("elif") || p.is_ident("else") || p.is_ident("except") || p.is_ident("finally")
+        {
             break;
         }
         stmts.push(parse_stmt(p, declared)?);
@@ -130,17 +131,21 @@ fn parse_class_inner(p: &mut Parser) -> Result<Class, Error> {
                 ));
             }
             if p.eat_sym(",") {
-                return Err(p.err_construct(
-                    "inheritance",
-                    "unsupported construct: multiple inheritance",
-                ));
+                return Err(
+                    p.err_construct("inheritance", "unsupported construct: multiple inheritance")
+                );
             }
         }
         p.expect_sym(")")?;
     }
     p.expect_sym(":")?;
     p.register_class(&name, Vec::new());
-    let mut class = Class { name: name.clone(), fields: Vec::new(), ctor: None, methods: Vec::new() };
+    let mut class = Class {
+        name: name.clone(),
+        fields: Vec::new(),
+        ctor: None,
+        methods: Vec::new(),
+    };
     // jednolinijkowa klasa: class Foo: pass
     if !matches!(p.cur().tok, Tok::Newline) {
         if p.eat_ident("pass") {
@@ -231,8 +236,16 @@ fn parse_class_inner(p: &mut Parser) -> Result<Class, Error> {
                 let t = p.ident()?;
                 ty = Some(type_from_name_or_named(&t));
             }
-            let default = if p.eat_sym("=") { Some(p.expr()?) } else { None };
-            class.fields.push(Field { name: field, ty, default });
+            let default = if p.eat_sym("=") {
+                Some(p.expr()?)
+            } else {
+                None
+            };
+            class.fields.push(Field {
+                name: field,
+                ty,
+                default,
+            });
             continue;
         }
         return Err(p.err("unsupported construct in class body"));
@@ -301,14 +314,22 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
         p.bump(); // range
         let args = p.arg_list()?;
         let (start, end, step) = match args.len() {
-            1 => (Expr::Int("0".into()), args.into_iter().next().unwrap(), None),
+            1 => (
+                Expr::Int("0".into()),
+                args.into_iter().next().unwrap(),
+                None,
+            ),
             2 => {
                 let mut it = args.into_iter();
                 (it.next().unwrap(), it.next().unwrap(), None)
             }
             3 => {
                 let mut it = args.into_iter();
-                (it.next().unwrap(), it.next().unwrap(), Some(it.next().unwrap()))
+                (
+                    it.next().unwrap(),
+                    it.next().unwrap(),
+                    Some(it.next().unwrap()),
+                )
             }
             _ => return Err(p.err("range() takes 1-3 arguments")),
         };
@@ -316,7 +337,13 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
         let mut inner = declared.clone();
         inner.insert(var.clone());
         let body = parse_block(p, &mut inner)?;
-        return Ok(Stmt::ForRange { var, start, end, step, body });
+        return Ok(Stmt::ForRange {
+            var,
+            start,
+            end,
+            step,
+            body,
+        });
     }
     if p.eat_ident("try") {
         p.expect_sym(":")?;
@@ -329,7 +356,9 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
             // except [Typ] [as nazwa]:
             if matches!(p.cur().tok, Tok::Ident(_)) && !p.is_sym(":") {
                 let _ty = p.ident()?;
-                if p.eat_ident("as") { err_var = Some(p.ident()?); }
+                if p.eat_ident("as") {
+                    err_var = Some(p.ident()?);
+                }
             }
             p.expect_sym(":")?;
             handler = parse_block(p, declared)?;
@@ -339,12 +368,20 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
             p.expect_sym(":")?;
             finally = parse_block(p, declared)?;
         }
-        return Ok(Stmt::Try { body, err_var, handler, finally });
+        return Ok(Stmt::Try {
+            body,
+            err_var,
+            handler,
+            finally,
+        });
     }
     if p.eat_ident("raise") {
         // raise Exception("msg") / raise "msg"
         let e = p.expr()?;
-        let msg = match e { Expr::Call(_, mut a) if a.len() == 1 => a.remove(0), other => other };
+        let msg = match e {
+            Expr::Call(_, mut a) if a.len() == 1 => a.remove(0),
+            other => other,
+        };
         return Ok(Stmt::Throw(msg));
     }
     if p.eat_ident("return") {
@@ -369,7 +406,10 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
         return Ok(Stmt::Let {
             name: func.name,
             ty: None,
-            value: Expr::Lambda { params: func.params, body: func.body },
+            value: Expr::Lambda {
+                params: func.params,
+                body: func.body,
+            },
         });
     }
     // obj.field (=|+=|...) wartość
@@ -396,28 +436,48 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
                 } else {
                     Expr::Var(obj)
                 };
-                return Ok(Stmt::SetField { target, field, op: aug, value });
+                return Ok(Stmt::SetField {
+                    target,
+                    field,
+                    op: aug,
+                    value,
+                });
             }
         }
     }
     if p.is_ident("print") && p.peek_is_sym(1, "(") {
         p.bump();
         let args = p.arg_list()?;
-        return Ok(Stmt::Print { args, newline: true });
+        return Ok(Stmt::Print {
+            args,
+            newline: true,
+        });
     }
     if let Tok::Ident(name) = &p.cur().tok {
         if p.peek_is_sym(1, "[") {
             let name = name.clone();
-            p.bump(); p.bump();
+            p.bump();
+            p.bump();
             let index = p.expr()?;
             p.expect_sym("]")?;
             let aug = match &p.cur().tok {
-                Tok::Sym(x) if ["+=", "-=", "*=", "/=", "%="].contains(&x.as_str()) => Some(x.trim_end_matches('=').to_string()),
+                Tok::Sym(x) if ["+=", "-=", "*=", "/=", "%="].contains(&x.as_str()) => {
+                    Some(x.trim_end_matches('=').to_string())
+                }
                 _ => None,
             };
-            if aug.is_some() { p.bump(); } else { p.expect_sym("=")?; }
+            if aug.is_some() {
+                p.bump();
+            } else {
+                p.expect_sym("=")?;
+            }
             let value = p.expr()?;
-            return Ok(Stmt::SetIndex { target: Expr::Var(name), index, op: aug, value });
+            return Ok(Stmt::SetIndex {
+                target: Expr::Var(name),
+                index,
+                op: aug,
+                value,
+            });
         }
     }
     // przypisanie / deklaracja: nazwa (=|+=|...) wyrażenie, ew. adnotacja typu
@@ -443,7 +503,11 @@ fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<St
             }
             let value = p.expr()?;
             if aug.is_some() || declared.contains(&name) {
-                return Ok(Stmt::Assign { name, op: aug, value });
+                return Ok(Stmt::Assign {
+                    name,
+                    op: aug,
+                    value,
+                });
             }
             declared.insert(name.clone());
             return Ok(Stmt::Let { name, ty, value });

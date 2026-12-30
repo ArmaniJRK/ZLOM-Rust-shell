@@ -85,14 +85,22 @@ fn percent_in_text_is_not_printf_format() {
 
 #[test]
 fn ruby_and_kotlin_interp_markers_escaped_in_plain_strings() {
-    let out = translate("x = \"a#{evil}b #$g #@v\"\nprint(x)\n", Language::Python, Language::Ruby)
-        .unwrap();
+    let out = translate(
+        "x = \"a#{evil}b #$g #@v\"\nprint(x)\n",
+        Language::Python,
+        Language::Ruby,
+    )
+    .unwrap();
     assert!(out.contains("\\#{evil}"), "{out}");
     assert!(out.contains("\\#$g"), "{out}");
     assert!(out.contains("\\#@v"), "{out}");
 
-    let out = translate("x = \"a $evil ${evil}\"\nprint(x)\n", Language::Python, Language::Kotlin)
-        .unwrap();
+    let out = translate(
+        "x = \"a $evil ${evil}\"\nprint(x)\n",
+        Language::Python,
+        Language::Kotlin,
+    )
+    .unwrap();
     assert!(out.contains("\\$evil"), "{out}");
     assert!(out.contains("\\${evil}"), "{out}");
 }
@@ -119,8 +127,12 @@ fn comment_cannot_break_out_with_cr_or_line_separator() {
 
 #[test]
 fn control_chars_in_strings_are_escaped() {
-    let out = translate("x = \"a\u{1}\u{7}\u{1b}b\"\nprint(x)\n", Language::Python, Language::Rust)
-        .unwrap();
+    let out = translate(
+        "x = \"a\u{1}\u{7}\u{1b}b\"\nprint(x)\n",
+        Language::Python,
+        Language::Rust,
+    )
+    .unwrap();
     assert!(!out.contains('\u{1}'), "{out:?}");
     assert!(out.contains("\\u{1}"), "{out}");
 
@@ -141,7 +153,12 @@ fn keyword_and_dollar_identifiers_renamed() {
     assert!(out.contains("let fn_ = 1;"), "{out}");
     assert!(out.contains("println!(\"{}\", fn_);"), "{out}");
 
-    let out = translate("let = 1\nprint(let)\n", Language::Python, Language::JavaScript).unwrap();
+    let out = translate(
+        "let = 1\nprint(let)\n",
+        Language::Python,
+        Language::JavaScript,
+    )
+    .unwrap();
     assert!(out.contains("let let_ = 1;"), "{out}");
 
     let out = translate("$g = 1\nputs $g\n", Language::Ruby, Language::Python).unwrap();
@@ -180,7 +197,12 @@ fn hand_built_ir_cannot_inject() {
 
 #[test]
 fn unterminated_block_comment_is_error() {
-    assert!(translate("let x = 1; /* never ends\n", Language::JavaScript, Language::Python).is_err());
+    assert!(translate(
+        "let x = 1; /* never ends\n",
+        Language::JavaScript,
+        Language::Python
+    )
+    .is_err());
 }
 
 fn run_bin(bin: &str, args: &[&str], stdin: &str) -> (i32, String, String) {
@@ -191,7 +213,12 @@ fn run_bin(bin: &str, args: &[&str], stdin: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     (
         out.status.code().unwrap_or(-1),
@@ -202,7 +229,11 @@ fn run_bin(bin: &str, args: &[&str], stdin: &str) -> (i32, String, String) {
 
 #[test]
 fn cli_run_args_without_run_is_usage_error() {
-    let (code, _, _) = run_bin(env!("CARGO_BIN_EXE_py2rust"), &["--", "--help"], "print(1)\n");
+    let (code, _, _) = run_bin(
+        env!("CARGO_BIN_EXE_py2rust"),
+        &["--", "--help"],
+        "print(1)\n",
+    );
     assert_eq!(code, 2);
 }
 
@@ -225,7 +256,11 @@ fn cli_output_symlink_refused_and_input_fifo_refused() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ORIGINAL");
 
     let fifo = dir.join("fifo.py");
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
     let (code, _, _) = run_bin(env!("CARGO_BIN_EXE_py2rust"), &[fifo.to_str().unwrap()], "");
     assert_eq!(code, 1, "FIFO jako wejście ma być błędem, nie zawieszeniem");
     let _ = std::fs::remove_dir_all(&dir);

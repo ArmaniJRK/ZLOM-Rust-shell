@@ -72,7 +72,9 @@ fn unescape(s: &str) -> String {
                     let mut value: u32 = 0;
                     let mut digits = 0;
                     while let Some(d) = chars.peek().and_then(|c| c.to_digit(16)) {
-                        if digits >= 6 { break; }
+                        if digits >= 6 {
+                            break;
+                        }
                         chars.next();
                         value = value.saturating_mul(16).saturating_add(d);
                         digits += 1;
@@ -80,7 +82,9 @@ fn unescape(s: &str) -> String {
                     if digits > 0 && chars.peek() == Some(&'}') {
                         chars.next();
                         char::from_u32(value)
-                    } else { None }
+                    } else {
+                        None
+                    }
                 } else {
                     take_hex(&mut chars, 4).and_then(char::from_u32)
                 };
@@ -193,12 +197,19 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
 
     while i < chars.len() {
         if tokens.len() > MAX_TOKENS {
-            return Err(Error::at(line, &format!("too many tokens (limit {MAX_TOKENS})")));
+            return Err(Error::at(
+                line,
+                &format!("too many tokens (limit {MAX_TOKENS})"),
+            ));
         }
         let c = chars[i];
         let col = i - line_start;
         if c == '\n' {
-            tokens.push(Token { tok: Tok::Newline, line, col });
+            tokens.push(Token {
+                tok: Tok::Newline,
+                line,
+                col,
+            });
             i += 1;
             line += 1;
             line_start = i;
@@ -216,7 +227,11 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
                 text.push(chars[i]);
                 i += 1;
             }
-            tokens.push(Token { tok: Tok::Comment(text.trim().to_string()), line, col });
+            tokens.push(Token {
+                tok: Tok::Comment(text.trim().to_string()),
+                line,
+                col,
+            });
             continue;
         }
         if !hash_comment && c == '/' && chars.get(i + 1) == Some(&'/') {
@@ -226,7 +241,11 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
                 text.push(chars[i]);
                 i += 1;
             }
-            tokens.push(Token { tok: Tok::Comment(text.trim().to_string()), line, col });
+            tokens.push(Token {
+                tok: Tok::Comment(text.trim().to_string()),
+                line,
+                col,
+            });
             continue;
         }
         if !hash_comment && c == '/' && chars.get(i + 1) == Some(&'*') {
@@ -323,7 +342,11 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
                 }
                 other => other,
             };
-            tokens.push(Token { tok, line: start_line, col });
+            tokens.push(Token {
+                tok,
+                line: start_line,
+                col,
+            });
             continue;
         }
         if c.is_ascii_digit() {
@@ -336,7 +359,8 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
                         num.push(ch);
                     }
                     i += 1;
-                } else if ch == '.' && !seen_dot
+                } else if ch == '.'
+                    && !seen_dot
                     && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
                 {
                     seen_dot = true;
@@ -353,11 +377,17 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
             if num.len() > 128 {
                 return Err(Error::at(line, "number literal too long (limit 128)"));
             }
-            tokens.push(Token { tok: Tok::Number(num), line, col });
+            tokens.push(Token {
+                tok: Tok::Number(num),
+                line,
+                col,
+            });
             continue;
         }
         // Ruby @pole / @@zmienna-klasy, dekoratory Pythona @staticmethod
-        if c == '@' && matches!(chars.get(i + 1), Some(ch) if ch.is_ascii_alphabetic() || *ch == '_' || *ch == '@') {
+        if c == '@'
+            && matches!(chars.get(i + 1), Some(ch) if ch.is_ascii_alphabetic() || *ch == '_' || *ch == '@')
+        {
             let mut name = String::from("@");
             i += 1;
             if chars.get(i) == Some(&'@') {
@@ -368,7 +398,11 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
                 name.push(chars[i]);
                 i += 1;
             }
-            tokens.push(Token { tok: Tok::Ident(name), line, col });
+            tokens.push(Token {
+                tok: Tok::Ident(name),
+                line,
+                col,
+            });
             continue;
         }
         if c.is_ascii_alphabetic() || c == '_' || c == '$' && lang == Language::Ruby {
@@ -383,14 +417,18 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
             if name.len() > 256 {
                 return Err(Error::at(line, "identifier too long (limit 256)"));
             }
-            tokens.push(Token { tok: Tok::Ident(name), line, col });
+            tokens.push(Token {
+                tok: Tok::Ident(name),
+                line,
+                col,
+            });
             continue;
         }
         // symbole, najdłuższe najpierw
         let rest: String = chars[i..].iter().take(3).collect();
         let syms = [
-            "..=", "...", "**=", "//=", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=",
-            "/=", "%=", "++", "--", "->", "=>", "<<", ">>", "::", "**", "//", "..",
+            "..=", "...", "**=", "//=", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "+=",
+            "-=", "*=", "/=", "%=", "++", "--", "->", "=>", "<<", ">>", "::", "**", "//", "..",
         ];
         let mut matched: Option<&str> = None;
         for s in syms {
@@ -402,17 +440,29 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
             }
         }
         if let Some(s) = matched {
-            tokens.push(Token { tok: Tok::Sym(s.to_string()), line, col });
+            tokens.push(Token {
+                tok: Tok::Sym(s.to_string()),
+                line,
+                col,
+            });
             i += s.len();
             continue;
         }
         if "(){}[],:;.=<>+-*/%!&|?".contains(c) {
-            tokens.push(Token { tok: Tok::Sym(c.to_string()), line, col });
+            tokens.push(Token {
+                tok: Tok::Sym(c.to_string()),
+                line,
+                col,
+            });
             i += 1;
             continue;
         }
         return Err(Error::at(line, &format!("unexpected character '{c}'")));
     }
-    tokens.push(Token { tok: Tok::Eof, line, col: 0 });
+    tokens.push(Token {
+        tok: Tok::Eof,
+        line,
+        col: 0,
+    });
     Ok(tokens)
 }

@@ -1,4 +1,4 @@
-//! Testy programów język2język: wszystkie 42 kierunki przez bibliotekę
+//! Testy programów język2język: wszystkie 56 kierunków przez bibliotekę
 //! oraz CLI wybranych binarek (help, stdin, --version, kody wyjścia).
 
 use std::io::Write;
@@ -14,6 +14,7 @@ fn sample(lang: Language) -> &'static str {
         Language::C => "#include <stdio.h>\nint main() {\n    long long total = 40 + 2;\n    printf(\"%lld\\n\", total);\n    return 0;\n}\n",
         Language::Cpp => "#include <iostream>\nint main() {\n    long long total = 40 + 2;\n    std::cout << total << std::endl;\n    return 0;\n}\n",
         Language::Ruby => "total = 40 + 2\nputs total\n",
+        Language::Mould => "let total = [40 + 2];\nprint[total];\n",
     }
 }
 
@@ -26,11 +27,12 @@ fn print_marker(lang: Language) -> &'static str {
         Language::C => "printf(",
         Language::Cpp => "std::cout",
         Language::Ruby => "puts",
+        Language::Mould => "print[",
     }
 }
 
 #[test]
-fn all_42_pairs_translate() {
+fn all_56_pairs_translate() {
     let mut count = 0;
     for from in Language::all() {
         for to in Language::all() {
@@ -38,18 +40,21 @@ fn all_42_pairs_translate() {
                 continue;
             }
             count += 1;
-            let out = translate(sample(from), from, to)
-                .unwrap_or_else(|e| panic!("{from} -> {to}: {e}"));
+            let out =
+                translate(sample(from), from, to).unwrap_or_else(|e| panic!("{from} -> {to}: {e}"));
             assert!(!out.trim().is_empty(), "{from} -> {to}: pusty wynik");
             assert!(
                 out.contains(print_marker(to)),
                 "{from} -> {to}: brak {} w:\n{out}",
                 print_marker(to)
             );
-            assert!(out.contains("total"), "{from} -> {to}: brak zmiennej:\n{out}");
+            assert!(
+                out.contains("total"),
+                "{from} -> {to}: brak zmiennej:\n{out}"
+            );
         }
     }
-    assert_eq!(count, 42);
+    assert_eq!(count, 56);
 }
 
 fn run_bin(bin: &str, args: &[&str], stdin: &str) -> (i32, String, String) {
@@ -60,7 +65,12 @@ fn run_bin(bin: &str, args: &[&str], stdin: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("nie mogę uruchomić {bin}: {e}"));
-    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     (
         out.status.code().unwrap_or(-1),
@@ -73,13 +83,37 @@ fn run_bin(bin: &str, args: &[&str], stdin: &str) -> (i32, String, String) {
 fn cli_help_version_and_stdin() {
     // (binarka, wejście stdin, oczekiwany fragment wyjścia)
     let cases: [(&str, &str, &str); 7] = [
-        (env!("CARGO_BIN_EXE_py2rust"), "x = 1\nprint(x)\n", "println!"),
-        (env!("CARGO_BIN_EXE_rust2py"), "fn main() {\n    println!(\"{}\", 1);\n}\n", "print("),
-        (env!("CARGO_BIN_EXE_node2rust"), "console.log(1);\n", "println!"),
-        (env!("CARGO_BIN_EXE_rust2node"), "fn main() {\n    println!(\"{}\", 1);\n}\n", "console.log("),
-        (env!("CARGO_BIN_EXE_c2rust"), "#include <stdio.h>\nint main() {\n    printf(\"%lld\\n\", 1);\n    return 0;\n}\n", "println!"),
+        (
+            env!("CARGO_BIN_EXE_py2rust"),
+            "x = 1\nprint(x)\n",
+            "println!",
+        ),
+        (
+            env!("CARGO_BIN_EXE_rust2py"),
+            "fn main() {\n    println!(\"{}\", 1);\n}\n",
+            "print(",
+        ),
+        (
+            env!("CARGO_BIN_EXE_node2rust"),
+            "console.log(1);\n",
+            "println!",
+        ),
+        (
+            env!("CARGO_BIN_EXE_rust2node"),
+            "fn main() {\n    println!(\"{}\", 1);\n}\n",
+            "console.log(",
+        ),
+        (
+            env!("CARGO_BIN_EXE_c2rust"),
+            "#include <stdio.h>\nint main() {\n    printf(\"%lld\\n\", 1);\n    return 0;\n}\n",
+            "println!",
+        ),
         (env!("CARGO_BIN_EXE_ruby2rust"), "puts 1\n", "println!"),
-        (env!("CARGO_BIN_EXE_kotlin2rust"), "fun main() {\n    println(1)\n}\n", "println!"),
+        (
+            env!("CARGO_BIN_EXE_kotlin2rust"),
+            "fun main() {\n    println(1)\n}\n",
+            "println!",
+        ),
     ];
     for (bin, input, marker) in cases {
         let (code, stdout, _) = run_bin(bin, &["--help"], "");
@@ -90,7 +124,10 @@ fn cli_help_version_and_stdin() {
         assert!(stdout.contains("0.4.0"), "{bin} --version: {stdout}");
         let (code, stdout, stderr) = run_bin(bin, &[], input);
         assert_eq!(code, 0, "{bin} stdin: {stderr}");
-        assert!(stdout.contains(marker), "{bin} stdin: brak {marker} w:\n{stdout}");
+        assert!(
+            stdout.contains(marker),
+            "{bin} stdin: brak {marker} w:\n{stdout}"
+        );
     }
 }
 

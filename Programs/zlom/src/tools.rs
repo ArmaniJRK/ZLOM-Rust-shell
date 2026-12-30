@@ -116,7 +116,9 @@ fn tool_version(path: &Path) -> Option<String> {
 #[cfg(unix)]
 fn mode_of(path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o777)
 }
 #[cfg(not(unix))]
 fn mode_of(_path: &Path) -> Option<u32> {
@@ -239,8 +241,16 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
     // Konfiguracje
     for (label, rel, fix_hint) in [
         ("config zlom", ".zlom/config.rdza", "config init"),
-        ("config rdza", ".rdza/config.rdza", "rdza init / utwórz ~/.rdza/config.rdza"),
-        ("config swapsrv", ".swapsrv/config.rdza", "utwórz ~/.swapsrv/config.rdza"),
+        (
+            "config rdza",
+            ".rdza/config.rdza",
+            "rdza init / utwórz ~/.rdza/config.rdza",
+        ),
+        (
+            "config swapsrv",
+            ".swapsrv/config.rdza",
+            "utwórz ~/.swapsrv/config.rdza",
+        ),
         ("zlomrc", ".zlomrc", "opcjonalny plik startowy, chmod 600"),
     ] {
         let path = home_path.join(rel);
@@ -251,17 +261,23 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            &path,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                     }
-                    checks.push(check(label, Status::Ok, format!("{} (chmod 600 naprawione)", path.display()), ""));
+                    checks.push(check(
+                        label,
+                        Status::Ok,
+                        format!("{} (chmod 600 naprawione)", path.display()),
+                        "",
+                    ));
                 } else {
                     checks.push(check(
                         label,
                         Status::Warn,
-                        format!("{} zapisywalny dla grupy/innych ({mode:03o})", path.display()),
+                        format!(
+                            "{} zapisywalny dla grupy/innych ({mode:03o})",
+                            path.display()
+                        ),
                         "chmod 600 na pliku configu",
                     ));
                 }
@@ -269,15 +285,31 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
                 checks.push(check(label, Status::Ok, path.display().to_string(), ""));
             }
         } else {
-            checks.push(check(label, Status::Warn, format!("brak {}", path.display()), fix_hint));
+            checks.push(check(
+                label,
+                Status::Warn,
+                format!("brak {}", path.display()),
+                fix_hint,
+            ));
         }
     }
 
     // Katalogi robocze
-    for rel in [".zlom", ".zlom/plugins", ".zlom/mux", ".zlom/sessions", ".rdza"] {
+    for rel in [
+        ".zlom",
+        ".zlom/plugins",
+        ".zlom/mux",
+        ".zlom/sessions",
+        ".rdza",
+    ] {
         let path = home_path.join(rel);
         if path.is_dir() {
-            checks.push(check(&format!("katalog {rel}"), Status::Ok, path.display().to_string(), ""));
+            checks.push(check(
+                &format!("katalog {rel}"),
+                Status::Ok,
+                path.display().to_string(),
+                "",
+            ));
         } else if fix {
             let created = std::fs::create_dir_all(&path).is_ok();
             #[cfg(unix)]
@@ -288,7 +320,11 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
             checks.push(check(
                 &format!("katalog {rel}"),
                 if created { Status::Ok } else { Status::Fail },
-                if created { format!("utworzony {}", path.display()) } else { format!("nie można utworzyć {}", path.display()) },
+                if created {
+                    format!("utworzony {}", path.display())
+                } else {
+                    format!("nie można utworzyć {}", path.display())
+                },
                 "mkdir -p i chmod 700",
             ));
         } else {
@@ -307,7 +343,12 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     if path_var.is_empty() {
-        checks.push(check("PATH", Status::Fail, "pusty".into(), "export PATH=/usr/bin:/bin:$HOME/.local/bin"));
+        checks.push(check(
+            "PATH",
+            Status::Fail,
+            "pusty".into(),
+            "export PATH=/usr/bin:/bin:$HOME/.local/bin",
+        ));
     } else {
         let mut bad: Vec<String> = Vec::new();
         for dir in path_var.split(':') {
@@ -320,9 +361,19 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
             }
         }
         if bad.is_empty() {
-            checks.push(check("PATH", Status::Ok, format!("{} wpisów", path_var.split(':').count()), ""));
+            checks.push(check(
+                "PATH",
+                Status::Ok,
+                format!("{} wpisów", path_var.split(':').count()),
+                "",
+            ));
         } else {
-            checks.push(check("PATH", Status::Warn, bad.join(", "), "usuń puste/względne wpisy PATH"));
+            checks.push(check(
+                "PATH",
+                Status::Warn,
+                bad.join(", "),
+                "usuń puste/względne wpisy PATH",
+            ));
         }
     }
 
@@ -336,23 +387,48 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
     )
     .is_ok();
     match (proxy, tor_reachable) {
-        (Some(p), true) => checks.push(check("tor", Status::Ok, format!("ALL_PROXY={p}, SOCKS odpowiada"), "")),
+        (Some(p), true) => checks.push(check(
+            "tor",
+            Status::Ok,
+            format!("ALL_PROXY={p}, SOCKS odpowiada"),
+            "",
+        )),
         (Some(p), false) => checks.push(check(
             "tor",
             Status::Fail,
             format!("ALL_PROXY={p}, ale 127.0.0.1:9050 nie odpowiada"),
             "uruchom tor (pkg install tor; tor) albo tor off",
         )),
-        (None, true) => checks.push(check("tor", Status::Ok, "SOCKS 127.0.0.1:9050 odpowiada, proxy nieustawione (tor on włącza)".into(), "")),
-        (None, false) => checks.push(check("tor", Status::Warn, "brak SOCKS 127.0.0.1:9050".into(), "opcjonalnie: pkg install tor / Orbot")),
+        (None, true) => checks.push(check(
+            "tor",
+            Status::Ok,
+            "SOCKS 127.0.0.1:9050 odpowiada, proxy nieustawione (tor on włącza)".into(),
+            "",
+        )),
+        (None, false) => checks.push(check(
+            "tor",
+            Status::Warn,
+            "brak SOCKS 127.0.0.1:9050".into(),
+            "opcjonalnie: pkg install tor / Orbot",
+        )),
     }
 
     // HOME uprawnienia i dysk
     if let Some(mode) = mode_of(&home_path) {
         if mode & 0o022 != 0 {
-            checks.push(check("HOME uprawnienia", Status::Warn, format!("{home} zapisywalny dla grupy/innych ({mode:03o})"), "chmod 700 $HOME"));
+            checks.push(check(
+                "HOME uprawnienia",
+                Status::Warn,
+                format!("{home} zapisywalny dla grupy/innych ({mode:03o})"),
+                "chmod 700 $HOME",
+            ));
         } else {
-            checks.push(check("HOME uprawnienia", Status::Ok, format!("{home} ({mode:03o})"), ""));
+            checks.push(check(
+                "HOME uprawnienia",
+                Status::Ok,
+                format!("{home} ({mode:03o})"),
+                "",
+            ));
         }
     }
     match disk_free_kb(&home_path) {
@@ -368,17 +444,31 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
             checks.push(check(
                 "dysk",
                 status,
-                format!("wolne {:.1} GiB z {:.1} GiB ({used_pct:.0}% zajęte)", avail as f64 / 1048576.0, total as f64 / 1048576.0),
+                format!(
+                    "wolne {:.1} GiB z {:.1} GiB ({used_pct:.0}% zajęte)",
+                    avail as f64 / 1048576.0,
+                    total as f64 / 1048576.0
+                ),
                 "zwolnij miejsce (rdza cache-clean, cargo clean)",
             ));
         }
-        _ => checks.push(check("dysk", Status::Warn, "nie udało się odczytać df".into(), "sprawdź df -h")),
+        _ => checks.push(check(
+            "dysk",
+            Status::Warn,
+            "nie udało się odczytać df".into(),
+            "sprawdź df -h",
+        )),
     }
 
     checks
 }
 
-pub fn cmd_doctor(shell: Option<&Shell>, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn cmd_doctor(
+    shell: Option<&Shell>,
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let mut json = false;
     let mut fix = false;
     for arg in args {
@@ -411,7 +501,11 @@ pub fn cmd_doctor(shell: Option<&Shell>, args: &[String], out: &mut dyn Write, e
                 )
             })
             .collect();
-        let _ = writeln!(out, "{{\"checks\":[{}],\"fail\":{fails},\"warn\":{warns}}}", items.join(","));
+        let _ = writeln!(
+            out,
+            "{{\"checks\":[{}],\"fail\":{fails},\"warn\":{warns}}}",
+            items.join(",")
+        );
     } else {
         let _ = writeln!(out, "ZLOM Doctor — środowisko RDZA");
         for c in &checks {
@@ -420,7 +514,13 @@ pub fn cmd_doctor(shell: Option<&Shell>, args: &[String], out: &mut dyn Write, e
                 let _ = writeln!(out, "       naprawa: {}", c.fix);
             }
         }
-        let _ = writeln!(out, "podsumowanie: {} FAIL, {} WARN, {} OK", fails, warns, checks.len() - fails - warns);
+        let _ = writeln!(
+            out,
+            "podsumowanie: {} FAIL, {} WARN, {} OK",
+            fails,
+            warns,
+            checks.len() - fails - warns
+        );
     }
     if fails > 0 {
         1
@@ -464,7 +564,13 @@ fn snapshot(paths: &[PathBuf], recursive: bool) -> BTreeMap<PathBuf, FileStamp> 
                 }
             }
             Err(_) => {
-                map.insert(path.clone(), FileStamp { len: 0, modified: None });
+                map.insert(
+                    path.clone(),
+                    FileStamp {
+                        len: 0,
+                        modified: None,
+                    },
+                );
             }
         }
     }
@@ -501,9 +607,11 @@ mod inotify {
         fn inotify_init1(flags: i32) -> RawFd;
         fn inotify_add_watch(fd: RawFd, path: *const u8, mask: u32) -> i32;
         #[allow(improper_ctypes)]
-        fn read(fd: RawFd, buf: *mut u8, count: usize) -> isize;
+        #[link_name = "read"]
+        fn read_ffi(fd: RawFd, buf: *mut std::ffi::c_void, count: usize) -> isize;
         fn close(fd: RawFd) -> i32;
-        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        #[link_name = "poll"]
+        fn poll_ffi(fds: *mut std::ffi::c_void, nfds: u64, timeout: i32) -> i32;
     }
     #[repr(C)]
     struct PollFd {
@@ -566,10 +674,22 @@ mod inotify {
                 events: 1, // POLLIN
                 revents: 0,
             };
-            let ready = unsafe { poll(&mut pfd, 1, timeout_ms) };
+            let ready = unsafe {
+                poll_ffi(
+                    &mut pfd as *mut PollFd as *mut std::ffi::c_void,
+                    1,
+                    timeout_ms,
+                )
+            };
             if ready > 0 && pfd.revents & 1 != 0 {
                 let mut buf = [0u8; 8192];
-                let _ = unsafe { read(self.fd, buf.as_mut_ptr(), buf.len()) };
+                let _ = unsafe {
+                    read_ffi(
+                        self.fd,
+                        buf.as_mut_ptr() as *mut std::ffi::c_void,
+                        buf.len(),
+                    )
+                };
                 true
             } else {
                 false
@@ -617,7 +737,11 @@ pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) 
     let _ = writeln!(
         out,
         "watch ({backend}): {}",
-        opts.paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        opts.paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     let _ = out.flush();
     let mut current = snapshot(&opts.paths, opts.recursive);
@@ -664,11 +788,18 @@ pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) 
                 .arg(command)
                 .env(
                     "ZLOM_WATCH_PATH",
-                    changed.first().map(|p| p.display().to_string()).unwrap_or_default(),
+                    changed
+                        .first()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
                 )
                 .env(
                     "ZLOM_WATCH_PATHS",
-                    changed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":"),
+                    changed
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(":"),
                 )
                 .status();
             match status {
@@ -713,8 +844,12 @@ pub fn cmd_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
                 return 0;
             }
             "--exec" | "-e" => opts.command = take(&mut i),
-            "--interval" => opts.interval_ms = take(&mut i).and_then(|v| v.parse().ok()).unwrap_or(500),
-            "--debounce" => opts.debounce_ms = take(&mut i).and_then(|v| v.parse().ok()).unwrap_or(200),
+            "--interval" => {
+                opts.interval_ms = take(&mut i).and_then(|v| v.parse().ok()).unwrap_or(500)
+            }
+            "--debounce" => {
+                opts.debounce_ms = take(&mut i).and_then(|v| v.parse().ok()).unwrap_or(200)
+            }
             "-r" | "--recursive" => opts.recursive = true,
             "--polling" => opts.polling = true,
             "--max-events" => opts.max_events = take(&mut i).and_then(|v| v.parse().ok()),
@@ -757,9 +892,18 @@ pub struct SavedSession {
 
 fn sensitive_key(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    ["TOKEN", "PASSWORD", "SECRET", "KEY", "PASSWD", "CREDENTIAL", "PROXY", "AUTH"]
-        .iter()
-        .any(|needle| upper.contains(needle))
+    [
+        "TOKEN",
+        "PASSWORD",
+        "SECRET",
+        "KEY",
+        "PASSWD",
+        "CREDENTIAL",
+        "PROXY",
+        "AUTH",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
         || upper.starts_with("JARVIS_")
         || upper.starts_with("HATCH_")
 }
@@ -834,7 +978,10 @@ pub fn parse_session(text: &str) -> SavedSession {
         if let Some((key, value)) = line.split_once('=') {
             let key = key.trim().to_string();
             let raw = value.trim();
-            let raw = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(raw);
+            let raw = raw
+                .strip_prefix('"')
+                .and_then(|r| r.strip_suffix('"'))
+                .unwrap_or(raw);
             let value = unescape(raw);
             match block.as_str() {
                 "session" if key == "name" => session.name = value,
@@ -853,7 +1000,12 @@ pub fn parse_session(text: &str) -> SavedSession {
     session
 }
 
-pub fn cmd_session(shell: Option<&mut Shell>, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn cmd_session(
+    shell: Option<&mut Shell>,
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let dir = session_dir(shell.as_deref());
     let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
     match sub {
@@ -938,7 +1090,8 @@ pub fn cmd_session(shell: Option<&mut Shell>, args: &[String], out: &mut dyn Wri
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                     }
                     let _ = writeln!(out, "sesja {name} zapisana: {}", path.display());
                     if args.iter().any(|a| a == "--mux") {
@@ -970,21 +1123,37 @@ pub fn cmd_session(shell: Option<&mut Shell>, args: &[String], out: &mut dyn Wri
             let version = args.get(2).cloned().unwrap_or_else(|| "0.1.0".into());
             let path = dir.join(format!("{name}.rdza"));
             let a: Vec<String> = if sub == "publish" {
-                vec!["put".into(), path.to_string_lossy().into_owned(),
-                     "--name".into(), format!("session-{name}"),
-                     "--version".into(), version, "--kind".into(), "rdza-package".into()]
+                vec![
+                    "put".into(),
+                    path.to_string_lossy().into_owned(),
+                    "--name".into(),
+                    format!("session-{name}"),
+                    "--version".into(),
+                    version,
+                    "--kind".into(),
+                    "rdza-package".into(),
+                ]
             } else {
                 if let Err(e) = std::fs::create_dir_all(&dir) {
                     let _ = writeln!(err, "zlom: session: {e}");
                     return 1;
                 }
-                vec!["get".into(), format!("session-{name}"), version,
-                     "--kind".into(), "rdza-package".into(),
-                     "-o".into(), path.to_string_lossy().into_owned()]
+                vec![
+                    "get".into(),
+                    format!("session-{name}"),
+                    version,
+                    "--kind".into(),
+                    "rdza-package".into(),
+                    "-o".into(),
+                    path.to_string_lossy().into_owned(),
+                ]
             };
             match std::process::Command::new("swapsrv").args(&a).status() {
                 Ok(st) => st.code().unwrap_or(1),
-                Err(e) => { let _ = writeln!(err, "zlom: session: swapsrv: {e}"); 1 }
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: session: swapsrv: {e}");
+                    1
+                }
             }
         }
         "show" | "restore" => {
@@ -1079,7 +1248,10 @@ pub fn cmd_session(shell: Option<&mut Shell>, args: &[String], out: &mut dyn Wri
             }
         }
         other => {
-            let _ = writeln!(err, "zlom: session: nieznana akcja {other} (list|save|restore|show|delete|mux)");
+            let _ = writeln!(
+                err,
+                "zlom: session: nieznana akcja {other} (list|save|restore|show|delete|mux)"
+            );
             2
         }
     }
@@ -1127,7 +1299,9 @@ pub fn parse_cpu_times(stat: &str) -> Option<(u64, u64, usize)> {
     let mut cores = 0usize;
     for line in stat.lines() {
         if line.starts_with("cpu ") {
-            let fields: Vec<u64> = line[4..]
+            let fields: Vec<u64> = line
+                .strip_prefix("cpu ")
+                .unwrap_or("")
                 .split_whitespace()
                 .filter_map(|f| f.parse().ok())
                 .collect();
@@ -1197,7 +1371,11 @@ pub fn parse_proc_stat(text: &str) -> Option<(u32, String, u64, u64)> {
     let utime: u64 = rest.get(11)?.parse().ok()?;
     let stime: u64 = rest.get(12)?.parse().ok()?;
     let rss_pages: i64 = rest.get(21).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let rss_kb = if rss_pages > 0 { rss_pages as u64 * 4 } else { 0 };
+    let rss_kb = if rss_pages > 0 {
+        rss_pages as u64 * 4
+    } else {
+        0
+    };
     Some((pid, name, utime + stime, rss_kb))
 }
 
@@ -1405,7 +1583,7 @@ pub fn cmd_sysmon(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     loop {
         let snap = sys_snapshot(200);
         if top && !json {
-            let _ = write!(out, "\x1b[2J\x1b[HZLOM Sysmon (Ctrl-C kończy)\n");
+            let _ = writeln!(out, "\x1b[2J\x1b[HZLOM Sysmon (Ctrl-C kończy)");
         }
         if json {
             let _ = writeln!(out, "{}", snapshot_json(&snap));
@@ -1459,7 +1637,8 @@ mod tests {
 
     #[test]
     fn proc_stat_parse() {
-        let line = "123 (zlom (test)) S 1 123 123 0 -1 0 0 0 0 0 30 10 0 0 20 0 1 0 100 1000000 250";
+        let line =
+            "123 (zlom (test)) S 1 123 123 0 -1 0 0 0 0 0 30 10 0 0 20 0 1 0 100 1000000 250";
         let (pid, name, ticks, rss) = parse_proc_stat(line).unwrap();
         assert_eq!(pid, 123);
         assert_eq!(name, "zlom (test)");
@@ -1490,9 +1669,9 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join("a.txt");
         std::fs::write(&file, "jeden").unwrap();
-        let before = snapshot(&[dir.clone()], true);
+        let before = snapshot(std::slice::from_ref(&dir), true);
         std::fs::write(&file, "jeden dwa trzy").unwrap();
-        let after = snapshot(&[dir.clone()], true);
+        let after = snapshot(std::slice::from_ref(&dir), true);
         let changed = diff_snapshots(&before, &after);
         assert!(changed.contains(&file));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1502,7 +1681,9 @@ mod tests {
     fn doctor_json_and_checks() {
         let checks = doctor_checks(None, false);
         assert!(checks.iter().any(|c| c.name == "platforma"));
-        assert!(checks.iter().any(|c| c.name == "program zlom" && c.status == Status::Ok));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "program zlom" && c.status == Status::Ok));
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
         let _ = cmd_doctor(None, &["--json".into()], &mut out, &mut err);
