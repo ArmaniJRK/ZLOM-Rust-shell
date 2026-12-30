@@ -20,7 +20,7 @@ cleanup uses `make clean`. Implemented.
 project-dependent.
 - **Gradle / Kotlin** — detects Gradle files and wrapper;
 runs `gradle build`. Implemented.
-- **OdRdza** — executes the `OdRdza.rdza` recipe and its explicit
+- **COLA** — executes the `Cola.rdza` recipe and its explicit
 steps. Implemented as a backend.
 
 The backend can be selected in rdza.rdza (build block, system key) or with --system.

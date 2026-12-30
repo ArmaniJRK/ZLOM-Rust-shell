@@ -18,10 +18,10 @@ experimental and target features are distinguished below.
 versions, dependencies, installation, cache and synchronization.
 - **RDZA** — the current CLI program and orchestration layer.
 The current executable is named `rdza`.
-- **OdRdza** — a configurable backend for building, testing and packaging
+- **COLA** — a configurable backend for building, testing and packaging
 projects. It is not the package manager or a language translator.
 - **ZŁOM** — an independent Rust system-shell project. Its current
-prototype lives under `zlom/` and is independent of RDZA/OdRdza.
+prototype lives under `zlom/` and is independent of RDZA/COLA.
 
 The repository is named RDZA-manager, while Cargo currently defines the
 package and binary as rdza, version 0.5.0, Rust Edition 2021 and minimum Rust
@@ -110,31 +110,51 @@ remove; R — refresh; q — quit.
 
 .rdza profiles define reusable package sets installed together.
 
-## Build backends and OdRdza
+## Build backends and COLA
 
 The shared rdza build command detects a backend or lets the user select one
 with --system. Integrated build paths include Cargo, CMake, Make, npm, Python,
-Gradle/Kotlin and OdRdza. Availability depends on host tools and project
+Gradle/Kotlin and COLA. Availability depends on host tools and project
 configuration.
 
-OdRdza is a configurable project-lifecycle backend described by OdRdza.rdza.
+COLA is a configurable project-lifecycle backend described by Cola.rdza.
 Its actions are:
 
-    rdza odrdza deps
-    rdza odrdza configure
-    rdza odrdza build
-    rdza odrdza test
-    rdza odrdza check
-    rdza odrdza install
-    rdza odrdza package
-    rdza odrdza clean
-    rdza odrdza rebuild
+    cola deps
+    cola configure
+    cola build
+    cola test
+    cola check
+    cola install
+    cola package
+    cola clean
+    cola rebuild
+
+COLA also stands in for cargo and make. Cargo commands (build
+--release, check, test, run, add, remove, update, search, publish
+--yes, init, new, fmt, clippy, doc, bench, tree, metadata,
+login/logout, help <COMMAND>) delegate to real cargo with identical
+arguments and exit code. Make commands: bare cola is the default
+target, cola <TARGET>, -j N, -C DIR, -f FILE, VAR=value. APK in
+Rust: cola apk build|check|install|run or cola build --apk.
+Priority: cargo flags to cargo; without flags Cola.rdza before
+Cargo.toml, Cargo.toml before Makefile. In place of cargo: alias
+cargo=cola or the scripts/cargo wrapper (cola --install-alias).
+COLA delegates to cargo/make; it does not reimplement their
+internals. Details: docs/cola.md.
 
 The descriptor declares tools/libraries and step programs, arguments, working
 directories and environment. Programs are launched directly, without a shell;
-the working directory must remain inside the project. OdRdza does not install
-host system packages. OdRdza.rdza is an executable recipe, not a sandbox — run
+the working directory must remain inside the project. COLA does not install
+host system packages. Cola.rdza is an executable recipe, not a sandbox — run
 trusted descriptors only.
+
+Your own backend: `rdza backend list|detect|run <build|test|install|clean>`,
+`rdza backend new <name>` scaffolds a new backend (COLA descriptor,
+Rust module stub, README, scripts). The `script` backend builds a
+project from `build.sh`/`test.sh`/`install.sh`/`clean.sh`. Module
+template: `src/backend_template.rs`, example:
+`examples/backend-przyklad/`, docs: `docs/backend.en.md`.
 
 ## Language translation and interoperability
 
@@ -241,7 +261,7 @@ code is an early prototype containing a command parser and
 sender/receiver/protocol/security components. It is not yet a complete system
 shell or a finished secure IPC channel.
 
-ZŁOM is not a RDZA or OdRdza submodule. A shared data and command channel
+ZŁOM is not a RDZA or COLA submodule. A shared data and command channel
 (working name /swap) remains a separate future component; its protocol and
 security boundaries must be specified before implementation.
 
@@ -263,14 +283,15 @@ index signatures, reverse-dependency checks, installation rollback and age
 file encryption. This does not mean all inputs and scripts are sandboxed.
 
 Limitations: no publisher signature for every archive; direct Git installs do
-not yet provide full commit pinning and signature verification; OdRdza recipes
+not yet provide full commit pinning and signature verification; COLA recipes
 and audit configurations launch programs with the user's permissions; Tor
 covers RDZA HTTP(S) requests, not external Git. Never store keys, passphrases
 or secrets in the repository.
 
 ## Documentation
 
-- docs/odrdza.md — OdRdza backend.
+- docs/cola.md — COLA backend.
+- docs/backend.en.md — writing your own build backend, template and example.
 - docs/rdza-build.md — shared build interface.
 - docs/rdza-crypto.md — file encryption.
 - docs/rdza-audit.md — tool audit.
@@ -414,3 +435,32 @@ discovery/consent protocol design), delta updates (needs server
 support), reproducible builds (needs build-environment pinning),
 IoT catalog code directly (Python, wrong domain), ArmaniOS getit
 (concept only, no Rust code).
+
+## COLA — one backend, standalone program
+
+The build backend is named COLA (works like the former OdRdza, but it
+is one backend named cola; the legacy `OdRdza.rdza` descriptor is read
+only for configuration compatibility). Descriptor: `Cola.rdza`.
+
+    cola build|test|install|clean|deps|configure|check|package|rebuild [--dir DIR]
+    cola build
+    cola apk build|check|install   # APK via cargo-apk, see examples/cola-apk
+    cola chimera                   # Chimera CI pipeline from the chimera block
+    cola maltego export [-o FILE]  # Maltego entities/transforms of the package graph
+
+The `cola` program: Rust binary `src/bin/cola.rs` or the `scripts/cola`
+wrapper. Foreign entrypoints auto-translate to Rust before building.
+Rust core, Tor/HTTPS transport as in RDZA.
+
+## Autopsy
+
+File/package analysis: `rdza autopsy analyze <file|dir> [--json]`,
+`rdza autopsy timeline <dir>`, `rdza autopsy hash <file>`. Magic-byte
+type, SHA-256, entropy, strings, ELF/PE headers, tar/zip/deb
+listing, hash duplicates. Details: [docs/autopsy.md](docs/autopsy.md).
+
+## Meth
+
+ELF/PE/APK metadata analysis: `rdza meth analyze <file> [--json]`,
+sections with entropy, strings, imports. Details:
+[docs/meth.md](docs/meth.md).

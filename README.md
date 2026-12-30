@@ -46,7 +46,7 @@ Kod mieszka w katalogu `Programs/zlom/`.
 
 ## Programs/rdza — menedżer pakietów RDZA
 
-W `Programs/rdza/` mieszka RDZA 0.6.0, menedżer pakietów
+W `Programs/rdza/` mieszka RDZA 0.7.0, menedżer pakietów
 w całości w Rust (binarka `rdza`). Korzysta automatycznie
 z Translations: pakiet aplikacji w Pythonie, Kotlinie, Node.js,
 C, C++ albo Ruby przy instalacji jest sam tłumaczony na Rust,
@@ -304,3 +304,47 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 ## Licencja
 
 MIT, patrz `LICENSE`.
+
+## COLA — jeden backend, zwykły program
+
+Backend budowania nazywa się COLA (działa jak dawna OdRdza, ale to
+jeden backend o nazwie cola; legacy deskryptor `OdRdza.rdza` jest
+czytany tylko jako zgodność konfiguracji). Deskryptor: `Cola.rdza`.
+
+    cola build|test|install|clean|deps|configure|check|package|rebuild [--dir KATALOG]
+    cola build
+    cola apk build|check|install|run   # APK przez cargo-apk, przykład examples/cola-apk
+    cola build --apk                   # skrót APK
+    cola chimera                   # Chimera CI: pipeline z bloku chimera w Cola.rdza
+    cola maltego export [-o PLIK]  # encje i transformy Maltego grafu pakietów
+
+COLA stoi w miejscu cargo i make: komendy cargo (build --release,
+check, test, run, add, remove, update, search, publish --yes, init,
+new, fmt, clippy, doc, bench, tree, metadata, login/logout, help
+<KOMENDA>) deleguje do prawdziwego cargo z tymi samymi argumentami
+i kodem wyjścia; komendy make (cola bez argumentów = cel domyślny,
+cola <CEL>, -j N, -C KATALOG, -f PLIK, VAR=wartość) obsługuje przez
+make albo deskryptor Cola.rdza. Priorytet: flagi cargo idą do cargo,
+bez flag Cola.rdza wygrywa z Cargo.toml, a Cargo.toml z Makefile.
+Postawienie w miejscu cargo: alias cargo=cola albo wrapper
+Programs/rdza/scripts/cargo w PATH (cola --install-alias). COLA nie
+reimplementuje wnętrzności cargo/rustc — deleguje do nich.
+
+Program `cola`: binarka Rust `src/bin/cola.rs` (cargo build --release
+daje target/release/cola) albo wrapper `scripts/cola` do ~/.local/bin.
+Obcy entrypoint (main.py, main.rb, ...) tłumaczy się automatycznie
+na Rust przed buildem. Rdzeń Rust, transport Tor/HTTPS jak w RDZA.
+
+## SWAPSRV — serwer modułów
+
+W `Programs/swapsrv/` mieszka SWAPSRV 0.1.0, dwukierunkowy serwer
+modułów/bibliotek w Rust (deskryptor `Programs/SWAPSRV.arm21`).
+Drugi program pobiera moduł albo publikuje własny przez port
+127.0.0.1:7421: `swapsrv list|info|get|put`, publikacja z tokenem
+i zgodą w configu, weryfikacja SHA-256, brak cichego nadpisywania
+(409/--force), audit log. Builtin `swapsrv` w ZLOM-ie, rejestr
+dla RDZA (`rdza repo add swapsrv http://127.0.0.1:7421`), akcje
+publish/fetch dla COLA, `swapsrv get --translate` tłumaczy obcy
+moduł na Rust. Pliki po wyjściu z rdza albo cola domyślnie dostają
+rozszerzenie `.rdza` (opt-out `--keep-extension` /
+`RDZA_KEEP_EXTENSION=1`). Szczegóły: `Programs/swapsrv/README.md`.

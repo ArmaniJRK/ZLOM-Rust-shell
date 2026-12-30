@@ -16,10 +16,10 @@ poniżej rozdzielono funkcje zaimplementowane, eksperymentalne i docelowe.
 - **RDZA** — menedżer pakietów i program CLI: metadane, indeksy,
 wersje, zależności, instalacja, cache i synchronizacja.
 Binarium nazywa się `rdza`.
-- **OdRdza** — konfigurowalny backend budowania, testowania
+- **COLA** — konfigurowalny backend budowania, testowania
 i pakowania projektów. Nie jest menedżerem pakietów ani translatorem.
 - **ZŁOM** — niezależny projekt powłoki systemowej w Rust.
-Obecnie prototyp w katalogu `zlom/`, niezależny od RDZA/OdRdza.
+Obecnie prototyp w katalogu `zlom/`, niezależny od RDZA/COLA.
 
 Repozytorium nazywa się RDZA-manager, ale Cargo definiuje pakiet i binarium
 jako rdza, wersję 0.5.0, Rust Edition 2021 i minimalny Rust 1.85. Nazwa
@@ -105,31 +105,51 @@ i — instalacja; d — usuwanie; R — odświeżenie; q — wyjście.
 Profile .rdza definiują zestawy pakietów instalowane wspólnie. Przykład
 znajduje się w dokumentacji i konfiguracjach projektu.
 
-## Backendy budowania i OdRdza
+## Backendy budowania i COLA
 
 Wspólne polecenie rdza build wykrywa backend lub pozwala wskazać go przez
 --system. Obsługiwane ścieżki integracji obejmują Cargo, CMake, Make, npm,
-Python, Gradle/Kotlin i OdRdza. Dostępność zależy od narzędzi i konfiguracji
+Python, Gradle/Kotlin i COLA. Dostępność zależy od narzędzi i konfiguracji
 hosta.
 
-OdRdza jest konfigurowalnym backendem cyklu życia projektu opisanym w pliku
-OdRdza.rdza. Akcje:
+COLA jest konfigurowalnym backendem cyklu życia projektu opisanym w pliku
+Cola.rdza. Akcje:
 
-    rdza odrdza deps
-    rdza odrdza configure
-    rdza odrdza build
-    rdza odrdza test
-    rdza odrdza check
-    rdza odrdza install
-    rdza odrdza package
-    rdza odrdza clean
-    rdza odrdza rebuild
+    cola deps
+    cola configure
+    cola build
+    cola test
+    cola check
+    cola install
+    cola package
+    cola clean
+    cola rebuild
+
+COLA stoi też w miejscu cargo i make. Komendy cargo (build --release,
+check, test, run, add, remove, update, search, publish --yes, init,
+new, fmt, clippy, doc, bench, tree, metadata, login/logout,
+help <KOMENDA>) deleguje do prawdziwego cargo z tymi samymi
+argumentami i kodem wyjścia. Komendy make: cola bez argumentów to cel
+domyślny, cola <CEL>, -j N, -C KATALOG, -f PLIK, VAR=wartość.
+APK w Rust: cola apk build|check|install|run albo cola build --apk.
+Priorytet: flagi cargo do cargo; bez flag Cola.rdza przed Cargo.toml,
+Cargo.toml przed Makefile. W miejscu cargo: alias cargo=cola albo
+wrapper scripts/cargo (cola --install-alias). COLA deleguje do
+cargo/make, nie reimplementuje ich wnętrzności. Szczegóły:
+docs/cola.pl.md.
 
 Recepta określa wymagane narzędzia/biblioteki oraz programy, argumenty,
 katalog roboczy i środowisko kroków. Programy są uruchamiane bez pośrednictwa
-powłoki; katalog roboczy musi pozostać w projekcie. OdRdza nie instaluje
-pakietów systemowych. Plik OdRdza.rdza jest wykonywalną receptą, a nie
+powłoki; katalog roboczy musi pozostać w projekcie. COLA nie instaluje
+pakietów systemowych. Plik Cola.rdza jest wykonywalną receptą, a nie
 sandboxem — uruchamiaj wyłącznie zaufane definicje.
+
+Własny backend: `rdza backend list|detect|run <build|test|install|clean>`,
+szkielet nowego backendu generuje `rdza backend new <nazwa>` (deskryptor
+COLA, stub modułu Rust, README, skrypty). Backend `script` buduje
+projekt z `build.sh`/`test.sh`/`install.sh`/`clean.sh`. Szablon modułu:
+`src/backend_template.rs`, przykład: `examples/backend-przyklad/`,
+dokumentacja: `docs/backend.md`.
 
 ## Translacja i interoperacyjność
 
@@ -235,7 +255,7 @@ Rust. Obecny kod jest wczesnym prototypem parsera poleceń oraz elementów
 sender/receiver/protocol/security. Nie jest jeszcze kompletną powłoką
 systemową ani gotowym, bezpiecznym kanałem IPC.
 
-ZŁOM nie jest podmodułem RDZA ani OdRdza. Wspólny kanał wymiany danych i
+ZŁOM nie jest podmodułem RDZA ani COLA. Wspólny kanał wymiany danych i
 poleceń (roboczo /swap) pozostaje osobnym przyszłym elementem; jego protokół i
 granice bezpieczeństwa trzeba ustalić przed implementacją.
 
@@ -258,13 +278,14 @@ szyfrowanie age. Nie oznacza to sandboxowania wszystkich wejść i skryptów.
 
 Ograniczenia: brak podpisów wydawcy dla każdego archiwum; bezpośrednie
 instalacje Git nie mają pełnego pinningu commita i weryfikacji podpisu;
-recepty OdRdza i konfiguracje audytu uruchamiają programy z uprawnieniami
+recepty COLA i konfiguracje audytu uruchamiają programy z uprawnieniami
 użytkownika; Tor obejmuje żądania HTTP(S) RDZA, nie zewnętrzny Git. Nie
 przechowuj kluczy, haseł ani sekretów w repozytorium.
 
 ## Dokumentacja
 
-- docs/odrdza.md — backend OdRdza.
+- docs/cola.md — backend COLA.
+- docs/backend.md — własne backendy budowania, szablon i przykład.
 - docs/rdza-build.md — wspólny interfejs budowania.
 - docs/rdza-crypto.md — szyfrowanie plików.
 - docs/rdza-audit.md — audyt narzędzi.
@@ -423,3 +444,34 @@ projektu protokołu discovery/zgody), delta updates (wymaga wsparcia
 po stronie serwera), reproducible builds (wymaga przypięcia środowiska
 budowania), kod IoT wprost (Python, zła domena), ArmaniOS getit
 (tylko koncepcja, brak kodu Rusta).
+
+## COLA — jeden backend, zwykły program
+
+Backend budowania nazywa się COLA (działa jak dawna OdRdza, ale to
+jeden backend o nazwie cola; legacy deskryptor `OdRdza.rdza` jest
+czytany tylko jako zgodność konfiguracji). Deskryptor: `Cola.rdza`.
+
+    cola build|test|install|clean|deps|configure|check|package|rebuild [--dir KATALOG]
+    cola build
+    cola apk build|check|install   # APK przez cargo-apk, przykład examples/cola-apk
+    cola chimera                   # Chimera CI: pipeline z bloku chimera w Cola.rdza
+    cola maltego export [-o PLIK]  # encje i transformy Maltego grafu pakietów
+
+Program `cola`: binarka Rust `src/bin/cola.rs` (cargo build --release
+daje target/release/cola) albo wrapper `scripts/cola` do ~/.local/bin.
+Obcy entrypoint (main.py, main.rb, ...) tłumaczy się automatycznie
+na Rust przed buildem. Rdzeń Rust, transport Tor/HTTPS jak w RDZA.
+
+## Autopsy
+
+Analiza plików i pakietów: `rdza autopsy analyze <plik|katalog>
+[--json]`, `rdza autopsy timeline <katalog>`, `rdza autopsy hash
+<plik>`. Typ po magic bytes, SHA-256, entropia, stringi, nagłówki
+ELF/PE, zawartość tar/zip/deb, duplikaty po hashu. Szczegóły:
+[docs/autopsy.md](docs/autopsy.md).
+
+## Meth
+
+Analiza metadata ELF/PE/APK: `rdza meth analyze <plik> [--json]`,
+sekcje z entropią, stringi, importy. Szczegóły:
+[docs/meth.md](docs/meth.md).

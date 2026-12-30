@@ -2,7 +2,7 @@
 
 ## Rust-first product architecture
 
-Rust is the primary implementation and systems language across RDZA, RDZA and OdRdza. The other language ports are interoperability and migration paths; they do not make the implementation languages equal peers and must not displace Rust as the default.
+Rust is the primary implementation and systems language across RDZA, RDZA and COLA. The other language ports are interoperability and migration paths; they do not make the implementation languages equal peers and must not displace Rust as the default.
 
 - Core package-manager logic, orchestration, build tooling, security-sensitive components and native application logic should be implemented in Rust by default.
 - Kotlin is an Android interoperability/competition target: the goal is to let developers build Android application logic in Rust and reuse Rust libraries, rather than requiring Kotlin as the primary application language.
@@ -11,7 +11,7 @@ Rust is the primary implementation and systems language across RDZA, RDZA and Od
 
 ## Android APK build direction
 
-RDZA/OdRdza should provide a reproducible Rust-first Android APK pipeline. Rust compiles the application code for Android targets; RDZA resolves and locks Rust crates and toolchains; OdRdza orchestrates the declared build and packaging steps. The Android SDK/NDK and packaging/signing tools remain required platform toolchains rather than being replaced by Rust.
+RDZA/COLA should provide a reproducible Rust-first Android APK pipeline. Rust compiles the application code for Android targets; RDZA resolves and locks Rust crates and toolchains; COLA orchestrates the declared build and packaging steps. The Android SDK/NDK and packaging/signing tools remain required platform toolchains rather than being replaced by Rust.
 
 The intended pipeline is:
 1. Validate the Android application manifest, package ID, version, resources and requested ABIs.
@@ -27,7 +27,7 @@ Kotlin/Java may remain as a thin Android framework bridge where platform APIs or
 
 - **RDZA**: user-facing orchestration, route selection, diagnostics, dependency resolution, provenance and cache management.
 - **RDZA**: package metadata, version constraints, runtime/toolchain packages, lockfiles and reproducible installation of adapter dependencies.
-- **OdRdza**: build/test/package execution for adapter toolchains and translated projects. It remains a build backend, not a language translator.
+- **COLA**: build/test/package execution for adapter toolchains and translated projects. It remains a build backend, not a language translator.
 
 ## Supported language family
 
@@ -49,7 +49,7 @@ A route must declare a versioned feature profile. It must preserve integer overf
 
 ## Third-party library policy
 
-Use this priority order: (1) native binding to the original library; (2) official language binding; (3) stable C ABI/FFI; (4) WebAssembly/WASI; (5) isolated RPC/process adapter; (6) source-level port when legally and technically viable. Keep original version, license, checksums, upstream URL, ABI and transitive dependencies in the package metadata. RDZA locks exact versions. OdRdza builds adapters in declared, reproducible steps.
+Use this priority order: (1) native binding to the original library; (2) official language binding; (3) stable C ABI/FFI; (4) WebAssembly/WASI; (5) isolated RPC/process adapter; (6) source-level port when legally and technically viable. Keep original version, license, checksums, upstream URL, ABI and transitive dependencies in the package metadata. RDZA locks exact versions. COLA builds adapters in declared, reproducible steps.
 
 ## Route lifecycle and acceptance
 
@@ -57,4 +57,4 @@ A route is not supported until it has: a parser/frontend, typed IR mapping, targ
 
 ## Security
 
-Do not execute translated code during inspection. Build/test execution must use declared OdRdza steps and an isolated build directory. Do not fetch arbitrary dependencies without RDZA resolution and integrity checks. Preserve signing and checksum verification. Treat source comments, manifests and generated code as untrusted input.
+Do not execute translated code during inspection. Build/test execution must use declared COLA steps and an isolated build directory. Do not fetch arbitrary dependencies without RDZA resolution and integrity checks. Preserve signing and checksum verification. Treat source comments, manifests and generated code as untrusted input.

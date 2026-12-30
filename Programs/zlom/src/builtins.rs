@@ -51,6 +51,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("test", "test wyrażenie / [ wyrażenie ] — -e -f -d -z -n = != -eq -lt ! -a -o"),
     ("time", "time komenda — zmierz czas wykonania (real)"),
     ("translate", "translate [--from J] [--to J] [-o plik] [plik] / translate --run plik.py [args] — tłumacz kodu (translate --help)"),
+    ("swapsrv", "swapsrv [argumenty] — serwer modułów SWAPSRV z PATH albo bundlowany Programs/swapsrv; SWAPSRV_URL/SWAPSRV_TOKEN"),
     ("tor", "tor on|off|status [host:port] — transport Tor dla komend potomnych (ALL_PROXY=socks5h://127.0.0.1:9050, RDZA_TOR=1)"),
     ("tui", "tui — pełnoekranowy przeglądacz: historia / pliki / zadania (Tab, /, Enter, q)"),
     ("trap", "trap ['komenda' EXIT|INT] / trap - EXIT|INT / trap — obsługa wyjścia i Ctrl-C"),
@@ -194,6 +195,7 @@ pub fn run(
         "translate" => crate::translate_cmd::cmd_translate(shell, args, out, err),
         "rdza" => cmd_rdza(shell, args, err),
         "tor" => cmd_tor(shell, args, out, err),
+        "swapsrv" => cmd_swapsrv(shell, args, err),
         "trap" => cmd_trap(shell, args, out, err),
         _ => return None,
     };
@@ -327,6 +329,67 @@ fn bundled_rdza() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn bundled_swapsrv() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..6 {
+        for candidate in [
+            dir.join("Programs/swapsrv/target/release/swapsrv"),
+            dir.join("swapsrv/target/release/swapsrv"),
+            dir.join("../swapsrv/target/release/swapsrv"),
+        ] {
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// `swapsrv ...`: passthrough do binarki swapsrv (PATH albo bundlowana
+/// Programs/swapsrv). SWAPSRV_URL/SWAPSRV_TOKEN idą w środowisku dziecka;
+/// `tor on` ustawia proxy dla połączeń przez Tora.
+fn cmd_swapsrv(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    match find_in_path(shell, "swapsrv").or_else(bundled_swapsrv) {
+        Some(path) => {
+            let mut command = std::process::Command::new(&path);
+            command.args(args);
+            command.env_clear();
+            for (key, value) in shell.child_env() {
+                command.env(key, value);
+            }
+            if std::env::var_os("SWAPSRV_URL").is_none() {
+                command.env("SWAPSRV_URL", "http://127.0.0.1:7421");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    command.pre_exec(|| {
+                        crate::sys::reset_child_signals();
+                        Ok(())
+                    });
+                }
+            }
+            match command.status() {
+                Ok(status) => crate::exec::exit_status_code(&status),
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: swapsrv: {}: {e}", path.display());
+                    126
+                }
+            }
+        }
+        None => {
+            let _ = writeln!(err, "zlom: swapsrv: nie znaleziono `swapsrv` w PATH ani bundlowanej Programs/swapsrv/target/release/swapsrv");
+            let _ = writeln!(err, "  zbuduj: cd Programs/swapsrv && cargo build --release");
+            127
+        }
+    }
 }
 
 fn cmd_rdza(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {

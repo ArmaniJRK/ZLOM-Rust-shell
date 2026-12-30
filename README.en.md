@@ -10,7 +10,7 @@ offline anywhere cargo runs (Linux, Termux).
 
 ## Programs/rdza — RDZA package manager
 
-`Programs/rdza/` holds RDZA 0.6.0, a package manager written
+`Programs/rdza/` holds RDZA 0.7.0, a package manager written
 entirely in Rust (binary `rdza`). It uses Translations
 automatically: an application package in Python, Kotlin, Node.js,
 C, C++ or Ruby is translated to Rust on install, compiled with
@@ -288,3 +288,46 @@ expansion — not the insides of scripts or other programs.
 ## License
 
 MIT, see `LICENSE`.
+
+## COLA — one backend, standalone program
+
+The build backend is named COLA (works like the former OdRdza, but it
+is one backend named cola; the legacy `OdRdza.rdza` descriptor is read
+only for configuration compatibility). Descriptor: `Cola.rdza`.
+
+    cola build|test|install|clean|deps|configure|check|package|rebuild [--dir DIR]
+    cola build
+    cola apk build|check|install|run   # APK via cargo-apk, see examples/cola-apk
+    cola build --apk                   # APK shortcut
+    cola chimera                   # Chimera CI pipeline from the chimera block
+    cola maltego export [-o FILE]  # Maltego entities/transforms of the package graph
+
+COLA stands in for cargo and make: cargo commands (build --release,
+check, test, run, add, remove, update, search, publish --yes, init,
+new, fmt, clippy, doc, bench, tree, metadata, login/logout, help
+<COMMAND>) delegate to real cargo with identical arguments and exit
+code; make commands (bare cola = default target, cola <TARGET>, -j N,
+-C DIR, -f FILE, VAR=value) run via make or the Cola.rdza descriptor.
+Priority: cargo flags go to cargo; without flags Cola.rdza wins over
+Cargo.toml, Cargo.toml over Makefile. Put it in place of cargo with
+alias cargo=cola or the Programs/rdza/scripts/cargo wrapper in PATH
+(cola --install-alias). COLA does not reimplement cargo/rustc
+internals — it delegates to them.
+
+The `cola` program: Rust binary `src/bin/cola.rs` or the `scripts/cola`
+wrapper. Foreign entrypoints auto-translate to Rust before building.
+Rust core, Tor/HTTPS transport as in RDZA.
+
+## SWAPSRV — module server
+
+`Programs/swapsrv/` holds SWAPSRV 0.1.0, a bidirectional
+module/library server in Rust (descriptor `Programs/SWAPSRV.arm21`).
+Another program fetches a module or publishes its own over
+127.0.0.1:7421: `swapsrv list|info|get|put`, publishing with token
+and config consent, SHA-256 verification, no silent overwrite
+(409/--force), audit log. `swapsrv` builtin in ZLOM, registry for
+RDZA, publish/fetch actions for COLA, `swapsrv get --translate`
+auto-translates foreign modules to Rust. Files output by rdza or
+cola get the `.rdza` extension by default (opt out
+`--keep-extension` / `RDZA_KEEP_EXTENSION=1`).
+Details: `Programs/swapsrv/README.en.md`.

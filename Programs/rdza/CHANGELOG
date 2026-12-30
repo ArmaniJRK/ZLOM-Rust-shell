@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- Moduł meth (wąski): rdza meth analyze, metadata ELF/PE/APK,
+  sekcje z entropią, stringi, importy. Bez sygnatur payloadów.
+
+
+- Moduł autopsy: rdza autopsy analyze/timeline/hash, analiza
+  plików i pakietów (magic bytes, SHA-256, entropia, stringi,
+  ELF/PE, tar/zip/deb, duplikaty, timeline). Usunięte częściowe
+  edycje meth, które łamały build (brak modułu meth.rs).
+
+
+- COLA w miejscu cargo i make: komendy cargo delegowane do
+  prawdziwego cargo (te same argumenty i kod wyjścia, publish
+  wymaga --yes), komendy make (cel domyślny, cele, -j, -C, -f,
+  VAR=wartość), APK w Rust cola apk build|check|install|run i
+  cola build --apk, alias/wrapper scripts/cargo
+  (cola --install-alias), docs/cola.pl.md.
+
+- COLA wywoływana jako osobny program `cola <akcja>`; nie ma
+  podkomendy cola/chimera/maltego w rdza. Logika COLA w bibliotece
+  src/lib.rs, binarka cola nie woła programu rdza.
+
+- RDZA 0.7.0: backend budowania nazywa się COLA (jeden backend,
+  działa jak dawna OdRdza; legacy OdRdza.rdza czytany tylko jako
+  zgodność konfiguracji), program cola (binarka Rust + wrapper
+  scripts/cola), deskryptor Cola.rdza, cola apk build|check|install
+  przez cargo-apk (examples/cola-apk), moduł Chimera CI
+  (cola chimera, pipeline z deskryptora, artefakty, raport), moduł
+  Maltego (cola maltego export), auto-tłumaczenie obcych
+  entrypointów na Rust przed buildem.
+
+
+- Backend budowania: trait BuildBackend i rejestr w src/backend.rs
+  (cola, cargo, cmake, make, script, npm, gradle, python),
+  nowy backend script (build.sh/test.sh/install.sh/clean.sh),
+  komendy rdza backend list|new <nazwa>|detect|run
+  <build|test|install|clean>, szablon src/backend_template.rs,
+  przykład examples/backend-przyklad, docs/backend.md PL+EN.
+
 - RDZA 0.6.0: transport Tor/HTTPS domknięty — tor = true|false|auto
   w configu (transport { tor = auto socks5 = "127.0.0.1:9050"
   tor_required = false }), RDZA_TOR=1|0|auto, RDZA_TOR_REQUIRED,

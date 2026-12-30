@@ -1,0 +1,15 @@
+# Changelog
+
+## 0.1.0
+
+- SWAPSRV: dwukierunkowy serwer modułów/bibliotek w Rust,
+  zero zależności poza Translations. TCP localhost 127.0.0.1:7421,
+  podzbiór HTTP/1.1: lista, metadata JSON, pobranie z SHA-256,
+  publikacja PUT z tokenem i zgodą w configu, brak cichego
+  nadpisywania (409/--force), audit log.
+- Klient swapsrv list/info/get/put, SWAPSRV_URL/SWAPSRV_TOKEN,
+  ~/.swapsrv/config.rdza, get --translate (Translations).
+- Rozszerzenie .rdza domyślnie dla artefaktów rdza/cola i modułów
+  SWAPSRV, opt-out --keep-extension / RDZA_KEEP_EXTENSION=1.
+- Integracja: builtin swapsrv w ZLOM-ie, snippety RDZA/COLA/ZLOM,
+  deskryptor Programs/SWAPSRV.arm21.

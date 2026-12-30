@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- Meth module (narrow): rdza meth analyze, ELF/PE/APK metadata,
+  sections with entropy, strings, imports. No payload signatures.
+
+
+- Autopsy module: rdza autopsy analyze/timeline/hash, file and
+  package analysis (magic bytes, SHA-256, entropy, strings,
+  ELF/PE, tar/zip/deb, duplicates, timeline). Removed partial
+  meth edits that broke the build (missing meth.rs module).
+
+
+- COLA in place of cargo and make: cargo commands delegated to
+  real cargo (identical arguments and exit code, publish requires
+  --yes), make commands (default target, targets, -j, -C, -f,
+  VAR=value), APK in Rust cola apk build|check|install|run and
+  cola build --apk, alias/scripts/cargo wrapper
+  (cola --install-alias), docs/cola.md.
+
+- COLA is invoked as the separate `cola <action>` program; there
+  is no cola/chimera/maltego subcommand in rdza. COLA logic lives in
+  the src/lib.rs library; the cola binary does not shell out to rdza.
+
+- RDZA 0.7.0: the build backend is named COLA (one backend, works
+  like the former OdRdza; legacy OdRdza.rdza read only for
+  configuration compatibility), cola program (Rust binary + wrapper),
+  Cola.rdza descriptor, cola apk via cargo-apk, Chimera CI module,
+  Maltego export module, auto-translation before build.
+
+
+- Build backends: BuildBackend trait and registry in src/backend.rs
+  (cola, cargo, cmake, make, script, npm, gradle, python), new
+  script backend (build.sh/test.sh/install.sh/clean.sh), commands
+  rdza backend list|new <name>|detect|run <build|test|install|clean>,
+  template src/backend_template.rs, example
+  examples/backend-przyklad, docs/backend.md PL+EN.
+
 - RDZA 0.6.0: Tor/HTTPS transport completed — tor = true|false|auto
   in config (transport { tor = auto socks5 = "127.0.0.1:9050"
   tor_required = false }), RDZA_TOR=1|0|auto, RDZA_TOR_REQUIRED,

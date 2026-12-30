@@ -1,0 +1,33 @@
+# COLA: przykład budowania APK. Jeden backend działający jak dawna
+# OdRdza, ale nazywa się COLA; deskryptor Cola.rdza.
+dependencies {
+    tools = ["cargo", "adb"]
+    libraries = []
+}
+
+build {
+    step {
+        program = "cargo"
+        args = ["apk", "build", "--release"]
+    }
+}
+
+check {
+    step {
+        program = "cargo"
+        args = ["apk", "check"]
+    }
+}
+
+install {
+    step {
+        program = "cargo"
+        args = ["apk", "run", "--release"]
+    }
+}
+
+chimera {
+    stages = ["check", "build"]
+    artifacts = []
+    targets = ["aarch64-linux-android"]
+}

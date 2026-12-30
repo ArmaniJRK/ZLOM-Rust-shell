@@ -850,7 +850,7 @@ pub fn is_mutating(cmd: &str) -> bool {
             | "crypto"
             | "build"
             | "clean"
-            | "odrdza"
+            | "cola"
     )
 }
 
@@ -977,7 +977,7 @@ pub fn history_command() -> Result<(), String> {
     Ok(())
 }
 
-fn installed_nodes() -> Vec<PkgNode> {
+pub(crate) fn installed_nodes() -> Vec<PkgNode> {
     let _ = sync_status(&[], &[]);
     load_status()
         .into_iter()

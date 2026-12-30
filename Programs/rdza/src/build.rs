@@ -5,26 +5,28 @@ use std::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Backend {
-    OdRdza,
+pub(crate) enum Backend {
+    Cola,
     Cargo,
     Cmake,
     Make,
     Node,
     Python,
     Gradle,
+    Script,
 }
 
 impl Backend {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::OdRdza => "odrdza",
+            Self::Cola => "cola",
             Self::Cargo => "cargo",
             Self::Cmake => "cmake",
             Self::Make => "make",
             Self::Node => "npm",
             Self::Python => "python",
             Self::Gradle => "gradle",
+            Self::Script => "script",
         }
     }
 }
@@ -38,17 +40,18 @@ fn configured_backend(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn detect_backend(root: &Path, requested: Option<&str>) -> Result<Backend, String> {
+pub(crate) fn detect_backend(root: &Path, requested: Option<&str>) -> Result<Backend, String> {
     let choice = requested
         .map(str::to_owned)
         .or_else(|| configured_backend(root));
     if let Some(name) = choice {
         return match name.as_str() {
             "auto" => detect_backend(root, None),
-            "odrdza" => if crate::odrdza::descriptor_path(root).is_some() {
-                Ok(Backend::OdRdza)
+            // Jeden backend: COLA (działa jak dawna OdRdza).
+            "cola" => if crate::cola::descriptor_path(root).is_some() {
+                Ok(Backend::Cola)
             } else {
-                Err("OdRdza backend selected but its descriptor is missing".into())
+                Err("COLA backend selected but its descriptor Cola.rdza is missing".into())
             },
             "cargo" => Ok(Backend::Cargo),
             "cmake" => Ok(Backend::Cmake),
@@ -56,11 +59,12 @@ fn detect_backend(root: &Path, requested: Option<&str>) -> Result<Backend, Strin
             "npm" | "node" => Ok(Backend::Node),
             "python" => Ok(Backend::Python),
             "gradle" | "kotlin" => Ok(Backend::Gradle),
-            other => Err(format!("unknown build system '{other}' (supported: auto, odrdza, cargo, cmake, make, npm, python, gradle)")),
+            "script" => if root.join("build.sh").is_file() { Ok(Backend::Script) } else { Err("script backend selected but build.sh is missing".into()) },
+            other => Err(format!("unknown build system '{other}' (supported: auto, cola, cargo, cmake, make, npm, python, gradle, script)")),
         };
     }
-    if crate::odrdza::descriptor_path(root).is_some() {
-        return Ok(Backend::OdRdza);
+    if crate::cola::descriptor_path(root).is_some() {
+        return Ok(Backend::Cola);
     }
     if root.join("Cargo.toml").is_file() {
         return Ok(Backend::Cargo);
@@ -73,6 +77,9 @@ fn detect_backend(root: &Path, requested: Option<&str>) -> Result<Backend, Strin
         || root.join("GNUmakefile").is_file()
     {
         return Ok(Backend::Make);
+    }
+    if root.join("build.sh").is_file() {
+        return Ok(Backend::Script);
     }
     if root.join("package.json").is_file() {
         return Ok(Backend::Node);
@@ -97,7 +104,7 @@ fn detect_backend(root: &Path, requested: Option<&str>) -> Result<Backend, Strin
     )
 }
 
-fn execute(program: &str, args: &[String], cwd: &Path) -> Result<(), String> {
+pub(crate) fn execute(program: &str, args: &[String], cwd: &Path) -> Result<(), String> {
     eprintln!("rdza-build: {} {}", program, args.join(" "));
     let status = Command::new(program)
         .args(args)
@@ -111,9 +118,9 @@ fn execute(program: &str, args: &[String], cwd: &Path) -> Result<(), String> {
     }
 }
 
-fn build_with(backend: Backend, root: &Path, extra: &[String]) -> Result<(), String> {
+pub(crate) fn build_with(backend: Backend, root: &Path, extra: &[String]) -> Result<(), String> {
     match backend {
-        Backend::OdRdza => crate::odrdza::build(root, extra),
+        Backend::Cola => crate::cola::build(root, extra),
         Backend::Cargo => {
             let mut args = vec!["build".to_string(), "--release".to_string()];
             args.extend_from_slice(extra);
@@ -178,12 +185,17 @@ fn build_with(backend: Backend, root: &Path, extra: &[String]) -> Result<(), Str
             args.extend_from_slice(extra);
             execute(program, &args, root)
         }
+        Backend::Script => {
+            let mut args = vec!["build.sh".to_string()];
+            args.extend_from_slice(extra);
+            execute("sh", &args, root)
+        }
     }
 }
 
-fn clean_with(backend: Backend, root: &Path) -> Result<(), String> {
+pub(crate) fn clean_with(backend: Backend, root: &Path) -> Result<(), String> {
     match backend {
-        Backend::OdRdza => crate::odrdza::clean(root),
+        Backend::Cola => crate::cola::clean(root),
         Backend::Cargo => execute("cargo", &["clean".into()], root),
         Backend::Cmake => {
             let build_dir = root.join("build");
@@ -246,10 +258,17 @@ fn clean_with(backend: Backend, root: &Path) -> Result<(), String> {
                 root,
             )
         }
+        Backend::Script => {
+            if root.join("clean.sh").is_file() {
+                execute("sh", &["clean.sh".into()], root)
+            } else {
+                Ok(())
+            }
+        }
     }
 }
 
-fn project_root(args: &[String]) -> Result<(PathBuf, Option<String>, Vec<String>), String> {
+pub(crate) fn project_root(args: &[String]) -> Result<(PathBuf, Option<String>, Vec<String>), String> {
     let mut root = env::current_dir().map_err(|e| e.to_string())?;
     let mut system = None;
     let mut extra = Vec::new();
@@ -290,26 +309,6 @@ pub fn clean(args: &[String]) -> Result<(), String> {
     clean_with(backend, &root)
 }
 
-pub fn odrdza_action(args: &[String]) -> Result<(), String> {
-    let action = args.first().ok_or_else(|| {
-        format!(
-            "usage: rdza odrdza <{}> [--dir DIR]",
-            crate::odrdza::actions().join("|")
-        )
-    })?;
-    if action == "help" || action == "--help" || action == "-h" {
-        println!("OdRdza actions: {}", crate::odrdza::actions().join(", "));
-        return Ok(());
-    }
-    let (root, system, extra) = project_root(&args[1..])?;
-    if let Some(selected) = system.as_deref() {
-        if selected != "odrdza" && selected != "auto" {
-            return Err("rdza odrdza accepts only --system odrdza".into());
-        }
-    }
-    crate::odrdza::run(&root, action, &extra)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,7 +343,7 @@ mod tests {
         );
     }
     #[test]
-    fn detects_odrdza_descriptor_before_cargo() {
+    fn detects_cola_descriptor_before_cargo() {
         let d = tempfile::tempdir().unwrap();
         fs::write(d.path().join("Cargo.toml"), "[package]").unwrap();
         fs::write(
@@ -356,10 +355,10 @@ mod tests {
 }"#,
         )
         .unwrap();
-        assert_eq!(detect_backend(d.path(), None).unwrap(), Backend::OdRdza);
+        assert_eq!(detect_backend(d.path(), None).unwrap(), Backend::Cola);
     }
     #[test]
-    fn detects_odrdza_descriptor_aliases() {
+    fn detects_legacy_descriptor_names() {
         for name in ["OdRdza.rdz", "OdRdza.rsni"] {
             let d = tempfile::tempdir().unwrap();
             fs::write(d.path().join("Cargo.toml"), "[package]").unwrap();
@@ -372,9 +371,9 @@ mod tests {
 }"#,
             )
             .unwrap();
-            assert_eq!(detect_backend(d.path(), None).unwrap(), Backend::OdRdza);
+            assert_eq!(detect_backend(d.path(), None).unwrap(), Backend::Cola);
             assert_eq!(
-                crate::odrdza::descriptor_path(d.path())
+                crate::descriptor::descriptor_path(d.path())
                     .unwrap()
                     .file_name()
                     .unwrap(),
@@ -384,17 +383,17 @@ mod tests {
     }
 
     #[test]
-    fn rdza_descriptor_has_priority_over_aliases() {
+    fn cola_descriptor_has_priority_over_legacy() {
         let d = tempfile::tempdir().unwrap();
-        for name in ["OdRdza.rdza", "OdRdza.rdz", "OdRdza.rsni"] {
+        for name in ["Cola.rdza", "OdRdza.rdza", "OdRdza.rdz", "OdRdza.rsni"] {
             fs::write(d.path().join(name), "build {\\n}\\n").unwrap();
         }
         assert_eq!(
-            crate::odrdza::descriptor_path(d.path())
+            crate::descriptor::descriptor_path(d.path())
                 .unwrap()
                 .file_name()
                 .unwrap(),
-            "OdRdza.rdza"
+            "Cola.rdza"
         );
     }
 
@@ -410,8 +409,28 @@ mod tests {
     }
 
     #[test]
+    fn cola_is_the_one_descriptor_backend() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("Cola.rdza"), "build {
+}
+").unwrap();
+        assert_eq!(detect_backend(d.path(), None).unwrap(), Backend::Cola);
+        assert_eq!(Backend::Cola.name(), "cola");
+        assert_eq!(detect_backend(d.path(), Some("cola")).unwrap(), Backend::Cola);
+        assert!(detect_backend(d.path(), Some("odrdza")).is_err());
+    }
+
+    #[test]
     fn rejects_unknown_backend() {
         let d = tempfile::tempdir().unwrap();
         assert!(detect_backend(d.path(), Some("unknown")).is_err());
+    }
+
+    #[test]
+    fn detects_script_backend_by_build_sh() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("build.sh"), "echo hi\n").unwrap();
+        assert_eq!(detect_backend(d.path(), None).unwrap(), Backend::Script);
+        assert_eq!(detect_backend(d.path(), Some("script")).unwrap(), Backend::Script);
     }
 }

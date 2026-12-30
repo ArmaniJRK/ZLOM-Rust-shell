@@ -1,0 +1,15 @@
+#!/bin/sh
+# Wrapper: postaw cola w miejscu cargo. Skopiuj do ~/.local/bin/cargo
+# (przed prawdziwym cargo w PATH). Znajduje prawdziwe cargo dalej
+# w PATH, ustawia COLA_REAL_CARGO i woła cola; cola deleguje komendy
+# cargo do prawdziwego cargo, bez zapętlenia.
+self_dir=$(dirname "$0")
+old_ifs=$IFS; IFS=:
+for dir in $PATH; do
+    [ "$dir" = "$self_dir" ] && continue
+    if [ -x "$dir/cargo" ] && ! grep -q COLA_REAL_CARGO "$dir/cargo" 2>/dev/null; then
+        COLA_REAL_CARGO="$dir/cargo"; export COLA_REAL_CARGO; break
+    fi
+done
+IFS=$old_ifs
+exec cola "$@"

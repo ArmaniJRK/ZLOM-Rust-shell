@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- SWAPSRV 0.1.0 (Programs/swapsrv): dwukierunkowy serwer modułów,
+  publikacja z tokenem i zgodą, SHA-256, 409/--force, audit log,
+  builtin swapsrv w ZLOM-ie, integracja RDZA/COLA/Translations,
+  rozszerzenie .rdza domyślnie dla artefaktów rdza/cola.
+
+- COLA w miejscu cargo i make: te same komendy co cargo
+  (delegacja do prawdziwego cargo, publish --yes) i make (cel
+  domyślny, -j, -C, -f, VAR=wartość), APK cola apk run i
+  cola build --apk, wrapper scripts/cargo.
+
+- COLA jako osobny program `cola <akcja>`, bez podkomendy cola w rdza.
+
+- RDZA 0.7.0: backend budowania nazywa się COLA (jeden backend,
+  działa jak dawna OdRdza; legacy OdRdza.rdza czytany tylko jako
+  zgodność konfiguracji), program cola (binarka Rust + wrapper
+  scripts/cola), deskryptor Cola.rdza, cola apk build|check|install
+  przez cargo-apk (examples/cola-apk), moduł Chimera CI
+  (cola chimera, pipeline z deskryptora, artefakty, raport), moduł
+  Maltego (cola maltego export), auto-tłumaczenie obcych
+  entrypointów na Rust przed buildem.
+
+
 - Architektura (2026-12-30): rdzeń Rust wszędzie, rdzeń Rust
   automatycznie tłumaczy Python/Kotlin/Node/C/C++/Ruby na Rust
   przy konflikcie języka (ZLOM wykonanie, RDZA instalacja),

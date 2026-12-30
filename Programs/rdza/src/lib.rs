@@ -1,0 +1,11 @@
+//! Biblioteka RDZA/COLA: format .rdza, deskryptor backendu COLA,
+//! automatyczne tłumaczenie na Rust i logika programu `cola`.
+//! Binarki `rdza` i `cola` korzystają z tych modułów; `cola` jest
+//! samodzielnym programem (`cola <akcja>`), nie podkomendą rdza.
+
+pub mod autopsy;
+pub mod auto_translate;
+pub mod cola;
+pub mod descriptor;
+pub mod format;
+pub mod meth;

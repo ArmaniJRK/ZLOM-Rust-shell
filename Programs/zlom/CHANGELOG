@@ -1,0 +1,29 @@
+# CHANGELOG — ZLOM
+
+## 0.5.0 — 2026-12-30
+
+- Builtin `tor on|off|status`: proxy SOCKS5 dla komend potomnych,
+  transport Tor/HTTPS.
+- Builtiny `rdza` i `swapsrv` znajdują bundlowane programy.
+- Auto-tłumaczenie obcych shebangów i plików na Rust.
+
+## 0.4.0 — 2026-12-30
+
+- Format .rdza i config `~/.zlom/config.rdza`, TUI, i18n PL/EN.
+
+## 0.3.0 — 2026-12-30
+
+- Podpowiedzi z historii, podświetlanie składni, motywy promptu,
+  Ctrl-R, tablice asocjacyjne, coproc, extglob, wtyczki, sandbox,
+  audyt, testy fuzz, benchmarki.
+
+## 0.2.0 — 2026-12-30
+
+- Job control, edytor linii, historia do pliku, funkcje, pętle,
+  if/case, podstawianie komend, arytmetyka, tablice, builtin
+  `translate`, strażnik destrukcyjnych komend.
+
+## 0.1.0 — 2026-12-30
+
+- Pierwsza powłoka w Rust: REPL, `-c`, skrypty, parser, pipe,
+  przekierowania, builtiny, komendy zewnętrzne.

@@ -1,6 +1,6 @@
 [package]
 name = "rdza"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.85"
 description = "RDZA cross-platform package and application manager"
@@ -9,6 +9,10 @@ license = "MIT"
 [[bin]]
 name = "rdza"
 path = "src/main.rs"
+
+[[bin]]
+name = "cola"
+path = "src/bin/cola.rs"
 
 [dependencies]
 flate2 = "1"
@@ -27,4 +31,3 @@ translations = { path = "../../Translations" }
 
 [dev-dependencies]
 tempfile = "3"
-

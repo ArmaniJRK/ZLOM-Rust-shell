@@ -20,7 +20,7 @@ RDZA go instaluje, uruchamia ani zastępuje.
 Zaimplementowane, zależne od projektu.
 - **Gradle / Kotlin** — wykrywa pliki Gradle i wrapper;
 uruchamia `gradle build`. Zaimplementowane.
-- **OdRdza** — wykonuje receptę `OdRdza.rdza` i jej jawne
+- **COLA** — wykonuje receptę `Cola.rdza` i jej jawne
 kroki. Zaimplementowane jako backend.
 
 Wybór backendu może pochodzić z manifestu rdza.rdza (blok build, klucz system) albo z
