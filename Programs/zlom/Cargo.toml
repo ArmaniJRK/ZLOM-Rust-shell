@@ -1,0 +1,13 @@
+[package]
+name = "zlom-shell"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "ZLOM — powłoka w stylu bash/sh, w całości napisana w Rust, bez zależności"
+license = "MIT"
+
+[[bin]]
+name = "zlom"
+path = "src/main.rs"
+
+[dependencies]

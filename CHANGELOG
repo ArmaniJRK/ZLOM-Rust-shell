@@ -1,0 +1,23 @@
+# Changelog
+
+## 0.1.0 — 2026-12-30
+
+Pierwszy działający ZLOM: powłoka w stylu bash/sh w całości w Rust,
+zero zależności zewnętrznych, kod w `Programs/`.
+
+- Tryby: interaktywny REPL (prompt z katalogiem i niezerowym statusem,
+  `~/.zlomrc` przy starcie), `-c`, plik skryptu, `--help`, `--version`.
+- Parser: cytaty, escape'y, komentarze, `$VAR`/`${VAR}`/`$?`/`$$`,
+  tylda, dzielenie na pola, glob `* ? [...]`, przypisania.
+- Operatory: `|`, `>`, `>>`, `<`, `2>`, `2>>`, `;`, `&&`, `||`, `&`.
+- Builtiny: cd, pwd, echo, export, unset, env, set, exit, help,
+  history (`!!`, `!n`), alias/unalias, source/., true, false,
+  test/[, which, type, jobs, fg, wait, kill.
+- Komendy zewnętrzne przez PATH, status 127/126 za brak komendy /
+  brak uprawnień, builtiny działają w potokach i przekierowaniach.
+- 14 testów jednostkowych i 12 integracyjnych.
+- CI GitLaba podmienione na jeden wyłączony job testowy
+  (brak minut obliczeniowych; szablon SAST usunięty).
+
+Znane limity: brak job control / obsługi SIGINT, brak dopełniania,
+brak funkcji, pętli, if, podstawiania komend i arytmetyki.
