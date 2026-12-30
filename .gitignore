@@ -1,0 +1,18 @@
+# Build artifacts
+target/
+**/target/
+
+# Local state / private data
+.zlom_history
+.zlom_audit.log
+audit.log
+*.log
+Programs/swapsrv/modules/*
+!Programs/swapsrv/modules/.gitkeep
+target/chimera/
+
+# Editor / OS
+*~
+*.orig
+*.swp
+.DS_Store

@@ -1,0 +1,6 @@
+# ZLOM: builtin swapsrv (PATH albo bundlowana Programs/swapsrv),
+# zmienne SWAPSRV_URL / SWAPSRV_TOKEN w środowisku komend potomnych,
+# `tor on` ustawia proxy SOCKS5 dla połączeń przez Tora.
+env {
+    SWAPSRV_URL = "http://127.0.0.1:7421"
+}

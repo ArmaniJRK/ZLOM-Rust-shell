@@ -1,0 +1,10 @@
+# SWAPSRV — serwer modułów/bibliotek, dwukierunkowy.
+# Drugi program może wysłać (opublikować) swój moduł, jeśli
+# upload = true i ustawiony jest token. Bez tego read-only.
+server {
+    bind = "127.0.0.1:7421"
+    root = "modules"
+    token = ""
+    upload = false
+    audit_log = "swapsrv-audit.log"
+}

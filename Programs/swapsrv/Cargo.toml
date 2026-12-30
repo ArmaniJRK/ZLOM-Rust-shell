@@ -1,0 +1,14 @@
+[package]
+name = "swapsrv"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "SWAPSRV module/library server, Rust core, zero dependencies"
+license = "MIT"
+
+[[bin]]
+name = "swapsrv"
+path = "src/main.rs"
+
+[dependencies]
+translations = { path = "../../Translations" }

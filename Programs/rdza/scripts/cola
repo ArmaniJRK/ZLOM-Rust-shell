@@ -1,0 +1,10 @@
+#!/bin/sh
+# Wrapper COLA: uruchamia samodzielny program cola z target/release
+# albo z PATH. Instalacja binarki: cargo build --release w Programs/rdza
+# daje target/release/cola; skopiuj ją do ~/.local/bin/cola.
+# Ten skrypt jest tylko awaryjny, gdy binarki nie ma w PATH.
+for cand in "$(dirname "$0")/../target/release/cola" "$HOME/.local/bin/cola-bin"; do
+    if [ -x "$cand" ]; then exec "$cand" "$@"; fi
+done
+echo "cola: brak binarki cola (zbuduj: cargo build --release w Programs/rdza)" >&2
+exit 127

@@ -14,7 +14,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("break", "break [n] — przerwij pętlę (n poziomów)"),
     ("builtin", "builtin komenda [argumenty] — wymuś builtin"),
     ("cd", "cd [katalog|-|~] — zmień katalog (domyślnie $HOME)"),
-    ("cola", "cola [argumenty] — menedżer pakietów RDZA/COLA z PATH (bez niego: podpowiedź instalacji)"),
+    ("rdza", "rdza [argumenty] — menedżer pakietów RDZA z PATH albo bundlowany Programs/rdza"),
     ("config", "config [init|edit|path] — konfiguracja ~/.zlom/config.rdza (format .rdza): pokaż / utwórz przykład / otwórz w $EDITOR"),
     ("command", "command [-v] komenda — pomiń funkcję/alias"),
     ("coproc", "coproc [NAZWA] komenda / coproc [NAZWA] { ...; } — proces współbieżny; ${NAZWA[0]} fd czytania, ${NAZWA[1]} fd pisania, $NAZWA_PID"),
@@ -51,6 +51,8 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("test", "test wyrażenie / [ wyrażenie ] — -e -f -d -z -n = != -eq -lt ! -a -o"),
     ("time", "time komenda — zmierz czas wykonania (real)"),
     ("translate", "translate [--from J] [--to J] [-o plik] [plik] / translate --run plik.py [args] — tłumacz kodu (translate --help)"),
+    ("swapsrv", "swapsrv [argumenty] — serwer modułów SWAPSRV z PATH albo bundlowany Programs/swapsrv; SWAPSRV_URL/SWAPSRV_TOKEN"),
+    ("tor", "tor on|off|status [host:port] — transport Tor dla komend potomnych (ALL_PROXY=socks5h://127.0.0.1:9050, RDZA_TOR=1)"),
     ("tui", "tui — pełnoekranowy przeglądacz: historia / pliki / zadania (Tab, /, Enter, q)"),
     ("trap", "trap ['komenda' EXIT|INT] / trap - EXIT|INT / trap — obsługa wyjścia i Ctrl-C"),
     ("true", "true — zwróć status 0"),
@@ -191,7 +193,9 @@ pub fn run(
         "config" => cmd_config(shell, args, out, err),
         "tui" => cmd_tui(shell, args, out, err),
         "translate" => crate::translate_cmd::cmd_translate(shell, args, out, err),
-        "cola" => cmd_cola(shell, args, err),
+        "rdza" => cmd_rdza(shell, args, err),
+        "tor" => cmd_tor(shell, args, out, err),
+        "swapsrv" => cmd_swapsrv(shell, args, err),
         "trap" => cmd_trap(shell, args, out, err),
         _ => return None,
     };
@@ -200,7 +204,7 @@ pub fn run(
 
 
 /// `config` — konfiguracja ~/.zlom/config.rdza w formacie .rdza
-/// (z RDZA/COLA): bez argumentów pokazuje skuteczną konfigurację,
+/// (z RDZA): bez argumentów pokazuje skuteczną konfigurację,
 /// `config init` zapisuje przykład (nie nadpisuje), `config edit`
 /// otwiera w $EDITOR (domyślnie vi), `config path` wypisuje ścieżkę.
 fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -283,7 +287,7 @@ fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
 }
 
 /// `tui` — pełnoekranowy przeglądacz historii/plików/zadań
-/// (adaptacja TUI z RDZA/COLA, bez crossterma). Enter w Historii
+/// (adaptacja TUI z RDZA, bez crossterma). Enter w Historii
 /// wykonuje komendę, Enter na katalogu w Plikach robi cd.
 fn cmd_tui(shell: &mut Shell, _args: &[String], _out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match crate::tui::run(shell) {
@@ -302,11 +306,94 @@ fn cmd_tui(shell: &mut Shell, _args: &[String], _out: &mut dyn Write, err: &mut 
     }
 }
 
-/// `cola ...`: passthrough do binarki `cola` z PATH (menedżer
-/// pakietów RDZA/COLA). Gdy jej nie ma, jasna polska podpowiedź,
+/// `rdza ...`: passthrough do binarki `rdza` z PATH (menedżer
+/// pakietów RDZA). Gdy jej nie ma, jasna polska podpowiedź,
 /// jak ją zbudować/zainstalować, i status 127.
-fn cmd_cola(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
-    match find_in_path(shell, "cola") {
+/// Bundlowana RDZA: Programs/rdza/target/release/rdza względem
+/// binarki zlom (Programs/zlom/target/release/zlom) albo repo.
+fn bundled_rdza() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..6 {
+        for candidate in [
+            dir.join("Programs/rdza/target/release/rdza"),
+            dir.join("rdza/target/release/rdza"),
+            dir.join("../rdza/target/release/rdza"),
+        ] {
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn bundled_swapsrv() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..6 {
+        for candidate in [
+            dir.join("Programs/swapsrv/target/release/swapsrv"),
+            dir.join("swapsrv/target/release/swapsrv"),
+            dir.join("../swapsrv/target/release/swapsrv"),
+        ] {
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// `swapsrv ...`: passthrough do binarki swapsrv (PATH albo bundlowana
+/// Programs/swapsrv). SWAPSRV_URL/SWAPSRV_TOKEN idą w środowisku dziecka;
+/// `tor on` ustawia proxy dla połączeń przez Tora.
+fn cmd_swapsrv(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    match find_in_path(shell, "swapsrv").or_else(bundled_swapsrv) {
+        Some(path) => {
+            let mut command = std::process::Command::new(&path);
+            command.args(args);
+            command.env_clear();
+            for (key, value) in shell.child_env() {
+                command.env(key, value);
+            }
+            if std::env::var_os("SWAPSRV_URL").is_none() {
+                command.env("SWAPSRV_URL", "http://127.0.0.1:7421");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    command.pre_exec(|| {
+                        crate::sys::reset_child_signals();
+                        Ok(())
+                    });
+                }
+            }
+            match command.status() {
+                Ok(status) => crate::exec::exit_status_code(&status),
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: swapsrv: {}: {e}", path.display());
+                    126
+                }
+            }
+        }
+        None => {
+            let _ = writeln!(err, "zlom: swapsrv: nie znaleziono `swapsrv` w PATH ani bundlowanej Programs/swapsrv/target/release/swapsrv");
+            let _ = writeln!(err, "  zbuduj: cd Programs/swapsrv && cargo build --release");
+            127
+        }
+    }
+}
+
+fn cmd_rdza(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    match find_in_path(shell, "rdza").or_else(bundled_rdza) {
         Some(path) => {
             let mut command = std::process::Command::new(&path);
             command.args(args);
@@ -327,28 +414,113 @@ fn cmd_cola(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             match command.status() {
                 Ok(status) => crate::exec::exit_status_code(&status),
                 Err(e) => {
-                    let _ = writeln!(err, "zlom: cola: {}: {e}", path.display());
+                    let _ = writeln!(err, "zlom: rdza: {}: {e}", path.display());
                     126
                 }
             }
         }
         None => {
-            let _ = writeln!(err, "zlom: cola: nie znaleziono programu `cola` w PATH");
+            let _ = writeln!(err, "zlom: rdza: nie znaleziono `rdza` w PATH ani bundlowanej Programs/rdza/target/release/rdza");
             let _ = writeln!(
                 err,
-                "COLA to menedżer pakietów z projektu RDZA (Rust). Żeby go używać:"
+                "RDZA to menedżer pakietów w Rust. Żeby go używać:"
             );
             let _ = writeln!(
                 err,
-                "  1. sklonuj repozytorium RDZA (GitHub: ArmaniJRK/RDZA-manager, GitLab: c4hwdp-group/rdza-rust-packet-manager)"
+                "  1. RDZA jest w tym repo: Programs/rdza"
             );
-            let _ = writeln!(err, "  2. zbuduj: cargo build --release");
+            let _ = writeln!(err, "  2. zbuduj: cd Programs/rdza && cargo build --release");
             let _ = writeln!(
                 err,
-                "  3. dodaj binarkę do PATH, np.: export PATH=\"$PWD/target/release:$PATH\""
+                "  3. potem `rdza` w zlom znajdzie ją sam, albo dodaj target/release do PATH"
             );
-            let _ = writeln!(err, "  4. potem: cola --help");
+            let _ = writeln!(err, "  4. potem: rdza --help");
             127
+        }
+    }
+}
+
+
+/// `tor on|off|status [host:port]` — transport Tor/HTTPS powłoki.
+/// `on` eksportuje do komend potomnych ALL_PROXY/all_proxy
+/// (socks5h, DNS przez Tora; curl/wget/rdza to honorują) oraz
+/// RDZA_TOR=1 i RDZA_TOR_PROXY, NO_PROXY dla localhost.
+/// Sprawdza osiągalność SOCKS (domyślnie 127.0.0.1:9050, albo
+/// $ZLOM_TOR_SOCKS / argument, np. Orbot 127.0.0.1:9150):
+/// gdy Tor nie działa, zmienne i tak są ustawione, ale status
+/// to 1 i leci podpowiedź, jak go uruchomić. `off` zdejmuje
+/// zmienne. HTTPS bez Tora działa jak dotąd (curl/wget wprost).
+fn tor_socks_addr(shell: &Shell, arg: Option<&str>) -> String {
+    if let Some(addr) = arg {
+        return addr
+            .trim()
+            .trim_start_matches("socks5h://")
+            .trim_start_matches("socks5://")
+            .trim_end_matches('/')
+            .to_string();
+    }
+    if let Some(addr) = shell.get_var("ZLOM_TOR_SOCKS") {
+        return addr.to_string();
+    }
+    if let Some(proxy) = shell.get_var("ALL_PROXY") {
+        if let Some(rest) = proxy.strip_prefix("socks5h://") {
+            return rest.trim_end_matches('/').to_string();
+        }
+    }
+    "127.0.0.1:9050".to_string()
+}
+
+fn tor_reachable(addr: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(mut addrs) = addr.to_socket_addrs() else {
+        return false;
+    };
+    addrs.any(|a| {
+        std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(1500)).is_ok()
+    })
+}
+
+fn cmd_tor(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    match args.first().map(|s| s.as_str()).unwrap_or("status") {
+        "on" | "enable" => {
+            let addr = tor_socks_addr(shell, args.get(1).map(|s| s.as_str()));
+            if !addr.contains(':') {
+                let _ = writeln!(err, "zlom: tor: adres SOCKS musi być host:port, np. 127.0.0.1:9050");
+                return 2;
+            }
+            let proxy = format!("socks5h://{addr}");
+            shell.set_var("ALL_PROXY", &proxy, true);
+            shell.set_var("all_proxy", &proxy, true);
+            shell.set_var("RDZA_TOR", "1", true);
+            shell.set_var("RDZA_TOR_PROXY", &proxy, true);
+            shell.set_var("NO_PROXY", "localhost,127.0.0.1", true);
+            shell.set_var("no_proxy", "localhost,127.0.0.1", true);
+            if tor_reachable(&addr) {
+                let _ = writeln!(out, "tor: włączony, SOCKS {proxy} odpowiada; komendy potomne idą przez Tora");
+                0
+            } else {
+                let _ = writeln!(err, "zlom: tor: zmienne ustawione ({proxy}), ale SOCKS {addr} nie odpowiada — Tor nie działa");
+                let _ = writeln!(err, "  uruchom Tora: Termux: pkg install tor, potem: tor &  (albo Orbot; jego SOCKS to zwykle 127.0.0.1:9150: tor on 127.0.0.1:9150)");
+                1
+            }
+        }
+        "off" | "disable" => {
+            for name in ["ALL_PROXY", "all_proxy", "RDZA_TOR", "RDZA_TOR_PROXY", "NO_PROXY", "no_proxy"] {
+                shell.unset_var(name);
+            }
+            let _ = writeln!(out, "tor: wyłączony, komendy potomne łączą się wprost (HTTPS)");
+            0
+        }
+        "status" => {
+            let addr = tor_socks_addr(shell, args.get(1).map(|s| s.as_str()));
+            let proxy = shell.get_var("ALL_PROXY").unwrap_or("(brak)").to_string();
+            let _ = writeln!(out, "tor: ALL_PROXY={proxy} RDZA_TOR={}", shell.get_var("RDZA_TOR").unwrap_or("(brak)"));
+            let _ = writeln!(out, "tor: SOCKS {addr} osiągalny: {}", if tor_reachable(&addr) { "tak" } else { "nie" });
+            0
+        }
+        other => {
+            let _ = writeln!(err, "zlom: tor: nieznana opcja: {other} (on|off|status [host:port])");
+            2
         }
     }
 }

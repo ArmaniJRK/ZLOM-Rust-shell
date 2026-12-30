@@ -1,5 +1,5 @@
-//! Własny format konfiguracji — skopiowany i zaadaptowany z RDZA/COLA
-//! (tam zastępuje TOML w manifestach i configu COLA; tu służy plikowi
+//! Własny format konfiguracji — skopiowany i zaadaptowany z RDZA
+//! (tam zastępuje TOML w manifestach i configu RDZA; tu służy plikowi
 //! `~/.zlom/config.rdza`, patrz `crate::config`).
 //!
 //! Składnia:
@@ -22,7 +22,7 @@
 
 #[allow(dead_code)]
 pub mod lexer;
-// API zachowane w całości z RDZA/COLA; część (np. Block::set,
+// API zachowane w całości z RDZA; część (np. Block::set,
 // serialize) nie ma jeszcze użytkownika w ZLOM-ie.
 #[allow(dead_code)]
 pub mod parser;

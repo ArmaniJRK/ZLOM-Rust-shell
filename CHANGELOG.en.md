@@ -1,17 +1,55 @@
 # Changelog
 
+## Unreleased
+
+- SWAPSRV 0.1.0 (Programs/swapsrv): bidirectional module server,
+  publishing with token and consent, SHA-256, 409/--force, audit
+  log, swapsrv builtin in ZLOM, RDZA/COLA/Translations
+  integration, .rdza extension by default for rdza/cola artifacts.
+
+- COLA in place of cargo and make: same commands as cargo
+  (delegated to real cargo, publish --yes) and make (default
+  target, -j, -C, -f, VAR=value), APK cola apk run and
+  cola build --apk, scripts/cargo wrapper.
+
+- COLA as the separate `cola <action>` program, no cola subcommand in rdza.
+
+- RDZA 0.7.0: the build backend is named COLA (one backend, works
+  like the former OdRdza; legacy OdRdza.rdza read only for
+  configuration compatibility), cola program (Rust binary + wrapper),
+  Cola.rdza descriptor, cola apk via cargo-apk, Chimera CI module,
+  Maltego export module, auto-translation before build.
+
+
+- Architecture (2026-12-30): Rust core everywhere, the Rust core
+  automatically translates Python/Kotlin/Node/C/C++/Ruby to Rust
+  on language conflict (ZLOM execution, RDZA install), Tor/HTTPS
+  transport. RDZA 0.6.0: tor=auto, socks5 config key, RDZA_TOR,
+  --tor/--no-tor, .onion always via Tor, tor_required fail-closed.
+  ZLOM 0.5.0: tor on|off|status builtin.
+
+- Programs/rdza 0.4.0: apt/pkg-style package handling (update/upgrade,
+  purge, autoremove, depends/rdepends, policy, hold/pin, sbom,
+  completions), archive installs .deb/.tar.*/.zip/.7z/.rar/.rpm/.apk/
+  .AppImage and rdza pack.
+
+- Programs/rdza: RDZA 0.3.0 package manager entirely in
+  Rust, automatically translating foreign-language packages to
+  Rust via Translations on install; the rdza builtin in ZLOM
+  finds the bundled binary.
+
 ## 0.4.0 — 2026-12-30
 
-Modules from RDZA/COLA compiled into the shell: .rdza format, TUI, i18n.
+Modules from RDZA compiled into the shell: .rdza format, TUI, i18n.
 
-- Configuration ~/.zlom/config.rdza (.rdza format from RDZA/COLA):
+- Configuration ~/.zlom/config.rdza (.rdza format from RDZA):
   theme, PS1 prompt, history size, suggestions, highlighting,
   aliases, env, plugins; ownership check like .zlomrc,
   environment overrides the file. config / config init /
   config edit / config path builtin.
-- PL/EN i18n from RDZA/COLA: ZLOM_LANG, then LANG, Polish by
+- PL/EN i18n from RDZA: ZLOM_LANG, then LANG, Polish by
   default; command errors, guard, jobs, help, CLI, config/TUI.
-- tui: full-screen history/files/jobs browser (COLA TUI adapted
+- tui: full-screen history/files/jobs browser (RDZA TUI adapted
   without crossterm, ANSI + own FFI).
 
 ## 0.3.0 — 2026-12-30
@@ -23,7 +61,7 @@ security and reliability.
   themes with right prompt (time, git branch), Ctrl-R search.
 - Associative arrays, nameref, extglob, coproc, read -s/-t,
   alias after operators, BASH_REMATCH groups (own regex engine),
-  cola builtin, foreign shebang without extension.
+  rdza builtin, foreign shebang without extension.
 - Plugins from ~/.zlom/plugins with ownership checks.
 - Script sandbox: resource limits, timeout, clean environment.
 - Opt-in ZLOM_AUDIT log, parser fuzz tests, benchmarks.

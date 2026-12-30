@@ -8,6 +8,64 @@ in the repo. Signals, process groups and termios go through our own
 libc FFI (`Programs/zlom/src/sys.rs`), no `libc` crate — it builds
 offline anywhere cargo runs (Linux, Termux).
 
+## Programs/rdza — RDZA package manager
+
+`Programs/rdza/` holds RDZA 0.7.0, a package manager written
+entirely in Rust (binary `rdza`). It uses Translations
+automatically: an application package in Python, Kotlin, Node.js,
+C, C++ or Ruby is translated to Rust on install, compiled with
+rustc and run as a binary (`rdza run`), no interpreter needed.
+Disable with `RDZA_NO_AUTOTRANSLATE=1`. `rdza translate
+[--from LANG] [--to LANG] [FILE]` translates any file. The `rdza`
+builtin in ZLOM finds the bundled
+`Programs/rdza/target/release/rdza` when it is not in PATH.
+Build: `cd Programs/rdza && cargo build --release` (first build
+downloads dependencies, needs network).
+
+RDZA 0.5.0 adds (module `Programs/rdza/src/polish.rs`): installed-set
+snapshots (`snapshot create|list|restore|delete`), `why`, `size`,
+offline `bundle export|import` with a SHA-256 manifest, an Ed25519
+keyring (`key add <file.pub>`, full/marginal trust), `audit
+--network|--licenses`, `graph [--dot]`, `gc`, declarative `apply
+<profile.rdza>`, `verify`, and a transaction log
+`~/.rdza/audit.log` (0600) behind `rdza history`. Details:
+`Programs/rdza/README.en.md`.
+
+
+
+## Architecture: Rust core, auto-translation, Tor/HTTPS transport
+
+The principle (Armani, 2026-12-30): **every program has a Rust
+core, and the Rust core automatically translates all other
+languages to Rust**. Everything else is an add-on.
+
+- Rust core everywhere: the `Programs/zlom` shell (pure Rust, own
+  FFI, zero dependencies beyond this repo's Translations crate),
+  the `Programs/rdza` package manager (Rust) and `Translations/`
+  (Rust, zero dependencies, works offline — no network needed).
+- Auto-translation to Rust on language conflict: Translations
+  converts Python, Kotlin, Node.js/JavaScript, C, C++ and Ruby
+  to Rust automatically — in ZLOM when executing a file
+  (`./script.py`, `source file.rb`, foreign shebang; a shebang
+  interpreter present in PATH runs natively), and in RDZA when
+  installing an application package (manifest language, entrypoint
+  extension or its shebang). Disable with
+  `ZLOM_NO_AUTOTRANSLATE=1` / `RDZA_NO_AUTOTRANSLATE=1`.
+  Coverage: all six languages in both programs (extensions
+  .py .kt/.kts .js/.mjs .c .cpp/.cc/.cxx .rb, shebangs
+  python/ruby/node/kotlin/tcc).
+- Tor/HTTPS transport: RDZA downloads indexes and archives over
+  HTTPS (rustls), optionally through Tor (SOCKS5, DNS through Tor
+  too): `rdza transport-tor on|off|auto|status|test`, globally
+  `rdza --tor|--no-tor|--tor=auto <command>`, config
+  `transport { tor = auto socks5 = "127.0.0.1:9050" }`,
+  `RDZA_TOR=1|0|auto`. .onion addresses always go through Tor
+  (http allowed only for .onion), and `tor_required = true`
+  closes the fallback: no Tor means an error, never clearnet.
+  In ZLOM the `tor on|off|status [host:port]` builtin exports
+  `ALL_PROXY=socks5h://127.0.0.1:9050` and `RDZA_TOR=1` to child
+  commands (curl/wget/rdza); plain HTTPS works as before.
+
 The code lives in the `Programs/zlom/` directory.
 
 ## Building and running
@@ -88,7 +146,7 @@ cargo test
   `declare -n`, extglob in glob/case/`[[ == ]]`, `coproc`,
   `read -s/-p/-t`, alias after `&&`/`||`/`|` in the same line,
   `BASH_REMATCH` capture groups from an own regex engine,
-  `printf -v` into maps/elements, `cola` builtin passthrough.
+  `printf -v` into maps/elements, `rdza` builtin passthrough.
 - Plugins: `~/.zlom/plugins/*.zlom` sourced at interactive
   startup in sorted order with the same ownership check as
   `.zlomrc`; `ZLOM_NO_PLUGINS=1` disables.
@@ -99,7 +157,7 @@ cargo test
   in a 0600 file. Benchmarks: `cargo run --release --example
   bench`; parser fuzz tests in `tests/fuzz.rs`.
 
-- Modules from RDZA/COLA compiled into the shell (0.4.0): the
+- Modules from RDZA compiled into the shell (0.4.0): the
   `.rdza` format, TUI and i18n. Configuration
   `~/.zlom/config.rdza` in the .rdza format, loaded at REPL
   startup with the same ownership/permission check as `.zlomrc`;
@@ -127,11 +185,11 @@ plugins {
 }
 
 - i18n: shell messages in Polish or English, `ZLOM_LANG=pl|en`,
-  then `LANG`, Polish by default (unlike COLA, where English
+  then `LANG`, Polish by default (unlike RDZA, where English
   was the default). Coverage: command errors, the guard, job
   notifications, the help heading, CLI options, config/TUI;
   builtin descriptions in `help` stay Polish.
-- `tui`: full-screen browser from COLA (no crossterm, ANSI +
+- `tui`: full-screen browser from RDZA (no crossterm, ANSI +
   own FFI): History / Files / Jobs tabs (Tab, 1/2/3), `/`
   searches history, Enter runs the command or cds into a
   directory, `q`/Esc exits. Requires a terminal.
@@ -230,3 +288,46 @@ expansion — not the insides of scripts or other programs.
 ## License
 
 MIT, see `LICENSE`.
+
+## COLA — one backend, standalone program
+
+The build backend is named COLA (works like the former OdRdza, but it
+is one backend named cola; the legacy `OdRdza.rdza` descriptor is read
+only for configuration compatibility). Descriptor: `Cola.rdza`.
+
+    cola build|test|install|clean|deps|configure|check|package|rebuild [--dir DIR]
+    cola build
+    cola apk build|check|install|run   # APK via cargo-apk, see examples/cola-apk
+    cola build --apk                   # APK shortcut
+    cola chimera                   # Chimera CI pipeline from the chimera block
+    cola maltego export [-o FILE]  # Maltego entities/transforms of the package graph
+
+COLA stands in for cargo and make: cargo commands (build --release,
+check, test, run, add, remove, update, search, publish --yes, init,
+new, fmt, clippy, doc, bench, tree, metadata, login/logout, help
+<COMMAND>) delegate to real cargo with identical arguments and exit
+code; make commands (bare cola = default target, cola <TARGET>, -j N,
+-C DIR, -f FILE, VAR=value) run via make or the Cola.rdza descriptor.
+Priority: cargo flags go to cargo; without flags Cola.rdza wins over
+Cargo.toml, Cargo.toml over Makefile. Put it in place of cargo with
+alias cargo=cola or the Programs/rdza/scripts/cargo wrapper in PATH
+(cola --install-alias). COLA does not reimplement cargo/rustc
+internals — it delegates to them.
+
+The `cola` program: Rust binary `src/bin/cola.rs` or the `scripts/cola`
+wrapper. Foreign entrypoints auto-translate to Rust before building.
+Rust core, Tor/HTTPS transport as in RDZA.
+
+## SWAPSRV — module server
+
+`Programs/swapsrv/` holds SWAPSRV 0.1.0, a bidirectional
+module/library server in Rust (descriptor `Programs/SWAPSRV.arm21`).
+Another program fetches a module or publishes its own over
+127.0.0.1:7421: `swapsrv list|info|get|put`, publishing with token
+and config consent, SHA-256 verification, no silent overwrite
+(409/--force), audit log. `swapsrv` builtin in ZLOM, registry for
+RDZA, publish/fetch actions for COLA, `swapsrv get --translate`
+auto-translates foreign modules to Rust. Files output by rdza or
+cola get the `.rdza` extension by default (opt out
+`--keep-extension` / `RDZA_KEEP_EXTENSION=1`).
+Details: `Programs/swapsrv/README.en.md`.

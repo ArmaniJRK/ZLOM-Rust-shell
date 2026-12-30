@@ -1,4 +1,4 @@
-//! Zapis dokumentu z powrotem do własnego formatu z RDZA/COLA.
+//! Zapis dokumentu z powrotem do własnego formatu z RDZA.
 //!
 //! Odczyt robi `parse`, zapis `serialize` (np. gdyby ZLOM kiedyś sam
 //! przepisywał `~/.zlom/config.rdza`). Roundtrip:

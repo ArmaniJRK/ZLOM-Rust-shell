@@ -1,0 +1,342 @@
+//! swapsrv — serwer modułów/bibliotek i klient w jednym programie.
+
+use std::fs;
+use std::path::PathBuf;
+use swapsrv::{request, request_ext, serve, Config};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn usage() {
+    println!(
+        "swapsrv {VERSION} — serwer modułów/bibliotek (rdzeń Rust, zero zależności)
+
+SERWER:
+  swapsrv serve [--config swapsrv.rdza] [--bind 127.0.0.1:7421]
+                [--root modules] [--token TOKEN] [--allow-upload]
+  Domyślnie read-only, tylko localhost. Upload wymaga tokenu
+  i flagi --allow-upload.
+
+KLIENT:
+  swapsrv list [--server http://127.0.0.1:7421]
+  swapsrv info <nazwa> [--server ADRES]
+  swapsrv get <nazwa> [wersja] [-o PLIK] [--translate] [--server ADRES]
+  --translate: obcy moduł (py/rb/js/kt/c/cpp) tłumaczy na Rust (Translations).
+  Adres: SWAPSRV_URL, ~/.swapsrv/config.rdza, domyślnie http://127.0.0.1:7421.
+  Token: SWAPSRV_TOKEN.
+  swapsrv put <plik> --name NAZWA --version WERSJA [--force] [--keep-extension]
+  Pliki po wyjściu z rdza/cola domyślnie dostają rozszerzenie .rdza
+  (oryginalna nazwa w metadata); opt-out --keep-extension albo
+  RDZA_KEEP_EXTENSION=1. Plików wykonywalnych/źródłowych nie ruszamy.
+  swapsrv put <nazwa> <wersja> <plik> [--force]
+  Publikowanie jest dwukierunkowe: drugi program wysyła swój moduł/
+  bibliotekę do SWAPSRV. Serwer weryfikuje SHA-256, nie nadpisuje
+  po cichu (409, --force wymusza), zapisuje audit log.
+  Token klienta: zmienna SWAPSRV_TOKEN.
+
+Katalog modułów: modules/<nazwa>/<wersja>/<plik>
+  opcjonalnie module.rdza z blokiem module {{ description, signature }}.
+Integracja RDZA: rdza repo add http://127.0.0.1:7421
+Tor: serwer słucha na localhost; onion wystawiasz zewnętrznym torem
+  (HiddenServicePort 80 127.0.0.1:7421), klient RDZA przez --tor."
+    );
+}
+
+struct Args {
+    pos: Vec<String>,
+    config: Option<String>,
+    bind: Option<String>,
+    root: Option<String>,
+    token: Option<String>,
+    server: String,
+    output: Option<String>,
+    allow_upload: bool,
+    force: bool,
+    name: Option<String>,
+    version: Option<String>,
+    signature: Option<String>,
+    translate: bool,
+    keep_extension: bool,
+}
+
+fn parse_args(argv: &[String]) -> Args {
+    let mut a = Args {
+        pos: Vec::new(),
+        config: None,
+        bind: None,
+        root: None,
+        token: std::env::var("SWAPSRV_TOKEN").ok().filter(|s| !s.is_empty()),
+        server: std::env::var("SWAPSRV_URL")
+            .or_else(|_| std::env::var("SWAPSRV_SERVER"))
+            .unwrap_or_else(|_| user_config_url().unwrap_or_else(|| "http://127.0.0.1:7421".into())),
+        output: None,
+        allow_upload: false,
+        force: false,
+        name: None,
+        version: None,
+        signature: None,
+        translate: false,
+        keep_extension: std::env::var("RDZA_KEEP_EXTENSION").map(|v| v == "1").unwrap_or(false),
+    };
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--config" => {
+                i += 1;
+                a.config = argv.get(i).cloned();
+            }
+            "--bind" => {
+                i += 1;
+                a.bind = argv.get(i).cloned();
+            }
+            "--root" => {
+                i += 1;
+                a.root = argv.get(i).cloned();
+            }
+            "--token" => {
+                i += 1;
+                a.token = argv.get(i).cloned();
+            }
+            "--server" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    a.server = v.clone();
+                }
+            }
+            "-o" | "--output" => {
+                i += 1;
+                a.output = argv.get(i).cloned();
+            }
+            "--allow-upload" => a.allow_upload = true,
+            "--translate" => a.translate = true,
+            "--keep-extension" => a.keep_extension = true,
+            "--force" => a.force = true,
+            "--name" => { i += 1; a.name = argv.get(i).cloned(); }
+            "--version" => { i += 1; a.version = argv.get(i).cloned(); }
+            "--signature" => { i += 1; a.signature = argv.get(i).cloned(); }
+            other => a.pos.push(other.to_string()),
+        }
+        i += 1;
+    }
+    a
+}
+
+/// ~/.swapsrv/config.rdza: client { url = "..." } albo server { bind }
+fn user_config_url() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let text = fs::read_to_string(format!("{home}/.swapsrv/config.rdza")).ok()?;
+    let doc = swapsrv::format::parse(&text).ok()?;
+    if let Some(c) = doc.block("client") {
+        if let Some(u) = c.get_str("url") {
+            return Some(u.to_string());
+        }
+    }
+    doc.block("server")
+        .and_then(|s| s.get_str("bind"))
+        .map(|b| format!("http://{b}"))
+}
+
+/// Auto-tłumaczenie obcego modułu na Rust (Translations) po pobraniu.
+fn translate_downloaded(out: &str, body: &[u8]) {
+    use translations::Language;
+    let lang = match PathBuf::from(out).extension().and_then(|e| e.to_str()) {
+        Some("py") => Some(Language::Python),
+        Some("rb") => Some(Language::Ruby),
+        Some("js") | Some("mjs") => Some(Language::JavaScript),
+        Some("kt") | Some("kts") => Some(Language::Kotlin),
+        Some("c") | Some("h") => Some(Language::C),
+        Some("cpp") | Some("cc") | Some("cxx") => Some(Language::Cpp),
+        _ => None,
+    };
+    let Some(lang) = lang else {
+        println!("translate: {out} już Rust albo nieznany język, pomijam");
+        return;
+    };
+    let source = String::from_utf8_lossy(body);
+    match translations::to_rust(&source, lang) {
+        Ok(rust) => {
+            let rs = format!("{}.rs", out.rsplit_once('.').map(|(a, _)| a).unwrap_or(out));
+            fs::write(&rs, rust).unwrap_or_else(|e| fail(e.to_string()));
+            println!("translate: {out} -> {rs} (auto-tłumaczenie na Rust)");
+        }
+        Err(e) => fail(format!("translate: {e}")),
+    }
+}
+
+fn fail(msg: String) -> ! {
+    eprintln!("swapsrv: {msg}");
+    std::process::exit(1);
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help" {
+        usage();
+        return;
+    }
+    if argv[0] == "--version" || argv[0] == "-V" {
+        println!("swapsrv {VERSION}");
+        return;
+    }
+    let cmd = argv[0].clone();
+    let args = parse_args(&argv[1..]);
+    match cmd.as_str() {
+        "serve" => {
+            let mut cfg = Config::default();
+            let config_path = args
+                .config
+                .clone()
+                .unwrap_or_else(|| "swapsrv.rdza".into());
+            if let Ok(text) = fs::read_to_string(&config_path) {
+                cfg = Config::from_rdza(&text)
+                    .unwrap_or_else(|e| fail(format!("{config_path}: {e}")));
+            } else if args.config.is_some() {
+                fail(format!("nie mogę czytać {config_path}"));
+            }
+            if let Some(b) = args.bind {
+                cfg.bind = b;
+            }
+            if let Some(r) = args.root {
+                cfg.root = PathBuf::from(r);
+            }
+            if args.token.is_some() {
+                cfg.token = args.token.clone();
+            }
+            if args.allow_upload {
+                cfg.upload = true;
+            }
+            if cfg.audit_log.is_none() {
+                cfg.audit_log = Some(PathBuf::from("swapsrv-audit.log"));
+            }
+            if cfg.upload && cfg.token.is_none() {
+                fail("upload wymaga tokenu (--token albo token w configu)".into());
+            }
+            if let Err(e) = serve(cfg) {
+                fail(e);
+            }
+        }
+        "list" => match request(&args.server, "GET", "/", None, &[]) {
+            Ok(r) => println!("{}", String::from_utf8_lossy(&r.body)),
+            Err(e) => fail(e),
+        },
+        "info" => {
+            let Some(name) = args.pos.first() else {
+                fail("usage: swapsrv info <nazwa>".into())
+            };
+            match request(
+                &args.server,
+                "GET",
+                &format!("/module/{name}"),
+                args.token.as_deref(),
+                &[],
+            ) {
+                Ok(r) if r.status == 200 => println!("{}", String::from_utf8_lossy(&r.body)),
+                Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
+                Err(e) => fail(e),
+            }
+        }
+        "get" => {
+            let Some(name) = args.pos.first() else {
+                fail("usage: swapsrv get <nazwa> [wersja] [-o PLIK]".into())
+            };
+            // bez wersji: najnowsza z metadata (ostatnia posortowana)
+            let version = match args.pos.get(1) {
+                Some(v) => v.clone(),
+                None => {
+                    let r = request(
+                        &args.server,
+                        "GET",
+                        &format!("/module/{name}"),
+                        args.token.as_deref(),
+                        &[],
+                    )
+                    .unwrap_or_else(|e| fail(e));
+                    if r.status != 200 {
+                        fail(format!("HTTP {}", r.status));
+                    }
+                    let text = String::from_utf8_lossy(&r.body).into_owned();
+                    text.rsplit("\"version\":\"")
+                        .next()
+                        .and_then(|s| s.split('"').next())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| fail("brak wersji w metadata".into()))
+                }
+            };
+            match request(
+                &args.server,
+                "GET",
+                &format!("/module/{name}/{version}"),
+                args.token.as_deref(),
+                &[],
+            ) {
+                Ok(r) if r.status == 200 => {
+                    let sha = swapsrv::sha256::sha256_hex(&r.body);
+                    if let Some(expected) = r.header("X-Sha256") {
+                        if expected != sha {
+                            fail(format!("SHA-256 niezgodne: serwer {expected}, pobrane {sha}"));
+                        }
+                    }
+                    let out = args.output.clone().unwrap_or_else(|| {
+                        r.header("Content-Disposition")
+                            .and_then(|h| h.split("filename=\"").nth(1))
+                            .and_then(|s| s.split('"').next())
+                            .unwrap_or("module.bin")
+                            .to_string()
+                    });
+                    fs::write(&out, &r.body).unwrap_or_else(|e| fail(e.to_string()));
+                    println!("{name} {version} -> {out} ({} B, sha256 {sha})", r.body.len());
+                    if args.translate {
+                        translate_downloaded(&out, &r.body);
+                    }
+                }
+                Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
+                Err(e) => fail(e),
+            }
+        }
+        "put" => {
+            // swapsrv put <plik> --name N --version V  albo  put <nazwa> <wersja> <plik>
+            let (name, version, file) = if args.pos.len() >= 3 {
+                (args.pos[0].clone(), args.pos[1].clone(), args.pos[2].clone())
+            } else if args.pos.len() == 1 {
+                let file = args.pos[0].clone();
+                let name = args.name.clone().unwrap_or_else(|| {
+                    PathBuf::from(&file)
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "module".into())
+                });
+                let version = args.version.clone().unwrap_or_else(|| "0.1.0".into());
+                (name, version, file)
+            } else {
+                fail("usage: swapsrv put <plik> --name NAZWA --version WERSJA [--force]".into());
+            };
+            let data = fs::read(&file).unwrap_or_else(|e| fail(e.to_string()));
+            let base = PathBuf::from(&file)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "module.bin".into());
+            let mut headers = vec![("X-Sha256", swapsrv::sha256::sha256_hex(&data))];
+            if args.force {
+                headers.push(("X-Force", "1".to_string()));
+            }
+            if args.keep_extension {
+                headers.push(("X-Keep-Extension", "1".to_string()));
+            }
+            if let Some(sig) = &args.signature {
+                headers.push(("X-Signature", sig.clone()));
+            }
+            match request_ext(
+                &args.server,
+                "PUT",
+                &format!("/module/{name}/{version}/{base}"),
+                args.token.as_deref(),
+                &data,
+                &headers,
+            ) {
+                Ok(r) if r.status == 201 => println!("{}", String::from_utf8_lossy(&r.body)),
+                Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
+                Err(e) => fail(e),
+            }
+        }
+        other => fail(format!("nieznana komenda {other}, zobacz swapsrv --help")),
+    }
+}

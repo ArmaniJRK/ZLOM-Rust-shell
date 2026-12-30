@@ -1,0 +1,14 @@
+# CHANGELOG — Translations
+
+## 0.2.0 — 2026-12-30
+
+- 42 programy język2język: każda para spośród rust, py, kotlin,
+  node, c, cpp, ruby, z `--run`.
+- Automatyczne uruchamianie przy konflikcie języka w ZLOM-ie
+  i RDZA.
+
+## 0.1.0 — 2026-12-30
+
+- Tłumacze dwukierunkowe przez wspólną reprezentację IR:
+  Python, Kotlin, JavaScript/Node, C, C++, Ruby i Rust.
+- Biblioteka (`translate`, `to_rust`, `from_rust`) i CLI `translate`.

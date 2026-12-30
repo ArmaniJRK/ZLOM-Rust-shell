@@ -1,7 +1,7 @@
 //! Konfiguracja użytkownika: `~/.zlom/config.rdza`.
 //!
-//! Plik jest w własnym formacie z RDZA/COLA (patrz [`crate::format`]),
-//! tym samym, którego COLA używa zamiast TOML-a:
+//! Plik jest w własnym formacie z RDZA (patrz [`crate::format`]),
+//! tym samym, którego RDZA używa zamiast TOML-a:
 //!
 //! ```text
 //! shell {
@@ -379,7 +379,7 @@ pub fn apply(shell: &mut crate::shell::Shell, cfg: &Config) {
 pub fn example() -> String {
     "\
 # Konfiguracja ZLOM — zapisz jako ~/.zlom/config.rdza (chmod 600).
-# Format z RDZA/COLA: bloki shell / alias / env / plugins,
+# Format z RDZA: bloki shell / alias / env / plugins,
 # komentarze od #. Zmienne ze środowiska procesu mają
 # pierwszeństwo przed tym plikiem (np. ZLOM_THEME=color zlom).
 

@@ -1,0 +1,10 @@
+# RDZA: SWAPSRV jako rejestr pakietów/modułów.
+# Dodanie repozytorium (indeks = GET / z serwera):
+#   rdza repo add swapsrv http://127.0.0.1:7421
+# Instalacja modułu z SWAPSRV i publikacja pakietu:
+#   swapsrv get <nazwa> [wersja]
+#   swapsrv put <plik> --name <nazwa> --version <wersja>
+# Token publikacji: SWAPSRV_TOKEN. Transport Tor: rdza --tor ...
+registries {
+    swapsrv = "http://127.0.0.1:7421"
+}

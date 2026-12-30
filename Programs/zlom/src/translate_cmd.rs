@@ -464,6 +464,9 @@ pub fn shebang_language(content: &str) -> Option<Language> {
         Some(Language::JavaScript)
     } else if base.starts_with("kotlin") {
         Some(Language::Kotlin)
+    } else if base == "tcc" {
+        // #!/usr/bin/tcc -run — jedyny praktyczny shebang dla C.
+        Some(Language::C)
     } else if base == "rust-script" || base.starts_with("cargo") {
         Some(Language::Rust)
     } else {
@@ -637,7 +640,7 @@ pub fn not_found_hint(shell: &Shell, name: &str) -> Option<String> {
     if name.contains('/') {
         return None;
     }
-    let exts = ["py", "rb", "js", "kt", "c", "cpp"];
+    let exts = ["py", "rb", "js", "mjs", "kt", "kts", "c", "cpp", "cc", "cxx"];
     let mut dirs: Vec<PathBuf> = vec![PathBuf::from(".")];
     if let Some(path) = shell.get_var("PATH") {
         dirs.extend(path.split(':').filter(|d| !d.is_empty() && *d != ".").map(PathBuf::from));

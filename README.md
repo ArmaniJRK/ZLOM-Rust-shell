@@ -8,7 +8,63 @@ Zero zależności zewnętrznych — jedyny wyjątek to własny crate
 własne FFI do libc (`Programs/zlom/src/sys.rs`), bez crate'a `libc` —
 buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 
+
+## Architektura: rdzeń Rust, auto-tłumaczenie, transport Tor/HTTPS
+
+Zasada (Armani, 2026-12-30): **wszystkie programy mają rdzeń
+w Rust, a rdzeń Rust automatycznie tłumaczy wszystkie inne języki
+na Rust**. Reszta jest dodatkiem.
+
+- Rdzeń Rust wszędzie: powłoka `Programs/zlom` (czysty Rust, własne
+  FFI, zero zależności poza własnym crate'em Translations),
+  menedżer pakietów `Programs/rdza` (Rust) i `Translations/`
+  (Rust, zero zależności, działa offline — nie potrzebuje sieci).
+- Auto-tłumaczenie na Rust przy konflikcie języka: Translations
+  konwertuje Python, Kotlin, Node.js/JavaScript, C, C++ i Ruby
+  na Rust automatycznie — w ZLOM-ie przy uruchamianiu pliku
+  (`./skrypt.py`, `source plik.rb`, obcy shebang; interpreter
+  z shebanga obecny w PATH działa natywnie), a w RDZA przy
+  instalacji pakietu aplikacji (język z manifestu, rozszerzenie
+  entrypointa albo jego shebang). Wyłączenie:
+  `ZLOM_NO_AUTOTRANSLATE=1` / `RDZA_NO_AUTOTRANSLATE=1`.
+  Pokrycie: wszystkie sześć języków w obu programach
+  (rozszerzenia .py .kt/.kts .js/.mjs .c .cpp/.cc/.cxx .rb,
+  shebangi python/ruby/node/kotlin/tcc).
+- Transport Tor/HTTPS: RDZA pobiera indeksy i archiwa po HTTPS
+  (rustls), opcjonalnie przez Tora (SOCKS5, DNS też przez Tora):
+  `rdza transport-tor on|off|auto|status|test`, globalnie
+  `rdza --tor|--no-tor|--tor=auto <komenda>`, config
+  `transport { tor = auto socks5 = "127.0.0.1:9050" }`,
+  `RDZA_TOR=1|0|auto`. Adresy .onion zawsze idą przez Tora
+  (http dozwolone tylko dla .onion), a `tor_required = true`
+  zamyka fallback: bez Tora błąd, nigdy clearnet. W ZLOM-ie
+  builtin `tor on|off|status [host:port]` eksportuje
+  `ALL_PROXY=socks5h://127.0.0.1:9050` i `RDZA_TOR=1` komendom
+  potomnym (curl/wget/rdza); HTTPS bez Tora działa jak dotąd.
+
 Kod mieszka w katalogu `Programs/zlom/`.
+
+## Programs/rdza — menedżer pakietów RDZA
+
+W `Programs/rdza/` mieszka RDZA 0.7.0, menedżer pakietów
+w całości w Rust (binarka `rdza`). Korzysta automatycznie
+z Translations: pakiet aplikacji w Pythonie, Kotlinie, Node.js,
+C, C++ albo Ruby przy instalacji jest sam tłumaczony na Rust,
+kompilowany rustc i uruchamiany jako binarka (`rdza run`),
+bez interpretera. Wyłączenie: `RDZA_NO_AUTOTRANSLATE=1`.
+`rdza translate [--from LANG] [--to LANG] [PLIK]` tłumaczy
+dowolny plik. Builtin `rdza` w ZLOM-ie znajduje bundlowaną
+binarkę `Programs/rdza/target/release/rdza`, jak nie ma jej
+w PATH. Budowanie: `cd Programs/rdza && cargo build --release`
+(pierwsze budowanie pobiera zależności, wymaga sieci).
+
+RDZA 0.5.0 dokłada (moduł `Programs/rdza/src/polish.rs`): snapshoty
+zestawu pakietów (`snapshot create|list|restore|delete`), `why`,
+`size`, offline `bundle export|import` z manifestem SHA-256, keyring
+Ed25519 (`key add <plik.pub>`, trust full/marginal), `audit
+--network|--licenses`, `graph [--dot]`, `gc`, deklaratywny `apply
+<profil.rdza>`, `verify` i dziennik transakcji `~/.rdza/audit.log`
+(0600) pod `rdza history`. Szczegóły: `Programs/rdza/README.md`.
 
 ## Budowanie i uruchamianie
 
@@ -89,7 +145,7 @@ cargo test
   w globie/case/`[[ == ]]`, `coproc`, `read -s/-p/-t`, alias
   po `&&`/`||`/`|` w tej samej linii, `BASH_REMATCH` z grupami
   przechwytującymi własnego silnika regex, `printf -v` też do
-  map/elementów, builtin `cola` (passthrough do COLA z PATH).
+  map/elementów, builtin `rdza` (passthrough do RDZA z PATH).
 - Wtyczki: `~/.zlom/plugins/*.zlom` wczytywane przy starcie
   interaktywnym w kolejności alfabetycznej, z tą samą kontrolą
   właściciela/uprawnień co `.zlomrc`; `ZLOM_NO_PLUGINS=1` wyłącza.
@@ -103,7 +159,7 @@ cargo test
 - Benchmarki: `cargo run --release --example bench` w
   `Programs/zlom`; testy fuzz parsera w `tests/fuzz.rs`.
 
-- Moduły z RDZA/COLA wkompilowane w powłokę (0.4.0): format
+- Moduły z RDZA wkompilowane w powłokę (0.4.0): format
   `.rdza`, TUI i i18n. Konfiguracja `~/.zlom/config.rdza`
   w formacie .rdza, wczytywana przy starcie REPL z kontrolą
   właściciela/uprawnień jak `.zlomrc`; zmienne środowiska mają
@@ -131,10 +187,10 @@ plugins {
 
 - i18n: komunikaty powłoki po polsku albo angielsku,
   `ZLOM_LANG=pl|en`, potem `LANG`, domyślnie polski (inaczej niż
-  w COLA, gdzie domyślny był angielski). Pokrycie: błędy komend,
+  w RDZA, gdzie domyślny był angielski). Pokrycie: błędy komend,
   strażnik, powiadomienia o zadaniach, nagłówek help, opcje CLI,
   config/TUI; opisy builtinów w `help` zostają po polsku.
-- `tui`: pełnoekranowy przeglądacz z COLA (bez crossterma, ANSI
+- `tui`: pełnoekranowy przeglądacz z RDZA (bez crossterma, ANSI
   + własne FFI): zakładki Historia / Pliki / Zadania (Tab, 1/2/3),
   `/` szuka w historii, Enter wykonuje komendę albo robi cd
   na katalogu, `q`/Esc wychodzi. Wymaga terminala.
@@ -236,10 +292,10 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 - `Programs/zlom/src/sandbox.rs` — limity zasobów i timeout.
 - `Programs/zlom/src/audit.rs` — dziennik audytu opt-in.
 - `Programs/zlom/src/regex.rs` — silnik regex dla [[ =~ ]].
-- `Programs/zlom/src/format/` — format .rdza z RDZA/COLA.
+- `Programs/zlom/src/format/` — format .rdza z RDZA.
 - `Programs/zlom/src/config.rs` — ~/.zlom/config.rdza, builtin config.
-- `Programs/zlom/src/i18n.rs` — komunikaty PL/EN z RDZA/COLA.
-- `Programs/zlom/src/tui.rs` — przeglądacz TUI z RDZA/COLA.
+- `Programs/zlom/src/i18n.rs` — komunikaty PL/EN z RDZA.
+- `Programs/zlom/src/tui.rs` — przeglądacz TUI z RDZA.
 - `Programs/zlom/tests/integration.rs` — testy end-to-end binarki.
 - `Programs/zlom/tests/fuzz.rs` — testy fuzz parsera i sandboxa.
 - `Programs/zlom/examples/bench.rs` — benchmarki startu i wykonania.
@@ -248,3 +304,47 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 ## Licencja
 
 MIT, patrz `LICENSE`.
+
+## COLA — jeden backend, zwykły program
+
+Backend budowania nazywa się COLA (działa jak dawna OdRdza, ale to
+jeden backend o nazwie cola; legacy deskryptor `OdRdza.rdza` jest
+czytany tylko jako zgodność konfiguracji). Deskryptor: `Cola.rdza`.
+
+    cola build|test|install|clean|deps|configure|check|package|rebuild [--dir KATALOG]
+    cola build
+    cola apk build|check|install|run   # APK przez cargo-apk, przykład examples/cola-apk
+    cola build --apk                   # skrót APK
+    cola chimera                   # Chimera CI: pipeline z bloku chimera w Cola.rdza
+    cola maltego export [-o PLIK]  # encje i transformy Maltego grafu pakietów
+
+COLA stoi w miejscu cargo i make: komendy cargo (build --release,
+check, test, run, add, remove, update, search, publish --yes, init,
+new, fmt, clippy, doc, bench, tree, metadata, login/logout, help
+<KOMENDA>) deleguje do prawdziwego cargo z tymi samymi argumentami
+i kodem wyjścia; komendy make (cola bez argumentów = cel domyślny,
+cola <CEL>, -j N, -C KATALOG, -f PLIK, VAR=wartość) obsługuje przez
+make albo deskryptor Cola.rdza. Priorytet: flagi cargo idą do cargo,
+bez flag Cola.rdza wygrywa z Cargo.toml, a Cargo.toml z Makefile.
+Postawienie w miejscu cargo: alias cargo=cola albo wrapper
+Programs/rdza/scripts/cargo w PATH (cola --install-alias). COLA nie
+reimplementuje wnętrzności cargo/rustc — deleguje do nich.
+
+Program `cola`: binarka Rust `src/bin/cola.rs` (cargo build --release
+daje target/release/cola) albo wrapper `scripts/cola` do ~/.local/bin.
+Obcy entrypoint (main.py, main.rb, ...) tłumaczy się automatycznie
+na Rust przed buildem. Rdzeń Rust, transport Tor/HTTPS jak w RDZA.
+
+## SWAPSRV — serwer modułów
+
+W `Programs/swapsrv/` mieszka SWAPSRV 0.1.0, dwukierunkowy serwer
+modułów/bibliotek w Rust (deskryptor `Programs/SWAPSRV.arm21`).
+Drugi program pobiera moduł albo publikuje własny przez port
+127.0.0.1:7421: `swapsrv list|info|get|put`, publikacja z tokenem
+i zgodą w configu, weryfikacja SHA-256, brak cichego nadpisywania
+(409/--force), audit log. Builtin `swapsrv` w ZLOM-ie, rejestr
+dla RDZA (`rdza repo add swapsrv http://127.0.0.1:7421`), akcje
+publish/fetch dla COLA, `swapsrv get --translate` tłumaczy obcy
+moduł na Rust. Pliki po wyjściu z rdza albo cola domyślnie dostają
+rozszerzenie `.rdza` (opt-out `--keep-extension` /
+`RDZA_KEEP_EXTENSION=1`). Szczegóły: `Programs/swapsrv/README.md`.

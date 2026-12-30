@@ -1,18 +1,59 @@
 # Changelog
 
+## Unreleased
+
+- SWAPSRV 0.1.0 (Programs/swapsrv): dwukierunkowy serwer modułów,
+  publikacja z tokenem i zgodą, SHA-256, 409/--force, audit log,
+  builtin swapsrv w ZLOM-ie, integracja RDZA/COLA/Translations,
+  rozszerzenie .rdza domyślnie dla artefaktów rdza/cola.
+
+- COLA w miejscu cargo i make: te same komendy co cargo
+  (delegacja do prawdziwego cargo, publish --yes) i make (cel
+  domyślny, -j, -C, -f, VAR=wartość), APK cola apk run i
+  cola build --apk, wrapper scripts/cargo.
+
+- COLA jako osobny program `cola <akcja>`, bez podkomendy cola w rdza.
+
+- RDZA 0.7.0: backend budowania nazywa się COLA (jeden backend,
+  działa jak dawna OdRdza; legacy OdRdza.rdza czytany tylko jako
+  zgodność konfiguracji), program cola (binarka Rust + wrapper
+  scripts/cola), deskryptor Cola.rdza, cola apk build|check|install
+  przez cargo-apk (examples/cola-apk), moduł Chimera CI
+  (cola chimera, pipeline z deskryptora, artefakty, raport), moduł
+  Maltego (cola maltego export), auto-tłumaczenie obcych
+  entrypointów na Rust przed buildem.
+
+
+- Architektura (2026-12-30): rdzeń Rust wszędzie, rdzeń Rust
+  automatycznie tłumaczy Python/Kotlin/Node/C/C++/Ruby na Rust
+  przy konflikcie języka (ZLOM wykonanie, RDZA instalacja),
+  transport Tor/HTTPS. RDZA 0.6.0: tor=auto, socks5 w configu,
+  RDZA_TOR, --tor/--no-tor, .onion zawsze przez Tora,
+  tor_required fail-closed. ZLOM 0.5.0: builtin tor on|off|status.
+
+- Programs/rdza 0.4.0: obsługa pakietów jak apt/pkg (update/upgrade,
+  purge, autoremove, depends/rdepends, policy, hold/pin, sbom,
+  completions), instalacja z archiwów .deb/.tar.*/.zip/.7z/.rar/
+  .rpm/.apk/.AppImage i rdza pack.
+
+- Programs/rdza: menedżer pakietów RDZA 0.3.0 w całości
+  w Rust, z automatycznym tłumaczeniem pakietów obcych języków
+  na Rust przez Translations przy instalacji; builtin rdza
+  w ZLOM-ie znajduje bundlowaną binarkę.
+
 ## 0.4.0 — 2026-12-30
 
-Moduły z RDZA/COLA wkompilowane w powłokę: format .rdza, TUI, i18n.
+Moduły z RDZA wkompilowane w powłokę: format .rdza, TUI, i18n.
 
-- Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA/COLA):
+- Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA):
   motyw, prompt PS1, rozmiar historii, podpowiedzi, podświetlanie,
   aliasy, env, wtyczki; kontrola właściciela jak .zlomrc,
   środowisko wygrywa z plikiem. Builtin config / config init /
   config edit / config path.
-- i18n PL/EN z RDZA/COLA: ZLOM_LANG, potem LANG, domyślnie polski;
+- i18n PL/EN z RDZA: ZLOM_LANG, potem LANG, domyślnie polski;
   błędy komend, strażnik, zadania, help, CLI, config/TUI.
 - tui: pełnoekranowy przeglądacz historii/plików/zadań
-  (adaptacja TUI COLA bez crossterma, ANSI + własne FFI).
+  (adaptacja TUI RDZA bez crossterma, ANSI + własne FFI).
 
 ## 0.3.0 — 2026-12-30
 
@@ -23,7 +64,7 @@ bezpieczeństwo i niezawodność.
   motywy promptu z prawym promptem (godzina, gałąź gita), Ctrl-R.
 - Tablice asocjacyjne, nameref, extglob, coproc, read -s/-t,
   alias po operatorach, BASH_REMATCH z grupami (własny regex),
-  builtin cola, obcy shebang bez rozszerzenia.
+  builtin rdza, obcy shebang bez rozszerzenia.
 - Wtyczki ~/.zlom/plugins z kontrolą właściciela.
 - Sandbox skryptów: limity zasobów, timeout, czyste środowisko.
 - Audyt opt-in ZLOM_AUDIT, testy fuzz parsera, benchmarki.

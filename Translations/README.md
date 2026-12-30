@@ -4,7 +4,9 @@ Dwukierunkowe tłumacze między **Rustem, Pythonem, Kotlinem,
 JavaScriptem (Node.js), C, C++ i Ruby**, w całości napisane w Rust,
 zero zależności zewnętrznych. Programy mogą z nich korzystać jako
 biblioteki i automatycznie tłumaczyć skrypty oraz programy napisane
-w innym języku na Rust — i odwrotnie.
+w innym języku na Rust — i odwrotnie. Rdzeń jest offline:
+nie potrzebuje sieci ani transportu Tor/HTTPS; sieć obsługują
+programy, które go wołają (ZLOM, RDZA).
 
 ## Architektura
 

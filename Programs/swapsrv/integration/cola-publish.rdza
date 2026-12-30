@@ -1,0 +1,15 @@
+# COLA: publikacja artefaktu po budowaniu i pobieranie zależności.
+# W deskryptorze Cola.rdza dodaj akcję publish:
+publish {
+    step {
+        program = "swapsrv"
+        args = ["put", "target/release/module.bin", "--name", "module", "--version", "0.1.0"]
+    }
+}
+
+fetch {
+    step {
+        program = "swapsrv"
+        args = ["get", "module", "0.1.0", "--translate"]
+    }
+}

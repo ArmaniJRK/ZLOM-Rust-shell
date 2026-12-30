@@ -1,0 +1,218 @@
+# Historia zmian
+
+## Unreleased
+
+- Moduł meth (wąski): rdza meth analyze, metadata ELF/PE/APK,
+  sekcje z entropią, stringi, importy. Bez sygnatur payloadów.
+
+
+- Moduł autopsy: rdza autopsy analyze/timeline/hash, analiza
+  plików i pakietów (magic bytes, SHA-256, entropia, stringi,
+  ELF/PE, tar/zip/deb, duplikaty, timeline). Usunięte częściowe
+  edycje meth, które łamały build (brak modułu meth.rs).
+
+
+- COLA w miejscu cargo i make: komendy cargo delegowane do
+  prawdziwego cargo (te same argumenty i kod wyjścia, publish
+  wymaga --yes), komendy make (cel domyślny, cele, -j, -C, -f,
+  VAR=wartość), APK w Rust cola apk build|check|install|run i
+  cola build --apk, alias/wrapper scripts/cargo
+  (cola --install-alias), docs/cola.pl.md.
+
+- COLA wywoływana jako osobny program `cola <akcja>`; nie ma
+  podkomendy cola/chimera/maltego w rdza. Logika COLA w bibliotece
+  src/lib.rs, binarka cola nie woła programu rdza.
+
+- RDZA 0.7.0: backend budowania nazywa się COLA (jeden backend,
+  działa jak dawna OdRdza; legacy OdRdza.rdza czytany tylko jako
+  zgodność konfiguracji), program cola (binarka Rust + wrapper
+  scripts/cola), deskryptor Cola.rdza, cola apk build|check|install
+  przez cargo-apk (examples/cola-apk), moduł Chimera CI
+  (cola chimera, pipeline z deskryptora, artefakty, raport), moduł
+  Maltego (cola maltego export), auto-tłumaczenie obcych
+  entrypointów na Rust przed buildem.
+
+
+- Backend budowania: trait BuildBackend i rejestr w src/backend.rs
+  (cola, cargo, cmake, make, script, npm, gradle, python),
+  nowy backend script (build.sh/test.sh/install.sh/clean.sh),
+  komendy rdza backend list|new <nazwa>|detect|run
+  <build|test|install|clean>, szablon src/backend_template.rs,
+  przykład examples/backend-przyklad, docs/backend.md PL+EN.
+
+- RDZA 0.6.0: transport Tor/HTTPS domknięty — tor = true|false|auto
+  w configu (transport { tor = auto socks5 = "127.0.0.1:9050"
+  tor_required = false }), RDZA_TOR=1|0|auto, RDZA_TOR_REQUIRED,
+  globalne flagi --tor/--no-tor/--tor=auto, .onion zawsze przez
+  Tora (http tylko .onion, repo add przyjmuje onion), tor_required
+  fail-closed bez clearnetu, jasny błąd gdy Tor nie działa.
+  Auto-tłumaczenie: shebang entrypointa bez rozszerzenia i obcy
+  entrypoint przy language=rust też tłumaczone na Rust.
+
+- RDZA 0.5.0 (polish, moduł src/polish.rs): snapshot create/list/
+  restore/delete (generacje zestawu, diff, -y/potwierdzenie, journal),
+  why (łańcuch required-by), size, bundle export/import offline
+  (archiwa z cache + wycinek indeksu + manifest.rdza z SHA-256,
+  weryfikacja przed instalacją), key add <plik.pub>/list/remove
+  (keyring ~/.rdza/keyring.rdza, trust full/marginal, fingerprint
+  SHA-256, używany przy weryfikacji indeksu), audit --network
+  (statyczny audyt usług/demonów/portów, własny system) i
+  audit --licenses, graph [--dot], gc [--dry-run] (dedup po hashu),
+  apply <profil.rdza> (install/remove/hold, idempotentnie), verify,
+  dziennik transakcji ~/.rdza/audit.log (0600, allowlista bez
+  sekretów) pod rdza history, skrypty maintainerów: whitelist
+  środowiska + cwd pakietu + timeout 30 s. Manifest: opcjonalne
+  package.license. Niezintegrowane: P2P LAN, delta updates,
+  reproducible builds, kod IoT wprost, getit (powody
+  w README).
+
+- RDZA 0.4.0: obsługa pakietów jak apt/pkg (update/upgrade osobno,
+  purge, autoremove, depends/rdepends, policy, hold/unhold, pin,
+  list --upgradable, clean/autoclean, source, build-dep, sbom,
+  completions, moo), resolver z konfliktami/provides/recommends/
+  suggests, baza statusu status.rdza, skrypty maintainerów za zgodą,
+  conffiles, priorytety repozytoriów, cache offline, równoległe
+  pobieranie. Instalacja z archiwów: .deb, .rpm, .apk, .tar,
+  .tar.gz/.bz2/.xz/.zst/.lz4, .zip, .7z, .rar, .gz/.bz2/.xz/.zst/.lz4,
+  .AppImage, .flatpak/.snap przez narzędzia systemowe; rdza pack
+  tworzy .tar.gz i .deb.
+
+- Kopie w repo ZLOM Programs/rdza; automatyczne tłumaczenie pakietów obcych języków na Rust przez Translations (RDZA_NO_AUTOTRANSLATE=1 wyłącza), rdza translate.
+
+Dokument opisuje funkcje i etapy rozwoju projektu RDZA, RDZA, OdRdza oraz
+dołączonego prototypu ZŁOM. Nie zmienia ani nie rekonstruuje historii commitów
+Git.
+
+---
+
+## Unreleased
+
+### RDZA — CLI i zarządzanie pakietami
+
+- Rozwój programu CLI w Rust pod nazwą `rdza` w ekosystemie RDZA.
+- Polecenia pakietowe:
+`install`, `remove/uninstall`, `update/upgrade`, `search`, `info/show`,
+`list/ls`, `refresh`, `plan`, `repo`, `key`, `profile`, `doctor`, `lock`,
+`sync`, `history`, `download`, `outdated`, `check`, `freeze`, `cache`, `run` i
+`registry`.
+- Manifesty `rdza.rdza` we własnym formacie RDZA opisują: rodzaj pakietu,
+język, target, punkt wejścia, zależności i wymagania środowiska hosta.
+- Konfiguracja, profile, moduły audytu, lockfile i deskryptor OdRdza także
+są we własnym formacie; zależność od crate'a `toml` usunięta. Stare pliki
+`.toml` dają jasną podpowiedź przepisania na `.rdza`.
+- Wiele rejestrów HTTPS, wersjonowanie semver, rekurencyjne rozwiązywanie
+zależności oraz plik blokady `rdza.lock`.
+- Plany instalacji z kontrolą wstępną oraz wycofywanie nowych pakietów
+po niepowodzeniu transakcji.
+- Ochrona zależności odwrotnych, historia transakcji, profile pakietów
+i zarządzanie pamięcią podręczną.
+- Interfejs TUI w stylu aptitude: wyszukiwanie, filtrowanie, odświeżanie,
+instalacja i usuwanie po potwierdzeniu.
+
+### Integralność, kryptografia i bezpieczeństwo
+
+- Weryfikacja SHA-256 archiwów przed ekstrakcją oraz walidacja ścieżek.
+- Opcjonalne podpisy indeksu Ed25519 i zarządzanie zaufanymi kluczami.
+- Szyfrowanie plików w formacie age z użyciem hasła.
+Istniejące pliki nie są nadpisywane, a nowe pliki Unix otrzymują uprawnienia
+`0600`.
+- Opcjonalny transport Tor SOCKS5 dla żądań HTTP(S) RDZA dotyczących
+indeksów i archiwów.
+- Audyt narzędzi i modułów z raportami tekstowymi lub JSON.
+Uruchamianie skonfigurowanych kontroli wymaga jawnego trybu.
+
+### OdRdza i budowanie
+
+- Backend cyklu życia projektu OdRdza konfigurowany plikiem
+`OdRdza.rdza`.
+- Dostępne akcje:
+`deps`, `configure`, `build`, `test`, `check`, `install`, `package`, `clean` i
+`rebuild`.
+- Wspólny wybór ścieżek budowania: Cargo, CMake, Make, npm, Python,
+Gradle/Kotlin i OdRdza.
+- Kontrola narzędzi przez PATH oraz bibliotek przez pkg-config.
+Kroki recepty uruchamiane są bez pośrednictwa powłoki.
+
+### Translacja i interoperacyjność
+
+- Rejestr 30 kierunkowych tras między językami:
+C, Node.js, Python, Rust, Kotlin i Ruby.
+- Polecenia `rdza translate routes` i `rdza translate plan`.
+- Konwencja nazw modułów: `<źródło>2<cel>`.
+- Eksperymentalny adapter Python → Rust dla ograniczonego podzbioru
+składni, w tym typowanych funkcji i wybranych konstrukcji if/else.
+- Dokumentacja reprezentacji pośredniej, zachowania semantyki
+i integracji bibliotek.
+
+**Status implementacji:** 30 wpisów w rejestrze nie oznacza 30 gotowych
+translatorów. Python → Rust jest eksperymentalny. Pozostałe trasy są
+zarejestrowane, ale niezaimplementowane.
+
+### Android
+
+- Określono kierunek Rust-first: Android ABI, Android NDK, JNI/
+NativeActivity oraz pakowanie i podpisywanie APK narzędziami Android SDK.
+
+**Status:** jest to architektura docelowa, a nie deklaracja ukończonego,
+uniwersalnego pipeline'u APK.
+
+### ZŁOM — niezależna powłoka
+
+- Dodano niezależny prototyp powłoki systemowej ZŁOM napisanej w Rust.
+- Początkowe komponenty obejmują parser poleceń oraz moduły
+`sender`, `receiver`, `protocol` i `security`.
+
+**Status:** prototyp nie jest kompletną powłoką systemową. Wspólny kanał
+`/swap` pozostaje osobnym przyszłym komponentem, który wymaga wcześniejszego
+uzgodnienia protokołu.
+
+---
+
+### Integracje i narzędzia zewnętrzne
+
+- Przywrócono osobny katalog integracji i statusów narzędzi.
+- Udokumentowano backendy Cargo, CMake, Make, npm, Python,
+Gradle/Kotlin i OdRdza oraz kontrolę bibliotek przez pkg-config.
+- Rozdzielono sondy Chimera Linux i Nikto, lokalny adapter Maltego
+oraz katalog metadanych Metasploit.
+- Wyraźnie oznaczono Autopsy, The Sleuth Kit, bulk_extractor,
+hashdeep i binwalk jako niepotwierdzone / planowane adaptery.
+- Dodano opis zależności Rust i sposób rejestrowania dodatkowych
+narzędzi przez rdza-modules.rdza.
+
+Szczegóły: [Integracje i narzędzia](docs/integrations-and-tools.md).
+
+## v0.1.2 — prerelease
+
+- Zachowano materiały i artefakty dystrybucyjne oznaczone `v0.1.2`.
+- Repozytorium zawiera binarium i archiwum Android aarch64 oraz pliki
+sum SHA-256.
+- Zakres wydania opisuje
+[dokument wydania](releases/v0.1.2/RELEASE_NOTES_v0.1.2.md).
+
+---
+
+## Wcześniejszy rozwój
+
+- Wydzielenie menedżera pakietów Rust do samodzielnego repozytorium.
+- Dodanie modułu budowania i wspólnego interfejsu budowania.
+- Dokumentacja polska i angielska oraz kontrole CI dla Rust.
+- Stopniowe porządkowanie nazewnictwa i rozdzielenie odpowiedzialności
+RDZA, RDZA i OdRdza.
+
+---
+
+## Znaczenie statusów
+
+- **Zaimplementowane** — funkcja ma kod w bieżącej gałęzi.
+- **Eksperymentalne** — działa w ograniczonym zakresie; nie oznacza
+pełnej zgodności ani gotowości produkcyjnej.
+- **Zarejestrowane / planowane** — istnieje wpis, opis lub kierunek,
+ale implementacja nie jest kompletna.
+- **Docelowe** — opisuje planowaną architekturę, nie aktualną gwarancję
+funkcjonalności.
+
+---
+
+Historia commitów pozostaje nienaruszona. Ten changelog porządkuje jej
+znaczenie na poziomie funkcji i etapów projektu.

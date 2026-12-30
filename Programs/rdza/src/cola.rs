@@ -1,0 +1,849 @@
+//! COLA: jeden backend budowania RDZA, działa jak dawna OdRdza, ale
+//! nazywa się COLA. Zwykły program `cola` (binarka `src/bin/cola.rs`
+//! albo wrapper `scripts/cola`), deskryptor `Cola.rdza`; legacy
+//! `OdRdza.rdza` czytany tylko jako zgodność konfiguracji.
+//!
+//! COLA stoi w miejscu cargo: komendy jak cargo (build, check, test,
+//! run, add, publish, ...) deleguje do prawdziwego cargo z tymi samymi
+//! argumentami i kodem wyjścia, komendy jak make (cel domyślny, -j,
+//! -C, -f, VAR=wartość, cele z Makefile) obsługuje przez make albo
+//! deskryptor Cola.rdza, a APK buduje w Rust przez cargo-apk
+//! (`cola apk build`, skrót `cola build --apk`). COLA nie reimplementuje
+//! wnętrzności cargo/rustc — deleguje do nich.
+//!
+//! Moduły: Chimera CI (pipeline z deskryptora), Maltego (eksport encji
+//! i transformów grafu pakietów), budowanie APK przez cargo-apk oraz
+//! automatyczne tłumaczenie obcych entrypointów na Rust przed buildem.
+//! Rdzeń Rust, transport Tor/HTTPS jak w RDZA.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+/// Komendy tylko cargo: zawsze delegowane do cargo.
+pub const CARGO_COMMANDS: &[&str] = &[
+    "add", "remove", "update", "search", "publish", "login", "logout",
+    "init", "new", "bench", "fetch", "tree", "metadata", "doc", "fmt",
+    "clippy", "run", "fix", "generate-lockfile", "locate-project",
+    "pkgid", "report", "rustc", "rustdoc", "yank", "owner", "vendor",
+    "verify-project",
+];
+
+/// Komendy wspólne cargo i deskryptora Cola.rdza.
+pub const SHARED_COMMANDS: &[&str] =
+    &["build", "check", "test", "clean", "install", "package"];
+
+/// Flagi oznaczające intencję cargo przy komendzie wspólnej.
+const CARGO_FLAGS: &[&str] = &[
+    "--release", "--target", "--features", "--all-features",
+    "--no-default-features", "-p", "--package", "--all", "--workspace",
+    "--manifest-path", "--locked", "--offline", "--frozen", "--verbose",
+    "-v", "-q", "--quiet", "--bin", "--lib", "--example", "--examples",
+    "--tests", "--benches", "--all-targets", "--profile", "--timings",
+    "--path", "--git", "--root", "--version", "--registry", "--index",
+    "--branch", "--tag", "--rev", "--force", "--list", "--doc",
+    "--message-format", "--color", "--config", "-Z", "--future-incompat",
+    "--exclude", "--keep-going", "--no-deps", "--open", "--document-private-items",
+];
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectKind {
+    pub descriptor: bool,
+    pub cargo_toml: bool,
+    pub makefile: bool,
+    pub apk: bool,
+}
+
+impl ProjectKind {
+    pub fn detect(root: &Path) -> Self {
+        Self {
+            descriptor: descriptor_path(root).is_some(),
+            cargo_toml: root.join("Cargo.toml").is_file(),
+            makefile: ["Makefile", "makefile", "GNUmakefile"]
+                .iter()
+                .any(|n| root.join(n).is_file()),
+            apk: is_apk_project(root),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Route {
+    Cargo(Vec<String>),
+    Descriptor(String, Vec<String>),
+    Make(Vec<String>),
+    Apk(String, Vec<String>),
+    Chimera(Vec<String>),
+    Maltego(Vec<String>),
+    Help(Option<String>),
+    InstallAlias,
+    Error(String),
+}
+
+fn is_var(arg: &str) -> bool {
+    arg.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+fn has_cargo_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        CARGO_FLAGS.contains(&a.as_str())
+            || CARGO_FLAGS
+                .iter()
+                .any(|f| a.starts_with(&format!("{f}=")))
+    })
+}
+
+/// Czysty routing komend cola: cargo / deskryptor / make / apk.
+/// `args` bez -C/--dir (katalog wyciągnięty wcześniej).
+pub fn route(args: &[String], project: ProjectKind) -> Route {
+    if args.is_empty() {
+        // Jak make bez celu: cel domyślny projektu.
+        if project.descriptor {
+            return Route::Descriptor("build".into(), Vec::new());
+        }
+        if project.makefile {
+            return Route::Make(Vec::new());
+        }
+        if project.cargo_toml {
+            return Route::Cargo(vec!["build".into()]);
+        }
+        return Route::Error(
+            "cola: brak Cola.rdza, Makefile i Cargo.toml w katalogu (cola --help)".into(),
+        );
+    }
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    match cmd {
+        "chimera" => return Route::Chimera(rest.to_vec()),
+        "maltego" => return Route::Maltego(rest.to_vec()),
+        "apk" => {
+            let action = rest.first().map(String::as_str).unwrap_or("build");
+            let extra = if rest.is_empty() { Vec::new() } else { rest[1..].to_vec() };
+            return Route::Apk(action.to_string(), extra);
+        }
+        "--install-alias" => return Route::InstallAlias,
+        "help" | "--help" | "-h" => {
+            return match rest.first() {
+                Some(topic)
+                    if CARGO_COMMANDS.contains(&topic.as_str())
+                        || SHARED_COMMANDS.contains(&topic.as_str()) =>
+                {
+                    Route::Cargo(vec!["help".into(), topic.clone()])
+                }
+                other => Route::Help(other.cloned()),
+            };
+        }
+        _ => {}
+    }
+    // Make: -f plik, zmienne VAR=wartość, albo same cele przy Makefile.
+    if cmd == "-f" || is_var(cmd) {
+        return Route::Make(args.to_vec());
+    }
+    if args.iter().any(|a| is_var(a)) && project.makefile && !project.cargo_toml {
+        return Route::Make(args.to_vec());
+    }
+    if CARGO_COMMANDS.contains(&cmd) {
+        if cmd == "publish"
+            && !rest.iter().any(|a| a == "--yes" || a == "--dry-run")
+        {
+            return Route::Error(
+                "cola publish: publikacja jest nieodwracalna; dodaj --yes (albo --dry-run do próby)".into(),
+            );
+        }
+        let cleaned: Vec<String> =
+            args.iter().filter(|a| *a != "--yes").cloned().collect();
+        return Route::Cargo(cleaned);
+    }
+    if SHARED_COMMANDS.contains(&cmd) {
+        if rest.iter().any(|a| a == "--apk") {
+            let action = match cmd {
+                "build" => "build",
+                "check" => "check",
+                "install" => "install",
+                other => {
+                    return Route::Error(format!(
+                        "cola {other} --apk: --apk działa z build|check|install"
+                    ))
+                }
+            };
+            let extra: Vec<String> =
+                rest.iter().filter(|a| *a != "--apk").cloned().collect();
+            return Route::Apk(action.into(), extra);
+        }
+        if has_cargo_flag(rest) {
+            return Route::Cargo(args.to_vec());
+        }
+        if project.descriptor {
+            return Route::Descriptor(cmd.to_string(), rest.to_vec());
+        }
+        if project.cargo_toml {
+            return Route::Cargo(args.to_vec());
+        }
+        if project.makefile {
+            return Route::Make(args.to_vec());
+        }
+        return Route::Cargo(args.to_vec());
+    }
+    if crate::descriptor::actions().contains(&cmd) {
+        // deps/configure/rebuild: tylko deskryptor.
+        return Route::Descriptor(cmd.to_string(), rest.to_vec());
+    }
+    if project.makefile {
+        // Cel z Makefile, też kilka celów naraz jak w make.
+        return Route::Make(args.to_vec());
+    }
+    // Nieznana komenda: zewnętrzna podkomenda cargo (cargo-<nazwa>).
+    Route::Cargo(args.to_vec())
+}
+
+/// Wyciąga -C/--dir z argumentów; reszta bez zmian.
+fn split_root(args: &[String]) -> (PathBuf, Vec<String>) {
+    let mut root = PathBuf::from(".");
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if (args[i] == "-C" || args[i] == "--dir") && i + 1 < args.len() {
+            root = PathBuf::from(&args[i + 1]);
+            i += 2;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    (root, rest)
+}
+
+fn find_tool(env_key: &str, name: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(env_key) {
+        return Some(PathBuf::from(path));
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            // Pomiń własny wrapper scripts/cargo, żeby nie zapętlić.
+            if name == "cargo"
+                && fs::read_to_string(&candidate)
+                    .map(|t| t.contains("COLA_REAL_CARGO"))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Delegacja do narzędzia z tymi samymi argumentami; zwraca kod wyjścia.
+fn delegate(env_key: &str, name: &str, args: &[String], root: &Path) -> Result<i32, String> {
+    let program = find_tool(env_key, name).ok_or_else(|| {
+        format!(
+            "cola: brak programu {name} w PATH; cola deleguje komendy {name} do prawdziwego {name} (zainstaluj {name} albo ustaw {env_key})"
+        )
+    })?;
+    let status = Command::new(&program)
+        .args(args)
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("cola: nie mogę uruchomić {}: {e}", program.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub const HELP_PL: &str = "\
+COLA — backend budowania w miejscu cargo i make, rdzeń Rust
+
+UŻYCIE:
+  cola [KOMENDA] [OPCJE]
+  cola                     cel domyślny (jak make): Cola.rdza, Makefile albo cargo build
+
+KOMENDY CARGO (delegowane do prawdziwego cargo, te same argumenty):
+  cola build [--release] [--target T] [--features F] [-p PAKIET]
+  cola check | test | run [-- ARGUMENTY] | bench | doc | fmt | clippy
+  cola add|remove <PAKIET> | update | search <TEKST> | tree | metadata
+  cola init|new <NAZWA> | fetch | package | install --path .
+  cola publish --yes       publikacja wymaga --yes (albo --dry-run)
+  cola login|logout        token przez cargo
+  cola help <KOMENDA>      pomoc cargo dla komendy
+
+KOMENDY MAKE / DESKRYPTORA Cola.rdza:
+  cola deps|configure|build|test|check|install|package|clean|rebuild
+  cola <CEL> [CEL...]      cel z Makefile
+  cola -C KATALOG | -f PLIK | -j N | VAR=wartość
+
+APK W RUST (cargo-apk):
+  cola apk build|check|install|run
+  cola build --apk         skrót
+
+MODUŁY:
+  cola chimera             Chimera CI z bloku chimera w Cola.rdza
+  cola maltego export      encje i transformy Maltego
+  cola --install-alias     jak postawić cola w miejscu cargo
+  cola --version
+
+Priorytet: flagi cargo (--release, -p, ...) idą do cargo; bez flag
+projekt z Cola.rdza buduje deskryptor, z Cargo.toml cargo, z Makefile
+make. COLA deleguje do cargo/make, nie reimplementuje ich wnętrzności.";
+
+pub const HELP_EN: &str = "\
+COLA — build backend standing in for cargo and make, Rust core
+
+USAGE:
+  cola [COMMAND] [OPTIONS]
+  cola                     default target (like make)
+
+CARGO COMMANDS (delegated to real cargo, identical arguments):
+  cola build [--release] [--target T] [--features F] [-p PACKAGE]
+  cola check | test | run [-- ARGS] | bench | doc | fmt | clippy
+  cola add|remove <PACKAGE> | update | search | tree | metadata
+  cola init|new <NAME> | fetch | package | install --path .
+  cola publish --yes       publishing requires --yes (or --dry-run)
+  cola login|logout        token via cargo
+  cola help <COMMAND>      cargo help for the command
+
+MAKE / Cola.rdza DESCRIPTOR COMMANDS:
+  cola deps|configure|build|test|check|install|package|clean|rebuild
+  cola <TARGET>...         Makefile target
+  cola -C DIR | -f FILE | -j N | VAR=value
+
+APK IN RUST (cargo-apk):
+  cola apk build|check|install|run
+  cola build --apk         shortcut
+
+MODULES:
+  cola chimera             Chimera CI from the chimera block
+  cola maltego export      Maltego entities and transforms
+  cola --install-alias     put cola in place of cargo
+  cola --version
+
+Priority: cargo flags (--release, -p, ...) go to cargo; without flags
+a Cola.rdza project builds via the descriptor, Cargo.toml via cargo,
+Makefile via make. COLA delegates to cargo/make; it does not
+reimplement their internals.";
+
+fn install_alias_text() -> String {
+    "Postaw cola w miejscu cargo:\n\n\
+     ZLOM / bash / sh:\n  alias cargo=cola\n\n\
+     Albo wrapper scripts/cargo z tego repo w PATH przed prawdziwym cargo:\n  \
+     cp Programs/rdza/scripts/cargo ~/.local/bin/cargo\n  \
+     chmod +x ~/.local/bin/cargo\n\n\
+     Wrapper sam znajduje prawdziwe cargo dalej w PATH i ustawia\n\
+     COLA_REAL_CARGO, więc cola deleguje do niego bez zapętlenia.\n\
+     COLA nie reimplementuje cargo/rustc — deleguje komendy cargo\n\
+     do prawdziwego cargo z tymi samymi argumentami i kodem wyjścia."
+        .to_string()
+}
+
+/// Program `cola`: komendy cargo, make, deskryptora i modułów.
+/// Zwraca kod wyjścia delegowanego narzędzia.
+pub fn cola_command(args: &[String]) -> Result<i32, String> {
+    let (root, rest) = split_root(args);
+    let project = ProjectKind::detect(&root);
+    // Konflikt języka: obcy entrypoint bez Cargo.toml — cola
+    // build|run|test|check tłumaczy go na Rust automatycznie
+    // (Translations) i kompiluje; run uruchamia binarkę.
+    if !project.cargo_toml
+        && matches!(rest.first().map(String::as_str), Some("build" | "run" | "test" | "check"))
+        && !rest.iter().any(|a| a == "--apk")
+    {
+        if let Some(bin) = auto_translate_entrypoint(&root)? {
+            if rest[0] == "run" {
+                let run_args: Vec<String> = rest[1..]
+                    .iter()
+                    .skip_while(|a| *a != "--")
+                    .skip(1)
+                    .cloned()
+                    .collect();
+                let bin_abs = bin.canonicalize().unwrap_or_else(|_| bin.clone());
+                let status = Command::new(&bin_abs)
+                    .args(&run_args)
+                    .current_dir(&root)
+                    .status()
+                    .map_err(|e| format!("cola run: {e}"))?;
+                return Ok(status.code().unwrap_or(1));
+            }
+            if !project.descriptor {
+                return Ok(0);
+            }
+        }
+    }
+    match route(&rest, project) {
+        Route::Cargo(cargo_args) => delegate("COLA_REAL_CARGO", "cargo", &cargo_args, &root),
+        Route::Make(make_args) => delegate("COLA_MAKE_BIN", "make", &make_args, &root),
+        Route::Descriptor(action, extra) => {
+            if matches!(action.as_str(), "build" | "test" | "check" | "rebuild") {
+                auto_translate_entrypoint(&root)?;
+            }
+            run(&root, &action, &extra).map(|()| 0)
+        }
+        Route::Apk(action, extra) => {
+            let mut apk_args = vec![action];
+            apk_args.extend(extra);
+            apk_command_root(&apk_args, &root).map(|()| 0)
+        }
+        Route::Chimera(extra) => {
+            let mut a = extra;
+            a.push("--dir".into());
+            a.push(root.to_string_lossy().into_owned());
+            chimera_command(&a).map(|()| 0)
+        }
+        Route::Maltego(extra) => maltego_command(&extra).map(|()| 0),
+        Route::Help(_) => {
+            if std::env::var("COLA_LANG").as_deref() == Ok("en")
+                || std::env::var("LANG").map(|l| l.starts_with("en")).unwrap_or(false)
+            {
+                println!("{HELP_EN}");
+            } else {
+                println!("{HELP_PL}");
+            }
+            Ok(0)
+        }
+        Route::InstallAlias => {
+            println!("{}", install_alias_text());
+            Ok(0)
+        }
+        Route::Error(e) => Err(e),
+    }
+}
+
+/// Deskryptor COLA: Cola.rdza, legacy OdRdza.rdza tylko dla zgodności.
+pub fn descriptor_path(root: &Path) -> Option<PathBuf> {
+    crate::descriptor::descriptor_path(root)
+}
+
+pub fn run(root: &Path, action: &str, extra: &[String]) -> Result<(), String> {
+    crate::descriptor::run(root, action, extra)
+}
+
+pub fn build(root: &Path, extra: &[String]) -> Result<(), String> {
+    auto_translate_entrypoint(root)?;
+    run(root, "build", extra)
+}
+
+pub fn clean(root: &Path) -> Result<(), String> {
+    run(root, "clean", &[])
+}
+
+fn dir_arg(args: &[String]) -> PathBuf {
+    split_root(args).0
+}
+
+/// Entrypoint w obcym języku (main.py, main.rb, ...) tłumaczy na Rust
+/// i kompiluje do target/release/<nazwa-katalogu>. Brak entrypointa
+/// albo RDZA_NO_AUTOTRANSLATE=1 oznacza brak działania.
+pub fn auto_translate_entrypoint(root: &Path) -> Result<Option<PathBuf>, String> {
+    const ENTRYPOINTS: &[&str] = &[
+        "main.py", "app.py", "main.rb", "main.js", "main.mjs", "main.kt",
+        "main.kts", "main.c", "main.cpp", "main.cc",
+    ];
+    for name in ENTRYPOINTS {
+        let entry = root.join(name);
+        if entry.is_file() {
+            if let Some(lang) =
+                crate::auto_translate::needs_translation_for_file("rust", Some(&entry), &entry)
+            {
+                let bin = root
+                    .canonicalize()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "app".to_string());
+                return crate::auto_translate::translate_and_build(root, &entry, lang, &bin)
+                    .map(Some);
+            }
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+// --- APK (cargo-apk) ---
+
+/// Projekt APK: Cargo.toml z sekcją [package.metadata.android].
+pub fn is_apk_project(root: &Path) -> bool {
+    fs::read_to_string(root.join("Cargo.toml"))
+        .map(|text| text.contains("package.metadata.android"))
+        .unwrap_or(false)
+}
+
+fn run_tool(program: &str, args: &[&str], root: &Path) -> Result<(), String> {
+    eprintln!("[cola:apk] {program} {}", args.join(" "));
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("cannot start {program}: {e} (zainstaluj: cargo install cargo-apk, Android SDK/NDK)"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} {} failed with {status}", args.join(" ")))
+    }
+}
+
+fn find_apk(root: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth == 0 {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, depth - 1, out);
+                } else if path.extension().is_some_and(|e| e == "apk") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&root.join("target"), 6, &mut found);
+    found.sort();
+    found.pop()
+}
+
+/// `cola apk build|check|install|run [--dir KATALOG]`
+pub fn apk_command(args: &[String]) -> Result<(), String> {
+    let (root, rest) = split_root(args);
+    apk_command_root(&rest, &root)
+}
+
+pub fn apk_command_root(args: &[String], root: &Path) -> Result<(), String> {
+    let action = args.first().map(String::as_str).unwrap_or("build");
+    let extra: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let root = root;
+    if !is_apk_project(&root) {
+        return Err(
+            "cola apk: brak sekcji [package.metadata.android] w Cargo.toml (patrz examples/cola-apk)"
+                .into(),
+        );
+    }
+    let with_extra = |base: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+        v.extend(extra.iter().map(|s| s.to_string()));
+        v
+    };
+    let run = |program: &str, args: Vec<String>| {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_tool(program, &refs, root)
+    };
+    match action {
+        "build" => run("cargo", with_extra(&["apk", "build", "--release"])),
+        "check" => run("cargo", with_extra(&["apk", "check"])),
+        "run" => run("cargo", with_extra(&["apk", "run", "--release"])),
+        "install" => {
+            run("cargo", with_extra(&["apk", "build", "--release"]))?;
+            let apk = find_apk(root)
+                .ok_or("cola apk: nie znaleziono pliku .apk w target/ po buildzie")?;
+            run_tool("adb", &["install", "-r", &apk.to_string_lossy()], root)
+        }
+        other => Err(format!(
+            "usage: cola apk <build|check|install|run> [--dir KATALOG] (nieznana akcja: {other})"
+        )),
+    }
+}
+
+// --- Chimera CI ---
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ChimeraPipeline {
+    pub stages: Vec<String>,
+    pub artifacts: Vec<String>,
+    pub targets: Vec<String>,
+}
+
+/// Parsuje blok `chimera { stages = [...] artifacts = [...] targets = [...] }`
+/// z deskryptora Cola.rdza. Brak bloku = domyślny pipeline.
+pub fn parse_chimera(source: &str) -> Result<ChimeraPipeline, String> {
+    let document = crate::format::parse(source).map_err(|e| e.to_string())?;
+    let Some(block) = document.block("chimera") else {
+        return Ok(ChimeraPipeline {
+            stages: vec!["build".into(), "test".into(), "package".into()],
+            artifacts: Vec::new(),
+            targets: Vec::new(),
+        });
+    };
+    Ok(ChimeraPipeline {
+        stages: block
+            .get_string_list("stages")
+            .unwrap_or_else(|| vec!["build".into(), "test".into()]),
+        artifacts: block.get_string_list("artifacts").unwrap_or_default(),
+        targets: block.get_string_list("targets").unwrap_or_default(),
+    })
+}
+
+/// `cola chimera [--dir KATALOG]`: wykonuje etapy pipeline'u jako akcje
+/// deskryptora, kopiuje artefakty do target/chimera/ i pisze raport.
+pub fn chimera_command(args: &[String]) -> Result<(), String> {
+    let root = dir_arg(args);
+    let descriptor = descriptor_path(&root)
+        .ok_or("cola chimera: brak deskryptora Cola.rdza w projekcie")?;
+    let source = fs::read_to_string(&descriptor).map_err(|e| e.to_string())?;
+    let pipeline = parse_chimera(&source)?;
+    let out_dir = root.join("target").join("chimera");
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let mut report = String::from("Chimera CI report\n");
+    if !pipeline.targets.is_empty() {
+        report.push_str(&format!("targets: {}\n", pipeline.targets.join(", ")));
+    }
+    for stage in &pipeline.stages {
+        eprintln!("[chimera] stage {stage}");
+        match run(&root, stage, &[]) {
+            Ok(()) => report.push_str(&format!("stage {stage}: ok\n")),
+            Err(e) => {
+                report.push_str(&format!("stage {stage}: FAILED: {e}\n"));
+                let _ = fs::write(out_dir.join("report.txt"), &report);
+                return Err(format!("chimera stage {stage} failed: {e}"));
+            }
+        }
+    }
+    for artifact in &pipeline.artifacts {
+        let from = root.join(artifact);
+        if from.is_file() {
+            let name = from
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "artifact".into());
+            fs::copy(&from, out_dir.join(&name)).map_err(|e| e.to_string())?;
+            report.push_str(&format!("artifact {artifact}: copied\n"));
+        } else {
+            report.push_str(&format!("artifact {artifact}: missing\n"));
+        }
+    }
+    fs::write(out_dir.join("report.txt"), &report).map_err(|e| e.to_string())?;
+    print!("{report}");
+    println!("chimera: artefakty i raport w {}", out_dir.display());
+    Ok(())
+}
+
+// --- Maltego ---
+
+/// Encje i transformy Maltego dla grafu pakietów: pakiet, zależność,
+/// repozytorium, klucz. Format tekstowy zgodny z eksportem encji
+/// Maltego (CSV) plus lista transformów; bez zależności od Maltego.
+/// Węzeł grafu pakietów do eksportu Maltego.
+#[derive(Debug, Clone)]
+pub struct PkgNode {
+    pub name: String,
+    pub version: String,
+    pub manual: bool,
+    pub depends: Vec<String>,
+    pub provides: Vec<String>,
+}
+
+fn spec_name(spec: &str) -> String {
+    spec.split(|c: char| c.is_whitespace() || c == '@' || c == '(' || c == '<' || c == '>' || c == '=')
+        .next()
+        .unwrap_or(spec)
+        .trim()
+        .to_string()
+}
+
+/// Zainstalowane pakiety z bazy statusu RDZA (~/.rdza/status.rdza,
+/// albo $RDZA_HOME/status.rdza). Brak pliku = pusta lista.
+pub fn installed_nodes() -> Vec<PkgNode> {
+    let home = std::env::var_os("RDZA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|p| PathBuf::from(p).join(".rdza"))
+        });
+    let Some(home) = home else { return Vec::new() };
+    let Ok(text) = fs::read_to_string(home.join("status.rdza")) else {
+        return Vec::new();
+    };
+    let Ok(doc) = crate::format::parse(&text) else {
+        return Vec::new();
+    };
+    doc.blocks_named("package")
+        .filter(|b| b.get_str("state").unwrap_or("installed") == "installed")
+        .map(|b| PkgNode {
+            name: b.get_str("name").unwrap_or_default().to_string(),
+            version: b.get_str("version").unwrap_or_default().to_string(),
+            manual: b.get_bool("manual").unwrap_or(true),
+            depends: b
+                .get_string_list("depends")
+                .unwrap_or_default()
+                .iter()
+                .map(|d| spec_name(d))
+                .collect(),
+            provides: b
+                .get_string_list("provides")
+                .unwrap_or_default()
+                .iter()
+                .map(|d| spec_name(d))
+                .collect(),
+        })
+        .filter(|n| !n.name.is_empty())
+        .collect()
+}
+
+pub fn maltego_export(nodes: &[PkgNode]) -> String {
+    let mut out = String::from("# Maltego entities (rdza.COLA)\n");
+    out.push_str("Type,Value,Notes\n");
+    for node in nodes {
+        out.push_str(&format!(
+            "rdza.Package,{}@{},manual={}\n",
+            node.name, node.version, node.manual
+        ));
+        for dep in &node.depends {
+            out.push_str(&format!("rdza.Dependency,{dep},required by {}\n", node.name));
+        }
+        for provided in &node.provides {
+            out.push_str(&format!(
+                "rdza.VirtualPackage,{provided},provided by {}\n",
+                node.name
+            ));
+        }
+    }
+    out.push_str("# Transforms\n");
+    out.push_str("rdza.Package -> rdza.Dependency (depends)\n");
+    out.push_str("rdza.Dependency -> rdza.Package (provider)\n");
+    out.push_str("rdza.Package -> rdza.VirtualPackage (provides)\n");
+    out.push_str("rdza.Repository -> rdza.Package (index)\n");
+    out.push_str("rdza.Key -> rdza.Repository (signs index)\n");
+    out
+}
+
+/// `cola maltego export [-o PLIK]`
+pub fn maltego_command(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) != Some("export") {
+        return Err("usage: cola maltego export [-o PLIK]".into());
+    }
+    let nodes = installed_nodes();
+    let text = maltego_export(&nodes);
+    if let Some(pos) = args.iter().position(|a| a == "-o") {
+        let path = args.get(pos + 1).ok_or("maltego export: -o needs a file")?;
+        fs::write(path, &text).map_err(|e| e.to_string())?;
+        println!("maltego: zapisano {path} ({} pakietów)", nodes.len());
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chimera_pipeline_parses_descriptor_block() {
+        let pipeline = parse_chimera(
+            "build { step { program = \"cargo\" } }\n\
+             chimera { stages = [\"build\", \"test\"] artifacts = [\"target/release/app\"] targets = [\"aarch64\"] }",
+        )
+        .unwrap();
+        assert_eq!(pipeline.stages, ["build", "test"]);
+        assert_eq!(pipeline.artifacts, ["target/release/app"]);
+        assert_eq!(pipeline.targets, ["aarch64"]);
+    }
+
+    #[test]
+    fn chimera_default_pipeline_without_block() {
+        let pipeline = parse_chimera("build { step { program = \"cargo\" } }").unwrap();
+        assert_eq!(pipeline.stages, ["build", "test", "package"]);
+    }
+
+    #[test]
+    fn maltego_export_has_entities_and_transforms() {
+        let nodes = vec![PkgNode {
+            name: "app".into(),
+            version: "1.0.0".into(),
+            manual: true,
+            depends: vec!["lib".into()],
+            provides: vec!["virt".into()],
+        }];
+        let text = maltego_export(&nodes);
+        assert!(text.contains("rdza.Package,app@1.0.0"));
+        assert!(text.contains("rdza.Dependency,lib"));
+        assert!(text.contains("rdza.VirtualPackage,virt"));
+        assert!(text.contains("Transforms"));
+    }
+
+    #[test]
+    fn apk_project_detected_by_android_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_apk_project(dir.path()));
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\n[package.metadata.android]\npackage = \"pl.example.app\"\n",
+        )
+        .unwrap();
+        assert!(is_apk_project(dir.path()));
+    }
+    fn args(v: &[&str]) -> Vec<String> { v.iter().map(|s| s.to_string()).collect() }
+    fn proj(descriptor: bool, cargo: bool, make: bool) -> ProjectKind {
+        ProjectKind { descriptor, cargo_toml: cargo, makefile: make, apk: false }
+    }
+
+    #[test]
+    fn cargo_commands_delegate_identical_args() {
+        assert_eq!(route(&args(&["add", "serde", "--features", "derive"]), proj(false, true, false)),
+            Route::Cargo(args(&["add", "serde", "--features", "derive"])));
+        assert_eq!(route(&args(&["run", "--", "--help"]), proj(true, true, false)),
+            Route::Cargo(args(&["run", "--", "--help"])));
+        assert_eq!(route(&args(&["fmt", "--check"]), proj(false, false, false)),
+            Route::Cargo(args(&["fmt", "--check"])));
+    }
+
+    #[test]
+    fn shared_command_priority_flags_descriptor_cargo_make() {
+        // Flagi cargo wygrywają nawet z deskryptorem.
+        assert_eq!(route(&args(&["build", "--release"]), proj(true, true, false)),
+            Route::Cargo(args(&["build", "--release"])));
+        assert_eq!(route(&args(&["test", "-p", "rdza"]), proj(true, true, false)),
+            Route::Cargo(args(&["test", "-p", "rdza"])));
+        // Bez flag: deskryptor, potem Cargo.toml, potem Makefile.
+        assert_eq!(route(&args(&["build"]), proj(true, true, true)),
+            Route::Descriptor("build".into(), Vec::new()));
+        assert_eq!(route(&args(&["build"]), proj(false, true, true)),
+            Route::Cargo(args(&["build"])));
+        assert_eq!(route(&args(&["build"]), proj(false, false, true)),
+            Route::Make(args(&["build"])));
+    }
+
+    #[test]
+    fn make_style_targets_vars_and_default() {
+        assert_eq!(route(&args(&[]), proj(false, false, true)), Route::Make(Vec::new()));
+        assert_eq!(route(&args(&["all", "install"]), proj(false, false, true)),
+            Route::Make(args(&["all", "install"])));
+        assert_eq!(route(&args(&["-j4", "all", "PREFIX=/tmp/x"]), proj(false, false, true)),
+            Route::Make(args(&["-j4", "all", "PREFIX=/tmp/x"])));
+        assert_eq!(route(&args(&["-f", "Makefile.alt", "all"]), proj(false, true, false)),
+            Route::Make(args(&["-f", "Makefile.alt", "all"])));
+        assert_eq!(route(&args(&[]), proj(true, true, true)),
+            Route::Descriptor("build".into(), Vec::new()));
+        assert_eq!(route(&args(&[]), proj(false, true, false)),
+            Route::Cargo(args(&["build"])));
+    }
+
+    #[test]
+    fn publish_guard_and_apk_shortcut() {
+        assert!(matches!(route(&args(&["publish"]), proj(false, true, false)), Route::Error(_)));
+        assert_eq!(route(&args(&["publish", "--yes"]), proj(false, true, false)),
+            Route::Cargo(args(&["publish"])));
+        assert_eq!(route(&args(&["publish", "--dry-run"]), proj(false, true, false)),
+            Route::Cargo(args(&["publish", "--dry-run"])));
+        assert_eq!(route(&args(&["build", "--apk"]), proj(false, true, false)),
+            Route::Apk("build".into(), Vec::new()));
+        assert_eq!(route(&args(&["apk", "run"]), proj(false, true, false)),
+            Route::Apk("run".into(), Vec::new()));
+    }
+
+    #[test]
+    fn help_topic_and_unknown_external_cargo() {
+        assert_eq!(route(&args(&["help", "build"]), proj(false, true, false)),
+            Route::Cargo(args(&["help", "build"])));
+        assert_eq!(route(&args(&["help"]), proj(false, true, false)), Route::Help(None));
+        assert_eq!(route(&args(&["expand"]), proj(false, true, false)),
+            Route::Cargo(args(&["expand"])));
+        assert_eq!(route(&args(&["deps"]), proj(true, false, false)),
+            Route::Descriptor("deps".into(), Vec::new()));
+    }
+}
