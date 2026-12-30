@@ -138,6 +138,7 @@ impl Document {
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -186,6 +187,16 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Block, String> {
+        if self.depth >= 64 {
+            return Err(self.error("blocks nested too deep (limit 64)"));
+        }
+        self.depth += 1;
+        let result = self.parse_block_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, String> {
         let token = self.advance();
         let name = match token.kind {
             TokenKind::Ident(name) => name,
@@ -262,6 +273,16 @@ impl Parser {
     }
 
     fn parse_list(&mut self) -> Result<Value, String> {
+        if self.depth >= 64 {
+            return Err(self.error("lists nested too deep (limit 64)"));
+        }
+        self.depth += 1;
+        let result = self.parse_list_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_list_inner(&mut self) -> Result<Value, String> {
         let mut values = Vec::new();
         self.skip_newlines();
         if matches!(self.current().kind, TokenKind::RBracket) {
@@ -293,6 +314,7 @@ pub fn parse(source: &str) -> Result<Document, String> {
     let mut parser = Parser {
         tokens,
         position: 0,
+        depth: 0,
     };
     parser.parse_document()
 }

@@ -16,6 +16,10 @@
 //! audyt nie może wywracać powłoki. Uwaga: dziennik jest tylko tak
 //! wiarygodny, jak konto użytkownika; kto może pisać do pliku, może
 //! go też edytować (to nie jest dziennik odporny na manipulacje).
+//! Symlink jako plik dziennika odrzucamy (O_NOFOLLOW, jak historia),
+//! znaki sterujące w komendzie kodujemy (ESC nie wstrzyknie sekwencji
+//! terminala przy `cat` dziennika), a po 16 MiB przestajemy dopisywać
+//! (rotacja należy do użytkownika/logrotate).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,13 +46,18 @@ pub fn timestamp_now() -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
-/// Jedna linia dziennika: `znacznik komenda` (komenda jednolinijkowa).
+pub const MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Jedna linia dziennika: `znacznik komenda` (komenda jednolinijkowa,
+/// znaki sterujące zakodowane jako \xNN, ukośnik podwojony).
 pub fn format_entry(timestamp: &str, command: &str) -> String {
     let mut escaped = String::new();
     for c in command.chars() {
         match c {
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
+            '\\' => escaped.push_str("\\\\"),
+            c if c.is_control() => escaped.push_str(&format!("\\x{:02x}", c as u32)),
             other => escaped.push(other),
         }
     }
@@ -66,12 +75,17 @@ pub fn log_command(path: &Path, command: &str) {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        options.custom_flags(0o400000); // O_NOFOLLOW
     }
     if let Ok(mut file) = options.open(path) {
+        match file.metadata() {
+            Ok(meta) if meta.is_file() && meta.len() < MAX_AUDIT_BYTES => {}
+            _ => return,
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
         let _ = writeln!(file, "{}", format_entry(&timestamp_now(), command));
     }
@@ -119,6 +133,10 @@ mod tests {
         assert_eq!(stamp.len(), 19, "{stamp}");
         assert_eq!(&stamp[4..5], "-");
         assert_eq!(&stamp[13..14], ":");
+        assert_eq!(
+            format_entry("2026-12-30 11:31:22", "echo \x1b[31mred\\x"),
+            "2026-12-30 11:31:22 echo \\x1b[31mred\\\\x"
+        );
     }
 
     #[test]

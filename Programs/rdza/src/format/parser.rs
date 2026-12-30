@@ -138,7 +138,16 @@ impl Document {
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
+    depth: usize,
 }
+
+/// Maksymalna głębokość zagnieżdżenia bloków/list. Bez limitu
+/// spreparowany manifest `a { a { a { ...` przepełniał stos
+/// (abort procesu zamiast błędu).
+const MAX_DEPTH: usize = 32;
+/// Maksymalny rozmiar dokumentu .rdza (status z listami plików
+/// mieści się z zapasem; manifest/config mają osobne, mniejsze limity).
+const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
 impl Parser {
     fn current(&self) -> &Token {
@@ -186,6 +195,16 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Block, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.error("block nesting exceeds 32 levels"));
+        }
+        let result = self.parse_block_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, String> {
         let token = self.advance();
         let name = match token.kind {
             TokenKind::Ident(name) => name,
@@ -262,6 +281,16 @@ impl Parser {
     }
 
     fn parse_list(&mut self) -> Result<Value, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.error("list nesting exceeds 32 levels"));
+        }
+        let result = self.parse_list_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_list_inner(&mut self) -> Result<Value, String> {
         let mut values = Vec::new();
         self.skip_newlines();
         if matches!(self.current().kind, TokenKind::RBracket) {
@@ -289,10 +318,17 @@ impl Parser {
 }
 
 pub fn parse(source: &str) -> Result<Document, String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "document exceeds the {}-byte size limit",
+            MAX_SOURCE_BYTES
+        ));
+    }
     let tokens = tokenize(source)?;
     let mut parser = Parser {
         tokens,
         position: 0,
+        depth: 0,
     };
     parser.parse_document()
 }
@@ -339,6 +375,14 @@ requirements {
             nested.get("level"),
             Some(&Value::Number("2".to_string()))
         );
+    }
+
+    #[test]
+    fn rejects_deep_nesting_instead_of_stack_overflow() {
+        let deep_blocks = "a { ".repeat(10_000);
+        assert!(parse(&deep_blocks).is_err());
+        let deep_list = format!("x {{ v = {} }}", "[".repeat(10_000));
+        assert!(parse(&deep_list).is_err());
     }
 
     #[test]

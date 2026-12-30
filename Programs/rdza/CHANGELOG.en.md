@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Security audit (docs/audit.en.md): maintainer-script/build sandbox
+  with user choice --sandbox=full|limits|off (+ config
+  sandbox { mode = ... }, RDZA_SANDBOX; default limits). full =
+  bubblewrap namespaces/seccomp, clear error when unavailable, never
+  a silent downgrade (Termux/Android/macOS/Windows: full
+  unavailable). limits = env allowlist, process-group timeout,
+  rlimits. off = explicitly none. RDZA_YES=1 no longer authorizes
+  maintainer scripts (separate consent: prompt /
+  RDZA_ALLOW_SCRIPTS=1).
+- Audit fixes: registry package-name traversal (provides), bundle,
+  manifest conffiles/bin, .deb member traversal; cached index follows
+  signature policy, signature failure is not masked; redirects cannot
+  downgrade HTTPS->HTTP/onion->clearnet; own safe tar and ZIP
+  extractors (links/devices rejected, setuid stripped, size/count
+  limits), 7z/rar via bsdtar or preflight; git URL validation and
+  --no-recurse-submodules; prefetch verifies SHA before caching;
+  state files 0600/0700 atomic without following symlinks; parser
+  depth/size limits (no more stack overflow on crafted manifests);
+  strict OpenSSH Ed25519 key parsing, verify_strict, index signature
+  v2 with repository/expiry binding.
+
 - Meth module (narrow): rdza meth analyze, ELF/PE/APK metadata,
   sections with entropy, strings, imports. No payload signatures.
 

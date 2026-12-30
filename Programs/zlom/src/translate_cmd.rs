@@ -144,23 +144,45 @@ fn parse_args(args: &[String], err: &mut dyn Write) -> Result<Options, i32> {
     Ok(opts)
 }
 
+/// Limit źródła tłumaczenia (plik i stdin): 4 MiB.
+const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_capped(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > MAX_SOURCE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "plik za duży do tłumaczenia (limit 4 MiB)",
+        ));
+    }
+    Ok(text)
+}
+
 fn read_stdin_all() -> String {
     let mut bytes = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
         let n = crate::sys::read_chunk(0, &mut buf);
-        if n == 0 {
+        if n == 0 || bytes.len() >= MAX_SOURCE_BYTES {
             break;
         }
-        bytes.extend_from_slice(&buf[..n]);
+        let take = n.min(MAX_SOURCE_BYTES - bytes.len());
+        bytes.extend_from_slice(&buf[..take]);
     }
     String::from_utf8_lossy(&bytes).to_string()
 }
 
 /// Prywatny katalog tymczasowy 0700 o nieprzewidywalnej nazwie.
 fn private_temp_dir() -> Option<PathBuf> {
+    // Względny TMPDIR ignorujemy: katalog prywatny nie może powstać
+    // w niezaufanym cwd.
     let base = std::env::var_os("TMPDIR")
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     // Losowość z /dev/urandom, fallback czas+pid.
     let mut random = [0u8; 8];
@@ -226,7 +248,15 @@ fn run_translated(
         .get_var("RUSTC")
         .map(|s| s.to_string())
         .unwrap_or_else(|| "rustc".to_string());
-    if crate::builtins::find_in_path(shell, &rustc).is_none() && !Path::new(&rustc).exists() {
+    // RUSTC ze ścieżką względną (./evil) odrzucamy: tylko nazwa
+    // z PATH albo ścieżka absolutna do wykonywalnego pliku.
+    let rustc_ok = if rustc.contains('/') {
+        Path::new(&rustc).is_absolute()
+            && crate::builtins::find_in_path(shell, &rustc).is_some()
+    } else {
+        crate::builtins::find_in_path(shell, &rustc).is_some()
+    };
+    if !rustc_ok {
         let _ = writeln!(
             err,
             "zlom: translate --run: nie znaleziono rustc ({rustc}); \
@@ -248,24 +278,68 @@ fn run_translated(
         cleanup(&dir);
         return 1;
     }
-    let compile = std::process::Command::new(&rustc)
+    // Kompilacja z timeoutem 120 s; stderr do pliku w prywatnym
+    // katalogu (nieograniczony bufor w pamięci = DoS).
+    let stderr_path = dir.join("rustc-stderr.txt");
+    let stderr_file = match std::fs::File::create(&stderr_path) {
+        Ok(file) => file,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: translate --run: {e}");
+            cleanup(&dir);
+            return 1;
+        }
+    };
+    let spawned = std::process::Command::new(&rustc)
         .arg("--edition=2021")
         .arg(&source_path)
         .arg("-o")
         .arg(&binary_path)
-        .output();
-    match compile {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            let _ = writeln!(err, "zlom: translate --run: kompilacja nieudana:");
-            let _ = err.write_all(&output.stderr);
-            cleanup(&dir);
-            return 1;
-        }
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr_file)
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
         Err(e) => {
             let _ = writeln!(err, "zlom: translate --run: uruchomienie rustc: {e}");
             cleanup(&dir);
             return 127;
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let compile_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+    match compile_status {
+        Some(status) if status.success() => {}
+        Some(_) => {
+            let _ = writeln!(err, "zlom: translate --run: kompilacja nieudana:");
+            if let Ok(file) = std::fs::File::open(&stderr_path) {
+                use std::io::Read;
+                let mut text = String::new();
+                let _ = file.take(64 * 1024).read_to_string(&mut text);
+                let _ = write!(err, "{text}");
+            }
+            cleanup(&dir);
+            return 1;
+        }
+        None => {
+            let _ = writeln!(
+                err,
+                "zlom: translate --run: kompilacja przekroczyła 120 s, przerwana"
+            );
+            cleanup(&dir);
+            return 124;
         }
     }
     let mut command = std::process::Command::new(&binary_path);
@@ -310,7 +384,7 @@ pub fn cmd_translate(
     // Źródło: plik albo stdin.
     let (source, from) = match &opts.file {
         Some(path) if path != "-" => {
-            let content = match std::fs::read_to_string(path) {
+            let content = match read_capped(Path::new(path)) {
                 Ok(content) => content,
                 Err(e) => {
                     let _ = writeln!(err, "zlom: translate: {path}: {e}");
@@ -492,8 +566,13 @@ pub fn foreign_shebang(content: &str) -> bool {
 
 /// Jak wyżej, ale dla pliku na dysku (source / zlom plik).
 pub fn foreign_shebang_file(path: &str) -> bool {
-    match std::fs::read_to_string(path) {
-        Ok(content) => foreign_shebang(&content),
+    // Tylko początek pliku (shebang), nie cała treść.
+    use std::io::Read;
+    let mut head = String::new();
+    match std::fs::File::open(path)
+        .and_then(|file| file.take(4096).read_to_string(&mut head))
+    {
+        Ok(_) => foreign_shebang(&head),
         Err(_) => false,
     }
 }
@@ -528,7 +607,11 @@ fn native_interpreter(
         return None;
     }
     if interp.contains('/') {
-        if Path::new(&interp).exists() {
+        // Interpreter ze ścieżką: tylko absolutna i wykonywalna
+        // (#!./evil nie uruchamia programu z cwd).
+        if Path::new(&interp).is_absolute()
+            && crate::builtins::find_in_path(shell, &interp).is_some()
+        {
             return Some((interp, args));
         }
         return None;
@@ -563,16 +646,58 @@ pub fn try_auto_run(
     args: &[String],
     err: &mut dyn Write,
 ) -> Option<i32> {
+    try_auto_run_inner(shell, name, args, err, false)
+}
+
+/// Jak [`try_auto_run`], ale w pozycji komendy: goła nazwa bez
+/// obcego rozszerzenia, której plik leży tylko w cwd i nie jest
+/// wykonywalny, NIE przesłania komendy z PATH (nie-wykonywalny
+/// `ls` z shebangiem python w cwd nie przechwytuje `ls`).
+/// `skrypt.py` bez ./ nadal działa świadomie.
+pub fn try_auto_run_command(
+    shell: &mut Shell,
+    name: &str,
+    args: &[String],
+    err: &mut dyn Write,
+) -> Option<i32> {
+    try_auto_run_inner(shell, name, args, err, true)
+}
+
+fn try_auto_run_inner(
+    shell: &mut Shell,
+    name: &str,
+    args: &[String],
+    err: &mut dyn Write,
+    command_position: bool,
+) -> Option<i32> {
     // Rozwiąż plik: ścieżka wprost, plik w bieżącym katalogu
     // (skrypt.py bez ./ działa świadomie), albo skrypt w PATH.
     let resolved: String = if Path::new(name).is_file() {
+        if command_position
+            && !name.contains('/')
+            && foreign_language(name).is_none()
+            && !crate::builtins::is_executable(Path::new(name))
+        {
+            // Sam shebang w cwd bez bitu wykonywalności: zwykła
+            // komenda (PATH/127), nie auto-uruchomienie.
+            return None;
+        }
         name.to_string()
     } else if !name.contains('/') {
         crate::builtins::find_in_path(shell, name)?.to_string_lossy().to_string()
     } else {
         return None;
     };
-    let content = std::fs::read_to_string(&resolved).ok()?;
+    let content = match read_capped(Path::new(&resolved)) {
+        Ok(content) => content,
+        Err(e) => {
+            if foreign_language(&resolved).is_some() {
+                let _ = writeln!(err, "zlom: {name}: {e}");
+                return Some(1);
+            }
+            return None;
+        }
+    };
     let lang = foreign_language(&resolved).or_else(|| shebang_language(&content));
     if lang.is_none() && !foreign_shebang(&content) {
         return None;
@@ -643,7 +768,7 @@ pub fn not_found_hint(shell: &Shell, name: &str) -> Option<String> {
     let exts = ["py", "rb", "js", "mjs", "kt", "kts", "c", "cpp", "cc", "cxx"];
     let mut dirs: Vec<PathBuf> = vec![PathBuf::from(".")];
     if let Some(path) = shell.get_var("PATH") {
-        dirs.extend(path.split(':').filter(|d| !d.is_empty() && *d != ".").map(PathBuf::from));
+        dirs.extend(path.split(':').filter(|d| d.starts_with('/')).map(PathBuf::from));
     }
     for dir in dirs {
         for ext in exts {

@@ -37,6 +37,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("kill", "kill [-s SYGNAŁ|-SYGNAŁ] pid|%id... — wyślij sygnał (wbudowany, kill(2)); kill -l lista"),
     ("let", "let wyrażenie... — arytmetyka, status 0 gdy wynik != 0"),
     ("local", "local [nazwa[=wartość]...] — zmienne lokalne funkcji"),
+    ("mux", "mux new <nazwa> [katalog] [-d] | attach <nazwa> | list | detach | kill <nazwa> — multiplekser: sesje i panele (Ctrl-B %/\" podział, Ctrl-B d detach)"),
     ("mapfile", "mapfile [-t] [tablica] — wczytaj linie stdin do tablicy (też readarray)"),
     ("popd", "popd — wróć do katalogu ze stosu"),
     ("printf", "printf [-v zmienna] format [argumenty] — formatowane wyjście %s %d %x %f %c %%; -v zapisuje do zmiennej"),
@@ -195,6 +196,7 @@ pub fn run(
         "translate" => crate::translate_cmd::cmd_translate(shell, args, out, err),
         "rdza" => cmd_rdza(shell, args, err),
         "tor" => cmd_tor(shell, args, out, err),
+        "mux" => crate::mux::run_cli(args),
         "swapsrv" => cmd_swapsrv(shell, args, err),
         "trap" => cmd_trap(shell, args, out, err),
         _ => return None,
@@ -227,29 +229,46 @@ fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
             0
         }
         Some("init") => {
-            if path.exists() {
-                let _ = writeln!(err, "zlom: config: {} już istnieje, nie nadpisuję", path.display());
-                return 1;
-            }
             if let Some(parent) = path.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    let _ = writeln!(err, "zlom: config: {e}");
-                    return 1;
+                // Katalog 0700 (config jest zaufany tylko przy
+                // niezapisywalnym dla grupy/innych ~/.zlom).
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                if let Err(e) = builder.create(parent) {
+                    if e.kind() != std::io::ErrorKind::AlreadyExists {
+                        let _ = writeln!(err, "zlom: config: {e}");
+                        return 1;
+                    }
                 }
             }
-            match std::fs::write(&path, crate::config::example()) {
+            // create_new: istniejący plik/symlink = błąd, bez
+            // nadpisywania celu symlinka (race exists->write).
+            let created = {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options.open(&path).and_then(|mut file| {
+                    file.write_all(crate::config::example().as_bytes())
+                })
+            };
+            match created {
                 Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            &path,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
-                    }
                     let lang = crate::i18n::language_from(shell.get_var("ZLOM_LANG"), shell.get_var("LANG"));
                     let _ = writeln!(out, "{}", crate::i18n::trf_lang(lang, "config_written", &[&path.display().to_string()]));
                     0
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = writeln!(err, "zlom: config: {} już istnieje, nie nadpisuję", path.display());
+                    1
                 }
                 Err(e) => {
                     let _ = writeln!(err, "zlom: config: {e}");
@@ -311,6 +330,30 @@ fn cmd_tui(shell: &mut Shell, _args: &[String], _out: &mut dyn Write, err: &mut 
 /// jak ją zbudować/zainstalować, i status 127.
 /// Bundlowana RDZA: Programs/rdza/target/release/rdza względem
 /// binarki zlom (Programs/zlom/target/release/zlom) albo repo.
+/// Bundlowany program z drzewa repo: tylko gdy właściciel to my
+/// albo root i brak zapisu dla grupy/innych — podstawiona binarka
+/// w niezaufanym drzewie nie wykona się po wpisaniu `rdza`.
+fn trusted_bundled(path: &Path) -> bool {
+    if !is_executable(path) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                (meta.uid() == crate::sys::getuid() || meta.uid() == 0)
+                    && meta.mode() & 0o022 == 0
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn bundled_rdza() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut dir = exe.parent()?.to_path_buf();
@@ -320,7 +363,7 @@ fn bundled_rdza() -> Option<PathBuf> {
             dir.join("rdza/target/release/rdza"),
             dir.join("../rdza/target/release/rdza"),
         ] {
-            if is_executable(&candidate) {
+            if trusted_bundled(&candidate) {
                 return Some(candidate);
             }
         }
@@ -340,7 +383,7 @@ fn bundled_swapsrv() -> Option<PathBuf> {
             dir.join("swapsrv/target/release/swapsrv"),
             dir.join("../swapsrv/target/release/swapsrv"),
         ] {
-            if is_executable(&candidate) {
+            if trusted_bundled(&candidate) {
                 return Some(candidate);
             }
         }
@@ -765,8 +808,13 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             return 2;
         }
     };
-    // Bez / szukamy najpierw w PATH, potem w bieżącym katalogu (jak bash).
-    let resolved = if path.contains('/') || Path::new(&path).exists() {
+    if shell.source_depth >= 64 {
+        let _ = writeln!(err, "zlom: source: za głębokie zagnieżdżenie (limit 64, cykl?)");
+        return 1;
+    }
+    // Bez / szukamy najpierw w PATH, potem w bieżącym katalogu (jak
+    // bash): plik w niezaufanym cwd nie przesłania PATH.
+    let resolved = if path.contains('/') {
         path.clone()
     } else {
         find_in_path(shell, &path)
@@ -789,7 +837,13 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             return status;
         }
     }
-    let content = match std::fs::read_to_string(&resolved) {
+    let capped = std::fs::File::open(&resolved).and_then(|file| {
+        use std::io::Read;
+        let mut text = String::new();
+        file.take(16 * 1024 * 1024).read_to_string(&mut text)?;
+        Ok(text)
+    });
+    let content = match capped {
         Ok(content) => content,
         Err(e) => {
             let _ = writeln!(err, "zlom: source: {path}: {e}");
@@ -797,7 +851,8 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         }
     };
     let extra_args = &args[1..];
-    if extra_args.is_empty() {
+    shell.source_depth += 1;
+    let result = if extra_args.is_empty() {
         let status = crate::exec::run_script(shell, &content);
         consume_return(shell, status)
     } else {
@@ -810,7 +865,9 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         let status = crate::exec::run_script(shell, &content);
         shell.frames.pop();
         consume_return(shell, status)
-    }
+    };
+    shell.source_depth -= 1;
+    result
 }
 
 /// `return` w source kończy source, nie powłokę.
@@ -1082,9 +1139,10 @@ pub fn find_in_path(shell: &Shell, name: &str) -> Option<PathBuf> {
     }
     let path_var = shell.get_var("PATH").unwrap_or("");
     for dir in path_var.split(':') {
-        // Bezpieczeństwo: pusty wpis i `.` w PATH pomijamy — wyszukiwanie
-        // nigdy nie bierze komendy z bieżącego katalogu po cichu.
-        if dir.is_empty() || dir == "." {
+        // Bezpieczeństwo: pusty i każdy względny wpis PATH pomijamy —
+        // wyszukiwanie nigdy nie bierze komendy z bieżącego katalogu
+        // (ani podkatalogu) po cichu.
+        if !dir.starts_with('/') {
             continue;
         }
         let candidate = Path::new(dir).join(name);
@@ -1096,7 +1154,7 @@ pub fn find_in_path(shell: &Shell, name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -1104,7 +1162,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
@@ -2322,6 +2380,9 @@ fn fd_readable(fd: i32, timeout_ms: i32) -> bool {
         }
         extern "C" {
             fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+            #[cfg(target_os = "android")]
+            fn __errno() -> *mut i32;
+            #[cfg(not(target_os = "android"))]
             fn __errno_location() -> *mut i32;
         }
         const POLLIN: i16 = 0x1;
@@ -2348,7 +2409,17 @@ fn fd_readable(fd: i32, timeout_ms: i32) -> bool {
                 return false;
             }
             // EINTR: ponów z pozostałym czasem.
-            if unsafe { *__errno_location() } != 4 {
+            let errno = unsafe {
+                #[cfg(target_os = "android")]
+                {
+                    *__errno()
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    *__errno_location()
+                }
+            };
+            if errno != 4 {
                 return false;
             }
             if std::time::Instant::now() >= deadline {
@@ -2368,7 +2439,8 @@ fn fd_readable(fd: i32, timeout_ms: i32) -> bool {
 /// (c_lflag pod offsetem 12, ECHO=0x8 — Linux/Android zgodne).
 struct EchoGuard {
     fd: i32,
-    original: [u8; 128],
+    // AlignedBuf: libc pisze pola u32, [u8; N] ma wyrównanie 1.
+    original: crate::sys::AlignedBuf,
 }
 
 impl EchoGuard {
@@ -2382,19 +2454,19 @@ impl EchoGuard {
                 fn tcgetattr(fd: i32, termios: *mut u8) -> i32;
                 fn tcsetattr(fd: i32, action: i32, termios: *const u8) -> i32;
             }
-            let mut original = [0u8; 128];
-            if unsafe { tcgetattr(fd, original.as_mut_ptr()) } != 0 {
+            let mut original = crate::sys::AlignedBuf([0u8; 128]);
+            if unsafe { tcgetattr(fd, original.0.as_mut_ptr()) } != 0 {
                 return None;
             }
-            let mut modified = original;
+            let mut modified = crate::sys::AlignedBuf(original.0);
             let lflag = u32::from_ne_bytes([
-                modified[12],
-                modified[13],
-                modified[14],
-                modified[15],
+                modified.0[12],
+                modified.0[13],
+                modified.0[14],
+                modified.0[15],
             ]) & !0x8; // ECHO
-            modified[12..16].copy_from_slice(&lflag.to_ne_bytes());
-            if unsafe { tcsetattr(fd, 0, modified.as_ptr()) } != 0 {
+            modified.0[12..16].copy_from_slice(&lflag.to_ne_bytes());
+            if unsafe { tcsetattr(fd, 0, modified.0.as_ptr()) } != 0 {
                 return None;
             }
             Some(EchoGuard { fd, original })
@@ -2414,7 +2486,7 @@ impl Drop for EchoGuard {
             extern "C" {
                 fn tcsetattr(fd: i32, action: i32, termios: *const u8) -> i32;
             }
-            tcsetattr(self.fd, 0, self.original.as_ptr());
+            tcsetattr(self.fd, 0, self.original.0.as_ptr());
         }
     }
 }

@@ -24,11 +24,11 @@
 //! ArmaniOS getit (concept only).
 
 use crate::{
-    append_history, cached_index, confirm, download, fetch_index, installed, load_config,
-    load_status, package_dir, read_manifest, remove_transaction,
-    resolve_plan, root, save_config, save_status, sha256, spec_parse, status_path, sync_status,
-    temp_dir, unpack_archive, valid_name, validate_archive, AptOpts, RegistryIndex,
-    RegistryPackage, StatusEntry,
+    append_history, cached_index, confirm, download, ensure_private_dir, fetch_index, installed,
+    load_config, load_status, package_dir, read_manifest, remove_transaction, resolve_plan, root,
+    save_config, save_status, sha256, spec_parse, status_path, sync_status, temp_dir,
+    unpack_archive, valid_name, validate_archive, validate_registry_package,
+    write_private_atomic, AptOpts, RegistryIndex, RegistryPackage, StatusEntry,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
@@ -443,13 +443,43 @@ pub fn parse_bundle_manifest(text: &str) -> Result<Vec<BundleEntry>, String> {
                 .cloned()
                 .ok_or_else(|| format!("bundle manifest: package missing {key}"))
         };
-        entries.push(BundleEntry {
+        let entry = BundleEntry {
             name: get("name")?,
             version: get("version")?,
             file: get("file")?,
             sha256: get("sha256")?,
             manual: block.bools.get("manual").copied().unwrap_or(true),
-        });
+        };
+        // file/name/version trafiają do ścieżek odczytu i zapisu cache;
+        // bez walidacji bundle z file="../../x" nadpisywał dowolny plik.
+        let file_ok = !entry.file.is_empty()
+            && entry.file.len() <= 255
+            && !entry.file.contains(['/', '\\'])
+            && entry.file != "."
+            && entry.file != ".."
+            && entry.file.ends_with(".tar.gz");
+        let name_ok = !entry.name.is_empty()
+            && entry.name.len() <= 64
+            && entry
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let version_ok = !entry.version.is_empty()
+            && entry.version.len() <= 64
+            && entry
+                .version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-+.".contains(&b))
+            && !entry.version.contains("..");
+        let sha_ok = entry.sha256.len() == 64
+            && entry.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        if !file_ok || !name_ok || !version_ok || !sha_ok {
+            return Err(format!(
+                "bundle manifest: invalid package entry '{}' '{}' file '{}'",
+                entry.name, entry.version, entry.file
+            ));
+        }
+        entries.push(entry);
     }
     if entries.is_empty() {
         return Err("bundle manifest: no packages".into());
@@ -619,10 +649,22 @@ pub fn parse_public_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if let Some(rest) = text.strip_prefix("ssh-ed25519 ") {
         let blob = rest.split_whitespace().next().unwrap_or("");
         let decoded = b64_decode(blob)?;
-        if decoded.len() >= 32 {
-            return Ok(decoded[decoded.len() - 32..].to_vec());
+        // Ścisła struktura OpenSSH: len("ssh-ed25519") || typ ||
+        // len(klucz)=32 || klucz. Wcześniej brano ostatnie 32 bajty
+        // dowolnego blobu, co mogło zaufać innemu kluczowi niż widać.
+        let read_len = |offset: usize| -> Option<usize> {
+            decoded
+                .get(offset..offset + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        };
+        let valid = read_len(0) == Some(11)
+            && decoded.get(4..15) == Some(b"ssh-ed25519".as_slice())
+            && read_len(15) == Some(32)
+            && decoded.len() == 15 + 4 + 32;
+        if !valid {
+            return Err("invalid ssh-ed25519 public key blob".into());
         }
-        return Err("ssh-ed25519 key blob too short".into());
+        return Ok(decoded[19..51].to_vec());
     }
     // Hex.
     if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -645,8 +687,8 @@ pub fn parse_public_key_bytes(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if decoded.len() == 32 {
         return Ok(decoded);
     }
-    if decoded.len() > 32 && decoded.windows(11).any(|w| w == b"ssh-ed25519") {
-        return Ok(decoded[decoded.len() - 32..].to_vec());
+    if decoded.len() == 51 && decoded.get(4..15) == Some(b"ssh-ed25519".as_slice()) {
+        return Ok(decoded[19..51].to_vec());
     }
     Err(format!(
         "Ed25519 public key must decode to exactly 32 bytes (got {})",
@@ -796,6 +838,14 @@ pub fn audit_detail(cmd: &str, args: &[String]) -> String {
             kept.push("<url>".into());
             continue;
         }
+        let lower = arg.to_ascii_lowercase();
+        if ["token=", "password=", "secret=", "api_key=", "api-key="]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            kept.push("<redacted>".into());
+            continue;
+        }
         if arg.contains('/') || arg.contains('\\') {
             let base = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
             kept.push(base.to_string());
@@ -931,8 +981,14 @@ fn cache_dir() -> PathBuf {
 /// Append one line to ~/.rdza/audit.log (0600 on Unix). Allowlist only:
 /// timestamp, command, sanitized identifiers — no contents or secrets.
 pub fn append_audit(cmd: &str, args: &[String]) {
-    let _ = fs::create_dir_all(root());
+    let _ = ensure_private_dir(&root());
     let path = root().join("audit.log");
+    if fs::symlink_metadata(&path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return;
+    }
     let detail = audit_detail(cmd, args);
     let line = if detail.is_empty() {
         format!("{}\t{}\n", now_secs(), cmd)
@@ -1129,8 +1185,14 @@ pub fn snapshot_command(args: &[String]) -> Result<(), String> {
                 return Err(format!("invalid snapshot name: {name}"));
             }
             let dir = snapshots_dir().join(name);
-            if !dir.exists() {
-                return Err(format!("snapshot not found: {name}"));
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(format!(
+                        "refusing to delete snapshot {name}: directory is a symlink"
+                    ));
+                }
+                Ok(_) => {}
+                Err(_) => return Err(format!("snapshot not found: {name}")),
             }
             fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
             println!("Snapshot '{name}' deleted.");
@@ -1163,6 +1225,24 @@ fn snapshot_restore(args: &[String]) -> Result<(), String> {
         .map(|e| format!("{}@{}", e.name, e.version))
         .collect();
     let target_entries = read_status_file(&snapshot_status);
+    // Nazwy/wersje ze snapshotu trafiają do package_dir i remove_dir_all;
+    // spreparowany status nie może wskazywać poza packages/.
+    for entry in &target_entries {
+        if !valid_name(&entry.name)
+            || entry.version.is_empty()
+            || entry.version.len() > 64
+            || !entry
+                .version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-+.".contains(&b))
+            || entry.version.contains("..")
+        {
+            return Err(format!(
+                "snapshot contains invalid package identity '{}@{}'; refusing restore",
+                entry.name, entry.version
+            ));
+        }
+    }
     let target: BTreeSet<String> = target_entries
         .iter()
         .filter(|e| e.state == "installed")
@@ -1612,6 +1692,10 @@ fn bundle_import(args: &[String]) -> Result<(), String> {
     let path = rest
         .first()
         .ok_or("usage: rdza bundle import <FILE.tar.gz> [-y]")?;
+    let metadata = fs::metadata(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if metadata.len() > 512 * 1024 * 1024 {
+        return Err("bundle exceeds the size limit".into());
+    }
     let bytes = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     validate_archive(&bytes)?;
     let temp = temp_dir("bundle");
@@ -1655,6 +1739,9 @@ fn bundle_import(args: &[String]) -> Result<(), String> {
                         ));
                     }
                 }
+            }
+            for release in &wire.packages {
+                validate_registry_package(release)?;
             }
             slice = wire.packages;
         }
@@ -1735,15 +1822,20 @@ fn keyring_path() -> PathBuf {
 }
 
 pub fn load_keyring() -> Vec<KeyEntry> {
-    fs::read_to_string(keyring_path())
+    let path = keyring_path();
+    if fs::metadata(&path).map(|meta| meta.len() > 1024 * 1024).unwrap_or(false) {
+        eprintln!("rdza: warning: keyring exceeds the 1 MiB limit; ignoring it");
+        return Vec::new();
+    }
+    fs::read_to_string(&path)
         .ok()
         .and_then(|text| parse_keyring(&text).ok())
         .unwrap_or_default()
 }
 
 fn save_keyring(keys: &[KeyEntry]) -> Result<(), String> {
-    fs::create_dir_all(root()).map_err(|e| e.to_string())?;
-    fs::write(keyring_path(), keyring_text(keys)).map_err(|e| e.to_string())
+    ensure_private_dir(&root())?;
+    write_private_atomic(&keyring_path(), keyring_text(keys).as_bytes())
 }
 
 /// Look up a signing key for index verification: (base64, trust).
@@ -1832,6 +1924,9 @@ pub fn key_command_polish(args: &[String]) -> Result<(), String> {
                 let file = positional
                     .first()
                     .ok_or("usage: rdza key add <FILE.pub> [--trust full|marginal] [--id ID]")?;
+                if fs::metadata(file).map(|meta| meta.len() > 64 * 1024).unwrap_or(false) {
+                    return Err(format!("key file {file} exceeds the 64 KiB limit"));
+                }
                 let bytes = fs::read(file)
                     .map_err(|e| format!("cannot read key file {file}: {e}"))?;
                 let key_bytes = parse_public_key_bytes(&bytes)?;
@@ -2325,6 +2420,15 @@ mod tests {
             [("core-1.2.0.tar.gz".into(), "b".repeat(64))].into();
         assert_eq!(verify_bundle_entries(&entries, &bad).len(), 1);
         assert_eq!(verify_bundle_entries(&entries, &BTreeMap::new()).len(), 1);
+    }
+
+    #[test]
+    fn bundle_manifest_rejects_path_traversal() {
+        let evil = "bundle {\n    created = \"1\"\n}\npackage {\n    name = \"core\"\n    version = \"1.0.0\"\n    file = \"../../config.rdza\"\n    sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n    manual = true\n}\n";
+        assert!(parse_bundle_manifest(evil).is_err());
+        let evil_name = evil.replace("../../config.rdza", "core-1.0.0.tar.gz")
+            .replace("name = \"core\"", "name = \"../core\"");
+        assert!(parse_bundle_manifest(&evil_name).is_err());
     }
 
     #[test]

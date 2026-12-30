@@ -1152,6 +1152,8 @@ fn config_rdza_alias_and_env_in_repl() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(cfg_dir.join("config.rdza"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Config jest zaufany tylko przy ~/.zlom bez zapisu grupy/innych.
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_zlom"))
         .env("HOME", &home)
@@ -1193,4 +1195,201 @@ fn tui_without_tty_is_clear_error() {
     let out = zlom("tui");
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("tui"), "{}", stderr(&out));
+}
+
+// ---------------------------------------------------------------------------
+// Audyt bezpieczeństwa: tryby piaskownicy, strażnik, config.
+// ---------------------------------------------------------------------------
+
+fn audit_temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "zlom-audit-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+fn chmod(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn sandbox_modes_off_limits_and_errors() {
+    let dir = audit_temp_dir("modes");
+    let script = dir.join("s.zlom");
+    std::fs::write(&script, "echo tryb=$ZLOM_SANDBOX_MODE sekret=[$SEKRET]\n").unwrap();
+
+    // off: jawny brak piaskownicy, zmienne widoczne.
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("--sandbox=off")
+        .arg(&script)
+        .env("SEKRET", "widoczny")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("tryb=off sekret=[widoczny]"), "{}", stdout(&out));
+
+    // limits + clean-env: sekret ukryty.
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("--sandbox=limits")
+        .arg("--clean-env")
+        .arg(&script)
+        .env("SEKRET", "widoczny")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("tryb=limits sekret=[]"), "{}", stdout(&out));
+
+    // off + timeout = jawny błąd, skrypt nie startuje.
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("--sandbox=off")
+        .arg("--timeout")
+        .arg("5")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!stdout(&out).contains("tryb="));
+
+    // Nieznany tryb = błąd.
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("--sandbox=mocny")
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn sandbox_full_isolates_or_errors_never_downgrades() {
+    let dir = audit_temp_dir("full");
+    std::fs::write(dir.join("sekret.txt"), "TAJNE\n").unwrap();
+    let script = dir.join("s.zlom");
+    std::fs::write(
+        &script,
+        "echo w-srodku; cat /work/sekret.txt 2>/dev/null || echo sekret-niewidoczny; echo tryb=$ZLOM_SANDBOX_MODE\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("--sandbox=full")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if out.status.code() == Some(0) {
+        // Izolacja działa: sekret z katalogu skryptu niewidoczny.
+        assert!(text.contains("w-srodku"), "{text}");
+        assert!(text.contains("sekret-niewidoczny"), "{text}");
+        assert!(!text.contains("TAJNE"), "{text}");
+        assert!(text.contains("tryb=full"), "{text}");
+    } else {
+        // Niedostępne w tym środowisku: jasny błąd 126, skrypt NIE
+        // uruchomiony w limits (brak markera, komunikat o braku
+        // obniżenia).
+        assert_eq!(out.status.code(), Some(126), "stderr: {stderr}");
+        assert!(!text.contains("w-srodku"), "{text}");
+        assert!(stderr.contains("full"), "{stderr}");
+        assert!(stderr.contains("nie obniżam") || stderr.contains("NIE został"), "{stderr}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn sandbox_config_mode_applies_to_plain_script() {
+    let dir = audit_temp_dir("cfg");
+    let home = dir.join("home");
+    let zlom_dir = home.join(".zlom");
+    std::fs::create_dir_all(&zlom_dir).unwrap();
+    #[cfg(unix)]
+    {
+        chmod(&home, 0o700);
+        chmod(&zlom_dir, 0o700);
+    }
+    std::fs::write(
+        zlom_dir.join("config.rdza"),
+        "sandbox {\n    mode = \"limits\"\n    clean_env = true\n}\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    chmod(&zlom_dir.join("config.rdza"), 0o600);
+    let script = dir.join("s.zlom");
+    std::fs::write(&script, "echo tryb=$ZLOM_SANDBOX_MODE sekret=[$SEKRET]\n").unwrap();
+
+    // Zwykłe `zlom skrypt` z config mode=limits: piaskownica działa.
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg(&script)
+        .env("HOME", &home)
+        .env("SEKRET", "widoczny")
+        .env_remove("ZLOM_SANDBOX_MODE")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout(&out).contains("tryb=limits sekret=[]"), "{}", stdout(&out));
+
+    // CLI wygrywa z configiem.
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("--sandbox=off")
+        .arg(&script)
+        .env("HOME", &home)
+        .env("SEKRET", "widoczny")
+        .env_remove("ZLOM_SANDBOX_MODE")
+        .output()
+        .unwrap();
+    assert!(stdout(&out).contains("tryb=off sekret=[widoczny]"), "{}", stdout(&out));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn guard_strict_refuses_wrapped_destructive() {
+    for command in [
+        "sudo rm -rf /",
+        "exec rm -rf /",
+        "env X=1 rm -rf /",
+        "command rm -rf /etc",
+        "rm -rf /home/../etc",
+        "find / -delete",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+            .arg("-c")
+            .arg(command)
+            .env("ZLOM_STRICT", "1")
+            .output()
+            .unwrap();
+        assert_ne!(out.status.code(), Some(0), "{command} przeszło strażnika");
+    }
+    // Bezpieczny odpowiednik przechodzi.
+    let dir = audit_temp_dir("guard-ok");
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("-c")
+        .arg("mkdir -p build && touch build/x && rm -rf ./build && echo ok")
+        .current_dir(&dir)
+        .env("ZLOM_STRICT", "1")
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "ok\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn malformed_input_does_not_panic() {
+    // Głębokie zagnieżdżenia: błąd składni, nie panic (101) ani zawiecha.
+    let deep_parens = "(".repeat(500) + "echo x" + &")".repeat(500);
+    let out = zlom(&deep_parens);
+    assert_ne!(out.status.code(), Some(101));
+    let deep_cmdsub = format!("echo {}x{}", "$(".repeat(200), ")".repeat(200));
+    let out = zlom(&deep_cmdsub);
+    assert_ne!(out.status.code(), Some(101));
+    let out = zlom("echo {1..9223372036854775807..-9223372036854775808} | head -c 20");
+    assert_ne!(out.status.code(), Some(101));
 }

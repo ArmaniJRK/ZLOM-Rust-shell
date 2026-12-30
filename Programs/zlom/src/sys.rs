@@ -45,7 +45,11 @@ mod ffi {
         pub fn tcsetattr(fd: c_int, action: c_int, termios: *const u8) -> c_int;
         pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
         pub fn getuid() -> u32;
+        pub fn getgid() -> u32;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        #[cfg(target_os = "android")]
+        pub fn __errno() -> *mut c_int;
+        #[cfg(not(target_os = "android"))]
         pub fn __errno_location() -> *mut c_int;
         pub fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
         pub fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
@@ -71,7 +75,14 @@ mod ffi {
     }
 
     pub fn errno() -> i32 {
-        unsafe { *__errno_location() }
+        #[cfg(target_os = "android")]
+        unsafe {
+            *__errno()
+        }
+        #[cfg(not(target_os = "android"))]
+        unsafe {
+            *__errno_location()
+        }
     }
 }
 
@@ -202,6 +213,17 @@ pub fn isatty(fd: i32) -> bool {
     }
 }
 
+pub fn getgid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { ffi::getgid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 pub fn getuid() -> u32 {
     #[cfg(unix)]
     {
@@ -217,17 +239,21 @@ pub fn getuid() -> u32 {
 pub fn read_chunk(fd: i32, buf: &mut [u8]) -> usize {
     #[cfg(unix)]
     {
-        let n = unsafe {
-            ffi::read(
-                fd,
-                buf.as_mut_ptr() as *mut std::os::raw::c_void,
-                buf.len(),
-            )
-        };
-        if n > 0 {
-            n as usize
-        } else {
-            0
+        loop {
+            let n = unsafe {
+                ffi::read(
+                    fd,
+                    buf.as_mut_ptr() as *mut std::os::raw::c_void,
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                return n as usize;
+            }
+            if n < 0 && ffi::errno() == 4 {
+                continue; // EINTR: to nie EOF
+            }
+            return 0;
         }
     }
     #[cfg(not(unix))]
@@ -348,9 +374,14 @@ const VMIN: usize = 6;
 /// jako bajty do edytora), przy Drop przywraca oryginał.
 /// Bufor 128 B mieści termios glibc (60 B) i bionic (52 B) z zapasem;
 /// modyfikujemy tylko flagi na znanych offsetach i VMIN/VTIME.
+/// Bufor termios/tm z wyrównaniem 8: libc pisze do niego pola u32/
+/// wskaźniki, gołe [u8; N] ma wyrównanie 1 (UB na ARM przy pechu).
+#[repr(C, align(8))]
+pub struct AlignedBuf(pub [u8; 128]);
+
 pub struct TermiosGuard {
     fd: i32,
-    original: [u8; 128],
+    original: AlignedBuf,
     active: bool,
 }
 
@@ -358,11 +389,11 @@ impl TermiosGuard {
     pub fn raw(fd: i32) -> Option<TermiosGuard> {
         #[cfg(unix)]
         {
-            let mut original = [0u8; 128];
-            if unsafe { ffi::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
+            let mut original = AlignedBuf([0u8; 128]);
+            if unsafe { ffi::tcgetattr(fd, original.0.as_mut_ptr()) } != 0 {
                 return None;
             }
-            let mut raw = original;
+            let mut raw = AlignedBuf(original.0);
             let read_flag = |buf: &[u8; 128], offset: usize| -> u32 {
                 u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
             };
@@ -370,15 +401,15 @@ impl TermiosGuard {
                 buf[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
             };
             // c_iflag @0: bez IXON (Ctrl-S/Q) i ICRNL (CR zostaje CR).
-            let iflag = read_flag(&raw, 0) & !(IXON | ICRNL);
-            write_flag(&mut raw, 0, iflag);
+            let iflag = read_flag(&raw.0, 0) & !(IXON | ICRNL);
+            write_flag(&mut raw.0, 0, iflag);
             // c_lflag @12: bez ISIG/ICANON/ECHO/IEXTEN.
-            let lflag = read_flag(&raw, 12) & !(ISIG | ICANON | ECHO | IEXTEN);
-            write_flag(&mut raw, 12, lflag);
+            let lflag = read_flag(&raw.0, 12) & !(ISIG | ICANON | ECHO | IEXTEN);
+            write_flag(&mut raw.0, 12, lflag);
             // VMIN=1, VTIME=0: read czeka na co najmniej 1 bajt.
-            raw[CC_OFFSET + VMIN] = 1;
-            raw[CC_OFFSET + VTIME] = 0;
-            if unsafe { ffi::tcsetattr(fd, TCSANOW, raw.as_ptr()) } != 0 {
+            raw.0[CC_OFFSET + VMIN] = 1;
+            raw.0[CC_OFFSET + VTIME] = 0;
+            if unsafe { ffi::tcsetattr(fd, TCSANOW, raw.0.as_ptr()) } != 0 {
                 return None;
             }
             Some(TermiosGuard {
@@ -400,7 +431,7 @@ impl Drop for TermiosGuard {
         #[cfg(unix)]
         if self.active {
             unsafe {
-                ffi::tcsetattr(self.fd, TCSANOW, self.original.as_ptr());
+                ffi::tcsetattr(self.fd, TCSANOW, self.original.0.as_ptr());
             }
             self.active = false;
         }
@@ -562,15 +593,15 @@ pub fn local_time_parts(unix_secs: i64) -> (i32, u32, u32, u32, u32, u32) {
     #[cfg(unix)]
     {
         // struct tm: 56 B glibc, mniej w bionic; bufor z zapasem.
-        let mut tm = [0u8; 128];
-        let result = unsafe { ffi::localtime_r(&unix_secs, tm.as_mut_ptr()) };
+        let mut tm = AlignedBuf([0u8; 128]);
+        let result = unsafe { ffi::localtime_r(&unix_secs, tm.0.as_mut_ptr()) };
         if !result.is_null() {
             let field = |index: usize| -> i32 {
                 i32::from_ne_bytes([
-                    tm[index * 4],
-                    tm[index * 4 + 1],
-                    tm[index * 4 + 2],
-                    tm[index * 4 + 3],
+                    tm.0[index * 4],
+                    tm.0[index * 4 + 1],
+                    tm.0[index * 4 + 2],
+                    tm.0[index * 4 + 3],
                 ])
             };
             // tm_sec, tm_min, tm_hour, tm_mday, tm_mon (0-11), tm_year (od 1900)

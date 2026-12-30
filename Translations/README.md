@@ -62,12 +62,42 @@ We wszystkich językach, w każdą stronę:
 - pętle zakresowe: `range(...)`, `0..n`, `0 until n`,
   `for (i = 0; i < n; i++)`, `(0...n).each do |i|`, z krokiem,
 - funkcje z parametrami, `return`, wywołania funkcji,
-- `break`/`continue` (Ruby: `next`), komentarze.
+- `break`/`continue` (Ruby: `next`), komentarze,
+- listy i słowniki (literały, indeksowanie `xs[i]`/`d[k]`,
+  przypisanie `xs[i] = v`), pętla po elementach
+  (`for x in xs`, `xs.each do |x|`, `for (const x of xs)`),
+- metody znane IR: `upper/lower/trim/split/join/replace/contains/
+  starts_with/ends_with/append/pop/len/keys/values/sort/reverse`
+  (nazwy źródłowe mapowane, np. `toUpperCase`, `upcase`, `strip`),
+- funkcje matematyczne `abs/sqrt/floor/ceil/round/pow/min/max`
+  i konwersje `int/float/len`,
+- wyjątki podstawowe: `try/except|catch|rescue/finally|ensure`,
+  `raise/throw` (cele bez wyjątków: Rust handler i C dają jasny błąd).
 
-Typy są wnioskowane prosto (i64/f64/String/bool): przy emisji do
+Analiza typów IR: i64/f64/String/bool, listy z typem elementu,
+słowniki z typami klucza i wartości, promocja int+float do float
+(z rzutowaniem przy emisji do Rusta/Kotlin/C/C++), konkatenacja
+stringów, typy zwracane funkcji i metod. Przy emisji do
 Rusta/C/C++/Kotlin dokładane są adnotacje i `let mut`/`var` tam,
 gdzie zmienna jest przypisywana; do języków dynamicznych typy są
 zdejmowane. Parametry bez znanego typu dostają typ całkowity.
+
+Translator nie oznacza pełnej kompatybilności języków. Macierz
+zgodności (konstrukcja × cel) w skrócie:
+
+| konstrukcja | rust | py | node | kotlin | c | cpp | ruby |
+|---|---|---|---|---|---|---|---|
+| zmienne, if/while/for-range, funkcje | tak | tak | tak | tak | tak | tak | tak |
+| listy, indeks, for-each, append | tak | tak | tak | tak | nie | tak | tak |
+| słowniki | tak | tak | tak | tak | nie | tak | tak |
+| metody stringów/list | tak | tak | tak | tak | nie | częściowo | tak |
+| try/except + throw | nie* | tak | tak | tak | nie | tak | tak |
+| klasy/OOP, importy, async, domknięcia | nie | nie | nie | nie | nie | nie | nie |
+
+*Rust: `throw` to `panic!`, handler try/except daje jasny błąd
+(użyj Result). Błędy tłumaczenia mają linię, kolumnę i nazwę
+konstrukcji. Testy zgodności wyników (`tests/conformance.rs`)
+wykonują korpus programów po tłumaczeniu i porównują stdout.
 
 ## Programy język2język
 
@@ -114,12 +144,24 @@ konflikcie języka: `./skrypt.py`, `skrypt.py`, `zlom skrypt.py`
 i `source skrypt.py` same wołają odpowiednik `py2rust --run`
 (szczegóły w README głównym repo).
 
-## Uczciwe limity v0.2.0
+## Bezpieczeństwo
+
+Tłumaczenie niezaufanego kodu nie powinno wywracać tłumacza ani
+wstrzykiwać kodu do wyniku: limity rozmiaru źródła (2 MiB) i
+zagnieżdżenia (48), kontekstowe escapowanie stringów/interpolacji
+(f-string, template literal, `printf`, Kotlin `$`, Ruby `#{`),
+czyszczenie komentarzy, przemianowanie słów kluczowych języka
+docelowego, `-o` bez podążania za symlinkiem (nowy plik 0600),
+`--run` w losowym katalogu 0700 i bez binarek z bieżącego katalogu
+przez PATH. Szczegóły i granice: `docs/audit.md`. Uwaga: `--run`
+wykonuje kod z prawami użytkownika — to nie jest sandbox.
+
+## Uczciwe limity v0.3.0
 
 - Tylko powyższy podzbiór. Brak klas/OOP, importów i modułów,
-  async, wskaźników i zarządzania pamięcią, makr, tablic/list
-  i słowników, indeksowania, wywołań metod (poza znanymi printami
-  i konwersjami `to_string`/`str`), domknięć, wyjątków, generyków.
+  async, wskaźników i zarządzania pamięcią, makr, domknięć,
+  generyków, metod spoza listy znanych IR. Listy/słowniki/metody
+  nie działają dla celu C.
 - Nieobsługiwana konstrukcja daje jasny błąd z numerem linii
   i nazwą konstrukcji, zamiast cichego błędnego tłumaczenia.
 - Konkatenacja stringów przez `+` nie działa dla celu C;

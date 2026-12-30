@@ -23,6 +23,21 @@ Transport: the `tor on|off|status` builtin sets a SOCKS5 proxy
 for child commands. The `rdza`, `cola` and `swapsrv` builtins
 find the bundled programs from `Programs/`.
 
+Intelligent suggestions: Tab completes commands, arguments,
+subcommands and flags of known tools (git, cargo, rdza, cola,
+swapsrv, builtins), RDZA packages and history words; the ghost
+suggestion uses history, else the single table candidate. A
+command typo gets a correction hint ("did you mean `git`?").
+Disable with `ZLOM_NO_SUGGEST=1` or `suggest = false`.
+
+Multiplexer: `zlom mux new <name> [dir]`, `mux attach`,
+`mux list`, `mux kill` — project sessions with PTY panes, daemon
+and socket in `~/.zlom/mux/`, detach/reattach without losing
+processes. Prefix Ctrl-B: % vertical split, " horizontal,
+o next pane, c new, x close, d detach. Limits vs tmux: minimal
+terminal emulator (no SGR colors or alternate screen), one
+client per session, no windows or scrollback.
+
 Build and test:
 
     cargo test
@@ -31,3 +46,16 @@ Build and test:
 
 Details and limits: the repository root README. Polish:
 [README.md](README.md).
+
+Security: the script sandbox has three user-chosen modes —
+`zlom --sandbox=full|limits|off script` (default also settable
+in config: `sandbox { mode = "limits" }`, precedence CLI >
+`ZLOM_SANDBOX_MODE` > config). `full` = namespaces
+(user/mount/pid/net) + chroot + seccomp, Linux x86_64/aarch64
+only, only the script file visible, no network; unavailable
+`full` (e.g. Termux/Android) is a clear error and the script
+does not run — never a silent downgrade to `limits`. `limits` =
+timeout, resource limits and optional clean env, no file/network
+isolation. `off` = explicit no sandbox. The destructive-command
+guard is a seatbelt, not a sandbox. Details:
+[docs/audit.md](docs/audit.md).

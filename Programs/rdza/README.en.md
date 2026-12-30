@@ -99,6 +99,28 @@ implementation verifies index signatures, not publisher signatures on every
 archive. Without signature enforcement, an unsigned index may be accepted with
 a warning.
 
+### Script/build sandbox
+
+Maintainer scripts and builds (RDZA backends, COLA steps, cola
+cargo/make delegation, APK tools, auto-translate, audit modules) run
+in a user-chosen sandbox: `--sandbox=full|limits|off` (flag >
+`RDZA_SANDBOX` > config `sandbox { mode = "limits" }` > default
+`limits`).
+
+- `full`: Linux + bubblewrap — namespaces, read-only root, writable
+  only the project/package dir and `/tmp`, no network, seccomp,
+  clean environment. When unavailable (no bwrap, Termux/Android,
+  macOS/Windows) the command is not run and a clear error is
+  returned — never a silent downgrade.
+- `limits` (default): environment allowlist (secrets dropped),
+  timeout killing the process group, CPU/file rlimits. No filesystem
+  or network isolation.
+- `off`: explicitly no sandbox, full environment.
+
+Maintainer-script consent is separate from install confirmation
+(prompt or `RDZA_ALLOW_SCRIPTS=1`); `RDZA_YES=1` does not replace it.
+Full security audit: docs/audit.en.md.
+
 ### Terminal UI and profiles
 
 rdza tui (alias rdza ui) opens an aptitude-style interactive manager: browse
@@ -146,7 +168,7 @@ internals. Details: docs/cola.md.
 The descriptor declares tools/libraries and step programs, arguments, working
 directories and environment. Programs are launched directly, without a shell;
 the working directory must remain inside the project. COLA does not install
-host system packages. Cola.rdza is an executable recipe, not a sandbox — run
+host system packages. Cola.rdza is an executable recipe whose steps run in the sandbox (limits by default, see above), but still code — run
 trusted descriptors only.
 
 Your own backend: `rdza backend list|detect|run <build|test|install|clean>`,

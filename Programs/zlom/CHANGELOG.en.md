@@ -1,5 +1,23 @@
 # CHANGELOG — ZLOM
 
+## Unreleased
+
+- Security audit (docs/audit.md): script sandbox
+  `--sandbox=full|limits|off` + config `sandbox { mode, timeout,
+  clean_env }` (full = namespaces/chroot/seccomp or a clear error
+  with no downgrade to limits; Termux/Android: full unavailable),
+  harder guard (sudo/env/exec/xargs wrappers, path normalization),
+  startup-file trust (owner, permissions, parent directory, 1 MiB
+  cap), history/audit without symlinks at 0600, parser/glob depth
+  limits, FFI fixes (termios alignment, EINTR, Android errno).
+
+- Intelligent suggestions: command and argument completion,
+  subcommands and flags of known tools, RDZA packages, history
+  words, command typo recognition.
+- Built-in multiplexer `zlom mux`: project sessions, PTY panes
+  (horizontal/vertical split, Ctrl-B prefix), daemon and socket
+  in `~/.zlom/mux/`, detach/reattach.
+
 ## 0.5.0 — 2026-12-30
 
 - `tor on|off|status` builtin: SOCKS5 proxy for child commands,

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Audyt bezpieczeństwa (docs/audit.md): sandbox skryptów maintainerów
+  i buildów z wyborem użytkownika --sandbox=full|limits|off (+config
+  sandbox { mode = ... }, RDZA_SANDBOX; domyślnie limits). full =
+  bubblewrap namespace'y/seccomp, jasny błąd gdy niedostępny, nigdy
+  cichy downgrade (Termux/Android/macOS/Windows: full niedostępny).
+  limits = allowlista env, timeout grupy procesów, rlimity.
+  off = jawnie bez. RDZA_YES=1 nie zezwala już na skrypty
+  maintainerów (osobna zgoda: prompt / RDZA_ALLOW_SCRIPTS=1).
+- Naprawy audytu: traversal nazwy pakietu z indeksu (provides),
+  bundle, conffiles/bin w manifeście, członka .deb; cache indeksu
+  podlega polityce podpisów, błąd podpisu nie jest maskowany;
+  redirecty nie mogą zejść HTTPS->HTTP/onion->clearnet; własny
+  bezpieczny ekstraktor tar i ZIP (linki/device odrzucane, setuid
+  zdejmowany, limity rozmiaru/liczby), 7z/rar przez bsdtar lub
+  preflight; walidacja URL git i --no-recurse-submodules; prefetch
+  weryfikuje SHA przed zapisem do cache; pliki stanu 0600/0700
+  atomowo bez podążania za symlinkami; limity głębokości/rozmiaru
+  parserów (koniec stack overflow na spreparowanym manifeście);
+  ścisły parser klucza OpenSSH Ed25519, verify_strict, podpis
+  indeksu v2 z wiązaniem repo/terminu.
+
 - Moduł meth (wąski): rdza meth analyze, metadata ELF/PE/APK,
   sekcje z entropią, stringi, importy. Bez sygnatur payloadów.
 

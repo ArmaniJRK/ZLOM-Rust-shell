@@ -4,13 +4,13 @@ mod backend_template;
 mod build;
 mod crypto;
 mod i18n;
-pub use rdza::{autopsy, auto_translate, cola, descriptor, format, meth};
+pub use rdza::{autopsy, auto_translate, cola, descriptor, format, meth, sandbox};
 mod polish;
 mod translation_ir;
 mod translations;
 mod tui;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use flate2::read::GzDecoder;
 use reqwest::blocking::Client;
 use semver::{Version, VersionReq};
@@ -70,6 +70,14 @@ pub(crate) struct RegistryIndex {
 struct RegistrySignature {
     key_id: String,
     signature: String,
+    /// Opcjonalne wiązanie podpisu z repozytorium i terminem ważności
+    /// (format v2 payloadu, patrz verify_registry_index). Bez nich
+    /// obowiązuje format v1 i podpis da się odtworzyć (replay starego
+    /// indeksu) — ograniczenie udokumentowane w docs/audit.md.
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    expires_at: Option<u64>,
 }
 #[derive(Debug, Deserialize)]
 struct RegistryIndexWire {
@@ -138,6 +146,72 @@ fn valid_name(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
+/// Zapis prywatny i atomowy: plik tymczasowy 0600 w tym samym
+/// katalogu + rename. Nie podąża za symlinkiem celu (rename go
+/// zastępuje) i nie zostawia pliku z domyślnymi uprawnieniami.
+/// Używany dla configu (klucze/URL-e), keyringu i statusu.
+pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_extension(format!("tmp-{}-{nonce}", process::id()));
+    {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        file.sync_all().ok();
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot write {}: {e}", path.display())
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Katalog RDZA_HOME jest prywatny (0700 na Unixie): zawiera config
+/// z kluczami, keyring, status i logi.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// URL do komunikatów: bez userinfo (poświadczeń) i fragmentu.
+pub(crate) fn sanitize_url_for_display(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<url>".into();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let path = &rest[authority_end..];
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    format!("{scheme}://{host}{path}")
+}
+
 fn root() -> PathBuf {
     env::var_os("RDZA_HOME")
         .map(PathBuf::from)
@@ -196,9 +270,8 @@ fn load_config() -> Result<format::Document, String> {
 
 fn save_config(config: &format::Document) -> Result<(), String> {
     let path = config_path();
-    fs::create_dir_all(root()).map_err(|e| e.to_string())?;
-    fs::write(&path, format::serialize(config))
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    ensure_private_dir(&root())?;
+    write_private_atomic(&path, format::serialize(config).as_bytes())
 }
 
 fn registry_urls() -> Vec<(String, String)> {
@@ -210,6 +283,14 @@ fn registry_urls() -> Vec<(String, String)> {
     if let Some(block) = config.block("registries") {
         for assignment in &block.assignments {
             if let Some(url) = assignment.value.as_str() {
+                // Nazwa repozytorium trafia do nazwy pliku cache list;
+                // bez walidacji mogłaby zawierać ../ i pisać poza lists/.
+                if !valid_name(&assignment.key) {
+                    fail(format!(
+                        "invalid repository name '{}' in config (letters, digits, '-' and '_')",
+                        assignment.key
+                    ));
+                }
                 repos.push((assignment.key.clone(), url.to_string()));
             }
         }
@@ -301,20 +382,28 @@ fn normalize_tor_proxy(raw: &str) -> Result<String, String> {
     } else if let Some(rest) = raw.strip_prefix("socks5://") {
         rest
     } else if raw.contains("://") {
-        return Err(format!(
-            "Tor proxy must be socks5h://HOST:PORT or bare HOST:PORT, got '{raw}'"
-        ));
+        return Err(
+            "Tor proxy must be socks5h://HOST:PORT or bare HOST:PORT".into(),
+        );
     } else {
         raw
     };
     let host_port = host_port.trim_end_matches('/');
     let (host, port) = host_port
         .rsplit_once(':')
-        .ok_or_else(|| format!("Tor proxy '{raw}' must include a port, e.g. 127.0.0.1:9050"))?;
-    if host.is_empty() || port.parse::<u16>().is_err() {
-        return Err(format!(
-            "Tor proxy '{raw}' must be HOST:PORT, e.g. 127.0.0.1:9050"
-        ));
+        .ok_or_else(|| format!("Tor proxy must include a port, e.g. 127.0.0.1:9050"))?;
+    // Bez poświadczeń, ścieżek i białych znaków: proxy z user:pass@
+    // trafiałby do logów/statusu, a host ze znakami specjalnymi mógłby
+    // zmienić znaczenie URL-a SOCKS.
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._[]:".contains(&b));
+    if !host_ok || port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+        return Err(
+            "Tor proxy must be HOST:PORT without credentials or path, e.g. 127.0.0.1:9050"
+                .into(),
+        );
     }
     Ok(format!("socks5h://{host_port}"))
 }
@@ -361,14 +450,33 @@ fn url_is_onion(url: &str) -> bool {
 }
 
 /// HTTPS wszędzie; http tylko dla .onion (szyfruje sam Tor).
+/// Odrzuca też userinfo (poświadczenia w URL trafiałyby do logów),
+/// białe znaki/kontrolne i backslashe (parser URL traktuje je jak /).
 fn validate_download_url(url: &str) -> Result<(), String> {
-    if url.starts_with("https://") {
+    let clean = !url.is_empty()
+        && url.len() <= 4096
+        && !url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\');
+    let authority = url
+        .split("://")
+        .nth(1)
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""));
+    let has_userinfo = authority.is_some_and(|a| a.contains('@'));
+    let host_ok = url_host(url).is_some_and(|host| {
+        !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._[]:".contains(&b))
+    });
+    if clean && !has_userinfo && host_ok && url.starts_with("https://") {
         Ok(())
-    } else if url.starts_with("http://") && url_is_onion(url) {
+    } else if clean && !has_userinfo && host_ok && url.starts_with("http://") && url_is_onion(url) {
         Ok(())
     } else {
         Err(format!(
-            "refusing non-HTTPS download URL '{url}' (http is allowed only for .onion)"
+            "refusing download URL '{}' (HTTPS required, http only for .onion, no credentials in URL)",
+            sanitize_url_for_display(url)
         ))
     }
 }
@@ -583,7 +691,23 @@ fn client_for(url: &str) -> Result<Client, String> {
                 e
             }
         })?;
-    let mut builder = Client::builder().user_agent(concat!("rdza/", env!("CARGO_PKG_VERSION")));
+    let mut builder = Client::builder()
+        .user_agent(concat!("rdza/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(600))
+        // Redirect nie może obniżyć transportu: https -> http jest
+        // odrzucany, http dozwolone tylko dalej na .onion. Bez tego
+        // serwer mógłby przekierować pobieranie na clearnet http.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url().as_str().to_string();
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if validate_download_url(&url).is_ok() {
+                attempt.follow()
+            } else {
+                attempt.error("refusing redirect to non-HTTPS or credentialed URL")
+            }
+        }));
     if use_tor {
         let proxy = reqwest::Proxy::all(&settings.proxy)
             .map_err(|e| format!("invalid Tor SOCKS proxy: {e}"))?;
@@ -687,6 +811,14 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
     if let Some(hint) = legacy_toml_hint(&manifest_path, "rdza.toml", MANIFEST_EXAMPLE) {
         return Err(hint);
     }
+    let metadata = fs::metadata(&manifest_path)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    if metadata.len() > 1024 * 1024 {
+        return Err(format!(
+            "{}: manifest exceeds the 1 MiB size limit",
+            manifest_path.display()
+        ));
+    }
     let text = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let m = parse_manifest(&text)?;
@@ -736,6 +868,96 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
             return Err("native applications must declare application.entrypoint".into());
         }
     }
+    // Ścieżki z manifestu nie mogą wychodzić poza pakiet: conffiles
+    // były łączone z katalogiem wersji bez walidacji (odczyt/zapis
+    // dowolnego pliku), skrypty i entrypoint sprawdza też
+    // safe_package_path przy użyciu, ale odrzucamy je już tutaj.
+    let relative_ok = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 512
+            && !Path::new(value).is_absolute()
+            && Path::new(value).components().all(|part| {
+                matches!(part, Component::Normal(_) | Component::CurDir)
+            })
+    };
+    for conffile in &m.conffiles {
+        if !relative_ok(conffile) {
+            return Err(format!("invalid conffiles path: {conffile}"));
+        }
+    }
+    for (phase, script) in &m.scripts {
+        if !relative_ok(script) {
+            return Err(format!("invalid scripts.{phase} path: {script}"));
+        }
+    }
+    for spec in m
+        .conflicts
+        .iter()
+        .chain(m.provides.iter())
+        .chain(m.recommends.iter())
+        .chain(m.suggests.iter())
+    {
+        if !valid_name(&spec_parse(spec).0) {
+            return Err(format!("invalid package relation spec: {spec}"));
+        }
+    }
+    if let Some(app) = &m.application {
+        if let Some(bin) = &app.bin {
+            // bin trafia do target/release/<bin> przy auto-translacji;
+            // bez walidacji ../ nadpisywał dowolny plik wykonywalny.
+            let stem = bin.strip_suffix(".exe").unwrap_or(bin);
+            if !valid_name(stem) {
+                return Err(format!("invalid application.bin: {bin}"));
+            }
+        }
+        if let Some(entrypoint) = &app.entrypoint {
+            if !relative_ok(entrypoint) {
+                return Err(format!("invalid application.entrypoint: {entrypoint}"));
+            }
+        }
+        if let Some(runtime) = &app.runtime {
+            // Runtime to nazwa programu z PATH, nie ścieżka ani shell.
+            if runtime.is_empty()
+                || runtime.len() > 64
+                || !runtime
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+            {
+                return Err(format!(
+                    "invalid application.runtime '{runtime}' (PATH program name only)"
+                ));
+            }
+        }
+    }
+    for tool in m
+        .requirements
+        .tools
+        .iter()
+        .chain(m.requirements.runtimes.iter())
+    {
+        if tool.is_empty()
+            || tool.len() > 64
+            || tool.starts_with('-')
+            || !tool
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+        {
+            return Err(format!("invalid requirements tool/runtime: {tool}"));
+        }
+    }
+    for library in &m.requirements.libraries {
+        // Nazwa biblioteki idzie jako argument pkg-config; wiodące '-'
+        // byłoby wstrzyknięciem opcji.
+        if library.is_empty()
+            || library.len() > 128
+            || library.starts_with('-')
+            || !library
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+        {
+            return Err(format!("invalid requirements library: {library}"));
+        }
+    }
     if m.package.language == "native" {
         let target = m
             .package
@@ -752,26 +974,35 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
     Ok(m)
 }
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name();
-        if name == ".git" || name == "target" {
-            continue;
+    fn inner(from: &Path, to: &Path, depth: usize) -> io::Result<()> {
+        if depth > 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "package directory nesting exceeds 64 levels",
+            ));
         }
-        let dest = to.join(name);
-        let ty = entry.file_type()?;
-        if ty.is_symlink() {
-            continue;
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".git" || name == "target" {
+                continue;
+            }
+            let dest = to.join(name);
+            let ty = entry.file_type()?;
+            if ty.is_symlink() {
+                continue;
+            }
+            if ty.is_dir() {
+                inner(&path, &dest, depth + 1)?;
+            } else if ty.is_file() {
+                fs::copy(&path, &dest)?;
+            }
         }
-        if ty.is_dir() {
-            copy_tree(&path, &dest)?;
-        } else if ty.is_file() {
-            fs::copy(&path, &dest)?;
-        }
+        Ok(())
     }
-    Ok(())
+    inner(from, to, 0)
 }
 fn installed() -> io::Result<Vec<(String, String, String, String)>> {
     let mut rows = Vec::new();
@@ -808,9 +1039,9 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
     let response = client_for(url)?
         .get(url)
         .send()
-        .map_err(|e| format!("download {url}: {e}"))?
+        .map_err(|e| format!("download {}: {e}", sanitize_url_for_display(url)))?
         .error_for_status()
-        .map_err(|e| format!("HTTP error for {url}: {e}"))?;
+        .map_err(|e| format!("HTTP error for {}: {e}", sanitize_url_for_display(url)))?;
     if response
         .content_length()
         .is_some_and(|size| size > MAX_DOWNLOAD_BYTES)
@@ -846,49 +1077,252 @@ fn temp_dir(label: &str) -> PathBuf {
         .join("tmp")
         .join(format!("{label}-{}-{nonce}", process::id()))
 }
+/// Limity ekstrakcji: ochrona przed bombami archiwów (mały plik
+/// rozpakowujący się do gigabajtów / setek tysięcy wpisów).
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_EXTRACTED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Walidacja ścieżki wpisu archiwum: tylko komponenty Normal/CurDir,
+/// bez absolutnych, `..`, prefiksów i nadmiernego zagnieżdżenia.
+fn safe_archive_rel(path: &Path) -> Result<PathBuf, String> {
+    let mut rel = PathBuf::new();
+    let mut depth = 0usize;
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => {
+                depth += 1;
+                if depth > 64 {
+                    return Err(format!(
+                        "archive path nesting exceeds 64 levels: {}",
+                        path.display()
+                    ));
+                }
+                rel.push(name);
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "archive path escapes package directory: {}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Ok(rel)
+}
+
+/// Tworzy katalogi nadrzędne wpisu, odrzucając symlinki na drodze
+/// (ekstrakcja nigdy nie podąża za symlinkiem poza katalog docelowy).
+fn ensure_extract_parents(dest: &Path, rel: &Path) -> Result<PathBuf, String> {
+    let mut current = dest.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for part in parent.components() {
+            if let Component::Normal(name) = part {
+                current.push(name);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!(
+                            "archive extraction would follow symlink {}",
+                            current.display()
+                        ));
+                    }
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(format!(
+                            "archive path component is not a directory: {}",
+                            current.display()
+                        ))
+                    }
+                    Err(_) => {
+                        fs::create_dir(&current).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(dest.join(rel))
+}
+
+/// Zapisuje jeden wyekstrahowany plik z limitem rozmiaru; usuwa
+/// istniejący symlink w miejscu celu zamiast za nim podążać i zdejmuje
+/// bity setuid/setgid/sticky z trybu.
+fn write_extracted_file<R: Read>(
+    dest: &Path,
+    rel: &Path,
+    reader: &mut R,
+    mode: u32,
+) -> Result<u64, String> {
+    let target = ensure_extract_parents(dest, rel)?;
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                return Err(format!(
+                    "archive file collides with directory: {}",
+                    rel.display()
+                ));
+            }
+            fs::remove_file(&target).map_err(|e| e.to_string())?;
+        }
+    }
+    let mut file = fs::File::create(&target).map_err(|e| e.to_string())?;
+    let written = io::copy(
+        &mut reader.take(MAX_EXTRACTED_FILE_BYTES + 1),
+        &mut file,
+    )
+    .map_err(|e| e.to_string())?;
+    if written > MAX_EXTRACTED_FILE_BYTES {
+        let _ = fs::remove_file(&target);
+        return Err(format!(
+            "archive file {} exceeds the {}-byte per-file limit",
+            rel.display(),
+            MAX_EXTRACTED_FILE_BYTES
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let clean_mode = mode & 0o777;
+        let clean_mode = if clean_mode == 0 { 0o644 } else { clean_mode };
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(clean_mode));
+    }
+    Ok(written)
+}
+
+/// Bezpieczna ekstrakcja tar ze strumienia (czysty Rust, bez
+/// `Archive::unpack`): tylko pliki zwykłe i katalogi; symlinki,
+/// hardlinki, urządzenia, FIFO i inne typy są odrzucane, ścieżki
+/// walidowane, rozmiary i liczba wpisów ograniczone, setuid zdejmowany.
+fn extract_tar_reader<R: Read>(reader: R, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    if fs::symlink_metadata(dest)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("extraction destination is a symlink".into());
+    }
+    let mut archive = tar::Archive::new(reader);
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("invalid package archive: {e}"))?;
+    let mut count = 0usize;
+    let mut total: u64 = 0;
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for entry in entries {
+        let mut entry = entry.map_err(|e| format!("invalid package archive entry: {e}"))?;
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "archive exceeds the {MAX_ARCHIVE_ENTRIES}-entry limit"
+            ));
+        }
+        let path = entry
+            .path()
+            .map_err(|e| format!("invalid archive path: {e}"))?
+            .into_owned();
+        let rel = safe_archive_rel(&path)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let kind = entry.header().entry_type();
+        let size = entry.header().size().unwrap_or(0);
+        if kind.is_dir() {
+            let target = ensure_extract_parents(dest, &rel.join(".rdza-dir-marker"))?;
+            if let Some(parent) = target.parent() {
+                if fs::symlink_metadata(parent)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "archive directory is a symlink: {}",
+                        rel.display()
+                    ));
+                }
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
+        if !kind.is_file() {
+            // Symlink/hardlink/urządzenie/FIFO/socket: odrzucane wprost,
+            // zamiast tworzyć je i dopiero potem usuwać (wyścig z
+            // kolejnymi wpisami przechodzącymi przez symlink).
+            return Err(format!(
+                "archive entry type is not allowed (links/devices/FIFO): {}",
+                path.display()
+            ));
+        }
+        if size > MAX_EXTRACTED_FILE_BYTES {
+            return Err(format!(
+                "archive file {} exceeds the per-file size limit",
+                path.display()
+            ));
+        }
+        total = total.saturating_add(size);
+        if total > MAX_EXTRACTED_BYTES {
+            return Err(format!(
+                "archive extracted size exceeds the {MAX_EXTRACTED_BYTES}-byte limit"
+            ));
+        }
+        if !seen.insert(rel.clone()) {
+            return Err(format!("duplicate archive entry: {}", path.display()));
+        }
+        let mode = entry.header().mode().unwrap_or(0o644);
+        write_extracted_file(dest, &rel, &mut entry, mode)?;
+    }
+    Ok(())
+}
+
 fn validate_archive(bytes: &[u8]) -> Result<(), String> {
+    // Walidacja bez zapisu: te same reguły co ekstrakcja, na nagłówkach.
     let decoder = GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
         .entries()
         .map_err(|e| format!("invalid package archive: {e}"))?;
+    let mut count = 0usize;
+    let mut total: u64 = 0;
     for entry in entries {
         let entry = entry.map_err(|e| format!("invalid package archive entry: {e}"))?;
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "archive exceeds the {MAX_ARCHIVE_ENTRIES}-entry limit"
+            ));
+        }
         let path = entry
             .path()
             .map_err(|e| format!("invalid archive path: {e}"))?;
-        if path.components().any(|part| {
-            matches!(
-                part,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        }) {
+        safe_archive_rel(&path)?;
+        let kind = entry.header().entry_type();
+        if !kind.is_file() && !kind.is_dir() {
             return Err(format!(
-                "archive path escapes package directory: {}",
+                "archive entry type is not allowed (links/devices/FIFO): {}",
                 path.display()
             ));
         }
-        let kind = entry.header().entry_type();
-        if kind.is_symlink() || kind.is_hard_link() {
-            return Err(format!("archive links are not allowed: {}", path.display()));
+        total = total.saturating_add(entry.header().size().unwrap_or(0));
+        if total > MAX_EXTRACTED_BYTES {
+            return Err(format!(
+                "archive extracted size exceeds the {MAX_EXTRACTED_BYTES}-byte limit"
+            ));
         }
     }
     Ok(())
 }
+
 fn unpack_archive(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    validate_archive(bytes)?;
-    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let decoder = GzDecoder::new(bytes);
-    let mut archive = tar::Archive::new(decoder);
-    archive
-        .unpack(dest)
-        .map_err(|e| format!("unsafe or invalid package archive: {e}"))?;
+    extract_tar_reader(GzDecoder::new(bytes), dest)?;
     // Registry archives may have a single top-level directory.
     let entries: Vec<_> = fs::read_dir(dest)
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .collect();
-    if entries.len() == 1 && entries[0].file_type().map(|t| t.is_dir()).unwrap_or(false) {
+    if entries.len() == 1
+        && entries[0]
+            .file_type()
+            .map(|t| t.is_dir() && !t.is_symlink())
+            .unwrap_or(false)
+    {
         let nested = entries[0].path();
         let children: Vec<_> = fs::read_dir(&nested)
             .map_err(|e| e.to_string())?
@@ -902,6 +1336,7 @@ fn unpack_archive(bytes: &[u8], dest: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
 fn require_registry_signatures() -> bool {
     if env::var("RDZA_REQUIRE_SIGNATURES")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -967,11 +1402,50 @@ fn verify_registry_index(
     let signature_bytes = BASE64
         .decode(&signature.signature)
         .map_err(|e| format!("invalid index signature: {e}"))?;
-    let signature = Signature::from_slice(&signature_bytes)
+    let parsed_signature = Signature::from_slice(&signature_bytes)
         .map_err(|e| format!("invalid Ed25519 signature: {e}"))?;
-    let payload = serde_json::to_vec(&wire.packages)
+    if let Some(bound) = &signature.repository {
+        if bound != repository {
+            return Err(format!(
+                "index signature is bound to repository '{bound}', not '{repository}'"
+            ));
+        }
+    }
+    if let Some(expires_at) = signature.expires_at {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now > expires_at {
+            return Err(format!(
+                "index signature for repository '{repository}' expired at {expires_at}"
+            ));
+        }
+    }
+    let packages_json = serde_json::to_vec(&wire.packages)
         .map_err(|e| format!("cannot canonicalize registry package list: {e}"))?;
-    key.verify(&payload, &signature).map_err(|_| {
+    // v2 (gdy podpis niesie repository/expires_at): payload wiąże
+    // podpis z repozytorium i terminem, więc stary podpis nie da się
+    // odtworzyć dla innego repo ani po terminie. v1: samo JSON listy.
+    let payload = if signature.repository.is_some() || signature.expires_at.is_some() {
+        let mut payload = b"rdza-index-v2\0".to_vec();
+        payload.extend_from_slice(repository.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(
+            signature
+                .expires_at
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        payload.push(0);
+        payload.extend_from_slice(&packages_json);
+        payload
+    } else {
+        packages_json
+    };
+    // verify_strict odrzuca słabe klucze i niekanoniczne podpisy.
+    key.verify_strict(&payload, &parsed_signature).map_err(|_| {
         format!("Ed25519 signature verification failed for repository '{repository}'")
     })?;
     Ok(())
@@ -997,10 +1471,52 @@ fn repo_priority(name: &str) -> i64 {
         .unwrap_or(500)
 }
 
+/// Walidacja wpisu indeksu/bundle przed użyciem jego pól jako ścieżek.
+/// Nazwa z indeksu (także przez `provides`) trafia do package_dir
+/// i nazwy pliku cache; bez walidacji `../../x` pisało poza ~/.rdza.
+pub(crate) fn validate_registry_package(release: &RegistryPackage) -> Result<(), String> {
+    if !valid_name(&release.name) {
+        return Err(format!("invalid package name in index: '{}'", release.name));
+    }
+    Version::parse(&release.version)
+        .map_err(|_| format!("invalid package version in index: '{}'", release.version))?;
+    if release.sha256.len() != 64
+        || !release.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "invalid SHA-256 in index for {} {}",
+            release.name, release.version
+        ));
+    }
+    if !release.url.is_empty() {
+        validate_download_url(&release.url)?;
+    }
+    for dep in release.depends.keys() {
+        if !valid_name(dep) {
+            return Err(format!("invalid dependency name in index: '{dep}'"));
+        }
+    }
+    for spec in release
+        .conflicts
+        .iter()
+        .chain(release.provides.iter())
+        .chain(release.recommends.iter())
+        .chain(release.suggests.iter())
+    {
+        if !valid_name(&spec_parse(spec).0) {
+            return Err(format!("invalid package relation in index: '{spec}'"));
+        }
+    }
+    Ok(())
+}
+
 fn cache_index(name: &str, bytes: &[u8]) {
+    if !valid_name(name) {
+        return;
+    }
     let dir = lists_dir();
-    if fs::create_dir_all(&dir).is_ok() {
-        let _ = fs::write(dir.join(format!("{name}.json")), bytes);
+    if ensure_private_dir(&dir).is_ok() {
+        let _ = write_private_atomic(&dir.join(format!("{name}.json")), bytes);
     }
 }
 
@@ -1017,9 +1533,28 @@ fn cached_index() -> Option<RegistryIndex> {
             .file_stem()
             .map(|stem| stem.to_string_lossy().to_string())
             .unwrap_or_default();
+        if !valid_name(&name) {
+            continue;
+        }
         if let Ok(bytes) = fs::read(&path) {
+            if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+                continue;
+            }
             if let Ok(wire) = serde_json::from_slice::<RegistryIndexWire>(&bytes) {
+                // Cache list podlega tej samej weryfikacji podpisu co
+                // świeży indeks; wcześniej offline fallback przyjmował
+                // dowolny plik z lists/ bez podpisu, także przy
+                // require_signatures = true.
+                if verify_registry_index(&bytes, &wire, &name).is_err() {
+                    eprintln!(
+                        "rdza: warning: cached list '{name}' failed signature verification; ignoring it"
+                    );
+                    continue;
+                }
                 for mut release in wire.packages {
+                    if validate_registry_package(&release).is_err() {
+                        continue;
+                    }
                     release.repository = name.clone();
                     release.priority = repo_priority(&name);
                     merged
@@ -1044,13 +1579,33 @@ fn fetch_index() -> Result<RegistryIndex, String> {
     let mut successful = 0usize;
     let mut errors = Vec::new();
     for (name, url) in repositories {
-        let result = download(&url).and_then(|bytes| {
+        // Błąd sieci = repo niedostępne (fallback na cache/inne repo).
+        // Błąd parsowania/weryfikacji podpisu = twardy błąd: sukces
+        // innego repo nie może maskować sfałszowanego indeksu.
+        let bytes = match download(&url) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("rdza: repository '{name}' unavailable: {error}");
+                errors.push(format!("{name}: {error}"));
+                continue;
+            }
+        };
+        let result = (|| -> Result<Vec<RegistryPackage>, String> {
             let wire: RegistryIndexWire = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("invalid registry index JSON: {e}"))?;
+            if wire.packages.len() > 100_000 {
+                return Err("registry index exceeds the 100000-package limit".into());
+            }
             verify_registry_index(&bytes, &wire, &name)?;
+            for release in &wire.packages {
+                validate_registry_package(release)?;
+            }
             cache_index(&name, &bytes);
             Ok(wire.packages)
-        });
+        })();
+        if let Err(error) = &result {
+            return Err(format!("repository '{name}': {error}"));
+        }
         match result {
             Ok(packages) => {
                 successful += 1;
@@ -1093,6 +1648,7 @@ fn choose_version(
     index
         .packages
         .iter()
+        .filter(|p| validate_registry_package(p).is_ok())
         .filter(|p| {
             p.name == name
                 || p.provides.iter().any(|provided| {
@@ -1148,7 +1704,7 @@ fn check_system_requirements(manifest: &Manifest) -> Result<(), String> {
             };
             for library in &manifest.requirements.libraries {
                 let ok = Command::new(checker)
-                    .args(["--exists", library])
+                    .args(["--exists", "--", library])
                     .status()
                     .map(|s| s.success())
                     .unwrap_or(false);
@@ -1173,6 +1729,7 @@ fn preflight_release(
     checked: &mut BTreeSet<String>,
     plan: &mut Vec<String>,
 ) -> Result<(), String> {
+    validate_registry_package(release)?;
     let identity = format!("{}@{}", release.name, release.version);
     if checked.contains(&identity) || package_dir(&release.name, &release.version).exists() {
         return Ok(());
@@ -1304,7 +1861,7 @@ fn installed_identities() -> Result<BTreeSet<String>, String> {
 struct TransactionLock(PathBuf);
 impl TransactionLock {
     fn acquire() -> Result<Self, String> {
-        fs::create_dir_all(root()).map_err(|e| e.to_string())?;
+        ensure_private_dir(&root())?;
         let path = root().join("install.lock");
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -1329,11 +1886,22 @@ impl Drop for TransactionLock {
 
 fn append_history(action: &str, packages: &[String]) -> Result<(), String> {
     use std::io::Write;
-    fs::create_dir_all(root()).map_err(|e| e.to_string())?;
+    ensure_private_dir(&root())?;
     let path = root().join("history.log");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    if fs::symlink_metadata(&path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("refusing to append to history.log: it is a symlink".into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(&path)
         .map_err(|e| format!("cannot open history log: {e}"))?;
     let timestamp = SystemTime::now()
@@ -1517,11 +2085,23 @@ fn install_local(
         }
     }
     if manifest.package.kind == "application" && manifest.package.language == "rust" {
-        let status = Command::new("cargo")
-            .args(["build", "--release"])
-            .current_dir(&dest)
-            .status()
-            .map_err(|e| format!("cannot start cargo build: {e}"))?;
+        // Build pakietu to wykonanie kodu pakietu (build.rs): ten sam
+        // wybór sandboxa co skrypty maintainerów.
+        let mode = sandbox::resolve_mode(None)?;
+        let spec = sandbox::SandboxSpec::new(
+            mode,
+            &dest,
+            Some(std::time::Duration::from_secs(3600)),
+        );
+        let status = sandbox::run(
+            &spec,
+            Path::new("cargo"),
+            &["build".to_string(), "--release".to_string()],
+            &dest,
+            &[],
+            "cargo build",
+        )
+        .map_err(|e| format!("cannot start cargo build: {e}"))?;
         if !status.success() {
             let _ = fs::remove_dir_all(&dest);
             return Err(format!("Cargo build failed for {identity}"));
@@ -1570,6 +2150,7 @@ fn install_registry_release(
     visiting: &mut BTreeSet<String>,
     index: &RegistryIndex,
 ) -> Result<(), String> {
+    validate_registry_package(release)?;
     let dest = package_dir(&release.name, &release.version);
     if dest.exists() {
         return Ok(());
@@ -1603,7 +2184,42 @@ fn install_registry_release(
     let _ = fs::remove_dir_all(&temp);
     Ok(())
 }
+fn validate_git_url(url: &str) -> Result<(), String> {
+    // Tylko https/ssh/git@host:path, bez opcji git/ssh wstrzykniętych
+    // przez URL (np. git@-oProxyCommand=...:repo) i bez poświadczeń
+    // w https (trafiałyby do logów i configu klona).
+    let clean = url.len() <= 2048
+        && !url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+    if !clean {
+        return Err("invalid git URL".into());
+    }
+    if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("ssh://")) {
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("");
+        if url.starts_with("https://") && authority.contains('@') {
+            return Err("git HTTPS URL must not contain credentials".into());
+        }
+        if host.is_empty() || host.starts_with('-') {
+            return Err("invalid git host".into());
+        }
+        return Ok(());
+    }
+    if let Some(rest) = url.strip_prefix("git@") {
+        let (host, path) = rest
+            .split_once(':')
+            .ok_or("git SSH URL must look like git@host:path")?;
+        if host.is_empty() || host.starts_with('-') || path.is_empty() || path.starts_with('-') {
+            return Err("invalid git SSH URL".into());
+        }
+        return Ok(());
+    }
+    Err("git URL must start with https://, ssh:// or git@".into())
+}
+
 fn install_git(url: &str, visiting: &mut BTreeSet<String>) -> Result<(), String> {
+    validate_git_url(url)?;
     let temp = temp_dir("git-package");
     let _ = fs::remove_dir_all(&temp);
     let status = Command::new("git")
@@ -1611,9 +2227,13 @@ fn install_git(url: &str, visiting: &mut BTreeSet<String>) -> Result<(), String>
             "clone",
             "--depth",
             "1",
+            "--no-recurse-submodules",
+            "--",
             url,
             temp.to_str().ok_or("invalid temporary path")?,
         ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .status()
         .map_err(|e| format!("cannot start git: {e}"))?;
     if !status.success() {
@@ -2161,8 +2781,15 @@ fn remove_transaction(name: &str) -> Result<(), String> {
     let _lock = TransactionLock::acquire()?;
     check_reverse_dependencies(name)?;
     let dir = packages_dir().join(name);
-    if !dir.exists() {
-        return Err(format!("package not installed: {name}"));
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to remove {}: package directory is a symlink",
+                dir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => return Err(format!("package not installed: {name}")),
     }
     fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))?;
     let _ = append_history("remove", &[name.to_string()]);
@@ -2415,6 +3042,18 @@ fn parse_opts(args: &[String]) -> Result<(AptOpts, Vec<String>), String> {
             "--force-confold" => opts.force_confold = true,
             "--allow-downgrade" => opts.allow_downgrade = true,
             "--purge" => opts.purge = true,
+            _ if arg.starts_with("--sandbox=") => {
+                let mode = sandbox::parse_mode(&arg["--sandbox=".len()..])?;
+                env::set_var("RDZA_SANDBOX", mode.as_str());
+                env::set_var("RDZA_SANDBOX_CLI", "1");
+            }
+            "--sandbox" => {
+                i += 1;
+                let value = args.get(i).ok_or("--sandbox requires full|limits|off")?;
+                let mode = sandbox::parse_mode(value)?;
+                env::set_var("RDZA_SANDBOX", mode.as_str());
+                env::set_var("RDZA_SANDBOX_CLI", "1");
+            }
             "--prefix" => {
                 i += 1;
                 opts.prefix = Some(
@@ -2529,22 +3168,34 @@ fn save_status(entries: &[StatusEntry]) -> Result<(), String> {
         }
         doc.blocks.push(block);
     }
-    let tmp = root().join("status.rdza.tmp");
-    fs::write(&tmp, format::serialize(&doc)).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, status_path()).map_err(|e| e.to_string())
+    ensure_private_dir(&root())?;
+    write_private_atomic(&status_path(), format::serialize(&doc).as_bytes())
 }
 
 fn walk_files(dir: &Path, base: &Path, out: &mut Vec<String>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() && !path.is_symlink() {
-                walk_files(&path, base, out);
-            } else if let Ok(rel) = path.strip_prefix(base) {
-                out.push(rel.to_string_lossy().to_string());
+    fn inner(dir: &Path, base: &Path, out: &mut Vec<String>, depth: usize) {
+        if depth > 64 || out.len() > MAX_ARCHIVE_ENTRIES {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                // Symlinki pomijane w całości: pack/status nie mogą
+                // podążać za linkiem do plików spoza pakietu (np. ~/.ssh).
+                if path.is_symlink() {
+                    continue;
+                }
+                if path.is_dir() {
+                    inner(&path, base, out, depth + 1);
+                } else if path.is_file() {
+                    if let Ok(rel) = path.strip_prefix(base) {
+                        out.push(rel.to_string_lossy().to_string());
+                    }
+                }
             }
         }
     }
+    inner(dir, base, out, 0)
 }
 
 /// Synchronizuje bazę statusu (odpowiednik dpkg status) z zainstalowanymi
@@ -2759,27 +3410,40 @@ fn print_plan(plan: &[RegistryPackage], action: &str) {
 /// Równoległe pobieranie archiwów planu do cache (jak apt Acquire::Queue).
 fn prefetch_plan(plan: &[RegistryPackage]) {
     let cache = root().join("cache");
-    let _ = fs::create_dir_all(&cache);
-    let mut handles = Vec::new();
-    for release in plan {
-        let path = cache.join(format!("{}-{}.tar.gz", release.name, release.version));
-        if path.exists() {
-            continue;
-        }
-        let url = release.url.clone();
-        let label = format!("{} {}", release.name, release.version);
-        handles.push(std::thread::spawn(move || {
-            match download(&url) {
+    let _ = ensure_private_dir(&cache);
+    // Równolegle, ale z limitem wątków; archiwum trafia do cache
+    // dopiero po weryfikacji SHA-256 (wcześniej niezweryfikowane
+    // bajty lądowały w cache i dopiero instalacja je odrzucała).
+    for chunk in plan.chunks(8) {
+        let mut handles = Vec::new();
+        for release in chunk {
+            if validate_registry_package(release).is_err() {
+                continue;
+            }
+            let path = cache.join(format!("{}-{}.tar.gz", release.name, release.version));
+            if path.exists() {
+                continue;
+            }
+            let url = release.url.clone();
+            let expected = release.sha256.to_ascii_lowercase();
+            let label = format!("{} {}", release.name, release.version);
+            handles.push(std::thread::spawn(move || match download(&url) {
                 Ok(bytes) => {
-                    let _ = fs::write(&path, &bytes);
-                    println!("  fetched {label} ({} bytes)", bytes.len());
+                    if sha256(&bytes) != expected {
+                        eprintln!("  prefetch {label} failed: SHA-256 verification failed");
+                        return;
+                    }
+                    match write_private_atomic(&path, &bytes) {
+                        Ok(()) => println!("  fetched {label} ({} bytes)", bytes.len()),
+                        Err(error) => eprintln!("  prefetch {label} failed: {error}"),
+                    }
                 }
                 Err(error) => eprintln!("  prefetch {label} failed: {error}"),
-            }
-        }));
-    }
-    for handle in handles {
-        let _ = handle.join();
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -2790,62 +3454,60 @@ fn run_maintainer_script(
     package: &str,
 ) -> Result<(), String> {
     let script = safe_package_path(package_dir_path, Path::new(script_rel), "maintainer script")?;
-    let allowed = env::var("RDZA_ALLOW_SCRIPTS").map(|v| v == "1").unwrap_or(false)
-        || env::var("RDZA_YES").map(|v| v == "1").unwrap_or(false);
+    // Zgoda: tylko jawna zgoda na skrypty. RDZA_YES / -y (zgoda na
+    // instalację) NIE jest zgodą na wykonanie kodu maintainerów;
+    // wcześniej RDZA_YES=1 po cichu włączało skrypty.
+    let allowed = env::var("RDZA_ALLOW_SCRIPTS").map(|v| v == "1").unwrap_or(false);
+    let mode = sandbox::resolve_mode(None)?;
     if !allowed {
         let opts = AptOpts::default();
         if !confirm(
             &opts,
-            &format!("Run {phase} maintainer script of {package} ({script_rel})?"),
+            &format!(
+                "Run {phase} maintainer script of {package} ({script_rel}) in sandbox={}?",
+                mode.as_str()
+            ),
         ) {
             println!("  skipped {phase} script of {package}");
             return Ok(());
         }
     }
-    // Sandbox limits (consent model:
-    // nothing runs without explicit consent — the prompt above, or
-    // RDZA_ALLOW_SCRIPTS=1 / RDZA_YES=1 set by the user):
-    // - cwd restricted to the canonical package directory, script path
-    //   already verified inside it by safe_package_path;
-    // - environment whitelist only (no inherited secrets/tokens);
-    // - 30 s timeout below. No CPU/memory rlimit is set: Termux/Android
-    //   often rejects RLIMIT_AS, so resource use is bounded by timeout
-    //   and consent, not by a hard memory cap.
+    // Sandbox użytkownika (--sandbox=full|limits|off, domyślnie
+    // limits): full = namespace + ro korzeń + seccomp (błąd, gdy
+    // niedostępny, nigdy cichy downgrade), limits = timeout 30 s
+    // z zabiciem grupy procesów + allowlista środowiska + rlimity,
+    // off = jawnie bez sandboxa. cwd = katalog pakietu, skrypt
+    // zweryfikowany wewnątrz niego przez safe_package_path.
     let cwd = fs::canonicalize(package_dir_path)
         .map_err(|e| format!("cannot resolve package directory: {e}"))?;
-    let mut command = Command::new("sh");
-    command
-        .arg(&script)
-        .arg(phase)
-        .current_dir(&cwd)
-        .env_clear();
-    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "PREFIX"] {
-        if let Some(value) = env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    command
-        .env("RDZA_PACKAGE", package)
-        .env("RDZA_PHASE", phase)
-        .env("RDZA_HOME", root());
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("cannot run {phase} script of {package}: {e}"))?;
-    let deadline = SystemTime::now() + std::time::Duration::from_secs(30);
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) if status.success() => return Ok(()),
-            Some(status) => {
-                return Err(format!("{phase} script of {package} failed: {status}"));
-            }
-            None => {
-                if SystemTime::now() > deadline {
-                    let _ = child.kill();
-                    return Err(format!("{phase} script of {package} timed out (30s)"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
+    let spec = sandbox::SandboxSpec::new(
+        mode,
+        &cwd,
+        Some(std::time::Duration::from_secs(30)),
+    );
+    let extra_env = vec![
+        ("RDZA_PACKAGE".to_string(), package.to_string()),
+        ("RDZA_PHASE".to_string(), phase.to_string()),
+        (
+            "RDZA_HOME".to_string(),
+            root().to_string_lossy().into_owned(),
+        ),
+    ];
+    let status = sandbox::run(
+        &spec,
+        Path::new("sh"),
+        &[
+            script.to_string_lossy().into_owned(),
+            phase.to_string(),
+        ],
+        &cwd,
+        &extra_env,
+        &format!("{phase} script of {package}"),
+    )?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{phase} script of {package} failed: {status}"))
     }
 }
 
@@ -3656,12 +4318,35 @@ fn run_tool(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<(), Stri
     }
 }
 
-/// Po rozpakowaniu: odrzuca symlinki wychodzące poza katalog docelowy.
+/// Po rozpakowaniu przez narzędzie zewnętrzne (7z/rar/rpm fallback):
+/// usuwa symlinki wychodzące poza katalog, odrzuca urządzenia/FIFO,
+/// zdejmuje setuid/setgid i egzekwuje limity liczby/rozmiaru.
+/// UWAGA: to walidacja po fakcie — dlatego formaty, które da się
+/// rozpakować bezpiecznie w Rust (tar, zip) albo przez bsdtar
+/// (domyślnie odrzuca absolutne ścieżki, .. i symlinki), nie idą
+/// przez narzędzia, które mogłyby podążyć za symlinkiem w trakcie.
 fn validate_extracted(dest: &Path) -> Result<(), String> {
-    fn walk(dir: &Path, base: &Path) -> Result<(), String> {
+    fn walk(
+        dir: &Path,
+        base: &Path,
+        depth: usize,
+        count: &mut usize,
+        total: &mut u64,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Err("extracted directory nesting exceeds 64 levels".into());
+        }
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+            *count += 1;
+            if *count > MAX_ARCHIVE_ENTRIES {
+                return Err(format!(
+                    "archive exceeds the {MAX_ARCHIVE_ENTRIES}-entry limit"
+                ));
+            }
             let path = entry.path();
-            if path.is_symlink() {
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
                 let target = fs::read_link(&path).map_err(|e| e.to_string())?;
                 let resolved = if target.is_absolute() {
                     target.clone()
@@ -3669,7 +4354,6 @@ fn validate_extracted(dest: &Path) -> Result<(), String> {
                     path.parent().unwrap_or(base).join(&target)
                 };
                 let base_real = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
-                // Normalizacja .. bez canonicalize (cel może nie istnieć).
                 let mut parts: Vec<std::ffi::OsString> = Vec::new();
                 for part in resolved.components() {
                     match part {
@@ -3682,8 +4366,6 @@ fn validate_extracted(dest: &Path) -> Result<(), String> {
                 }
                 let normalized: PathBuf = parts.iter().collect();
                 if target.is_absolute() || !normalized.starts_with(&base_real) {
-                    // Symlinki absolutne w .deb (np. /usr/lib) są normalne;
-                    // usuwamy je zamiast podążać za nimi.
                     fs::remove_file(&path).map_err(|e| e.to_string())?;
                     eprintln!(
                         "rdza: removed escaping symlink {} -> {}",
@@ -3691,98 +4373,385 @@ fn validate_extracted(dest: &Path) -> Result<(), String> {
                         target.display()
                     );
                 }
-            } else if path.is_dir() {
-                walk(&path, base)?;
+            } else if file_type.is_dir() {
+                walk(&path, base, depth + 1, count, total)?;
+            } else if file_type.is_file() {
+                *total = total.saturating_add(meta.len());
+                if *total > MAX_EXTRACTED_BYTES {
+                    return Err(format!(
+                        "archive extracted size exceeds the {MAX_EXTRACTED_BYTES}-byte limit"
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode();
+                    if mode & 0o7000 != 0 {
+                        let _ = fs::set_permissions(
+                            &path,
+                            fs::Permissions::from_mode(mode & 0o777),
+                        );
+                    }
+                }
+            } else {
+                return Err(format!(
+                    "extracted entry is not a regular file/directory: {}",
+                    path.display()
+                ));
             }
         }
         Ok(())
     }
-    walk(dest, dest)
+    let mut count = 0usize;
+    let mut total = 0u64;
+    walk(dest, dest, 0, &mut count, &mut total)
 }
 
 fn extract_tar_bytes(bytes: &[u8], dest: &Path, gzip: bool) -> Result<(), String> {
-    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     if gzip {
-        validate_archive(bytes)?;
-        let decoder = GzDecoder::new(bytes);
-        tar::Archive::new(decoder)
-            .unpack(dest)
-            .map_err(|e| format!("invalid tar.gz archive: {e}"))?;
+        extract_tar_reader(GzDecoder::new(bytes), dest)
     } else {
-        let mut archive = tar::Archive::new(bytes);
-        let entries = archive
-            .entries()
-            .map_err(|e| format!("invalid tar archive: {e}"))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path().map_err(|e| e.to_string())?;
-            if path.components().any(|part| {
-                matches!(
-                    part,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            }) {
-                return Err(format!("archive path escapes destination: {}", path.display()));
-            }
-            if entry.header().entry_type().is_hard_link() {
-                return Err(format!("archive hard links are not allowed: {}", path.display()));
-            }
-        }
-        tar::Archive::new(bytes)
-            .unpack(dest)
-            .map_err(|e| format!("invalid tar archive: {e}"))?;
+        extract_tar_reader(bytes, dest)
     }
-    validate_extracted(dest)
 }
 
-/// Rozpakowanie dowolnego archiwum do katalogu. Czysty Rust: tar, tar.gz.
-/// Reszta przez narzędzia systemowe z jasnym błędem, gdy ich brak.
+/// Dekompresja strumieniowa przez narzędzie zewnętrzne do bezpiecznego
+/// ekstraktora tar (tar.bz2/xz/zst/lz4 bez GNU tar, który mógłby
+/// podążyć za symlinkiem z archiwum).
+fn extract_compressed_tar(path: &Path, dest: &Path, tool: &str) -> Result<(), String> {
+    if !executable_on_path(tool) {
+        return Err(format!(
+            "tool '{tool}' is required for this archive format but was not found in PATH"
+        ));
+    }
+    let absolute = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let mut child = Command::new(tool)
+        .arg("-dc")
+        .arg("--")
+        .arg(&absolute)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run {tool}: {e}"))?;
+    let stdout = child.stdout.take().ok_or("decompressor stdout missing")?;
+    let result = extract_tar_reader(stdout, dest);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    result?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{tool} failed decompressing {}", path.display()))
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for byte in bytes {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Własny ekstraktor ZIP (stored + deflate przez flate2): central
+/// directory jest źródłem prawdy, symlinki/urządzenia/setuid,
+/// traversal, duplikaty, szyfrowanie i bomby są odrzucane przed
+/// zapisem, CRC-32 jest weryfikowane. Zastępuje unzip/bsdtar, które
+/// tworzyły symlinki w trakcie ekstrakcji (zip-slip przez symlink).
+fn extract_zip_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    let u16le = |offset: usize| -> Option<u16> {
+        bytes
+            .get(offset..offset + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32le = |offset: usize| -> Option<u32> {
+        bytes
+            .get(offset..offset + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // End of central directory: szukaj sygnatury od końca (komentarz <= 64 KiB).
+    let search_start = bytes.len().saturating_sub(65_557);
+    let mut eocd = None;
+    for offset in (search_start..bytes.len().saturating_sub(21)).rev() {
+        if &bytes[offset..offset + 4] == b"PK\x05\x06" {
+            eocd = Some(offset);
+            break;
+        }
+    }
+    let eocd = eocd.ok_or("invalid zip: end of central directory not found")?;
+    let total_entries = u16le(eocd + 10).ok_or("invalid zip")? as usize;
+    if total_entries > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "archive exceeds the {MAX_ARCHIVE_ENTRIES}-entry limit"
+        ));
+    }
+    let mut offset = u32le(eocd + 16).ok_or("invalid zip")? as usize;
+    let mut total: u64 = 0;
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for _ in 0..total_entries {
+        if bytes.get(offset..offset + 4) != Some(b"PK\x01\x02") {
+            return Err("invalid zip: bad central directory entry".into());
+        }
+        let flags = u16le(offset + 8).ok_or("invalid zip")?;
+        let method = u16le(offset + 10).ok_or("invalid zip")?;
+        let crc = u32le(offset + 16).ok_or("invalid zip")?;
+        let mut compressed_size = u32le(offset + 20).ok_or("invalid zip")? as u64;
+        let mut size = u32le(offset + 24).ok_or("invalid zip")? as u64;
+        let name_len = u16le(offset + 28).ok_or("invalid zip")? as usize;
+        let extra_len = u16le(offset + 30).ok_or("invalid zip")? as usize;
+        let comment_len = u16le(offset + 32).ok_or("invalid zip")? as usize;
+        let external_attrs = u32le(offset + 38).ok_or("invalid zip")?;
+        let made_by = u16le(offset + 4).ok_or("invalid zip")?;
+        let mut local_offset = u32le(offset + 42).ok_or("invalid zip")? as u64;
+        let name_bytes = bytes
+            .get(offset + 46..offset + 46 + name_len)
+            .ok_or("invalid zip: truncated name")?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        // ZIP64 extra field (0x0001): rozmiary/offset w kolejności pól 0xFFFFFFFF.
+        let extra = bytes
+            .get(offset + 46 + name_len..offset + 46 + name_len + extra_len)
+            .ok_or("invalid zip: truncated extra field")?;
+        let mut extra_pos = 0usize;
+        while extra_pos + 4 <= extra.len() {
+            let tag = u16::from_le_bytes([extra[extra_pos], extra[extra_pos + 1]]);
+            let len =
+                u16::from_le_bytes([extra[extra_pos + 2], extra[extra_pos + 3]]) as usize;
+            let data = extra
+                .get(extra_pos + 4..extra_pos + 4 + len)
+                .ok_or("invalid zip: truncated extra field")?;
+            if tag == 0x0001 {
+                let mut pos = 0usize;
+                let read_u64 = |data: &[u8], pos: &mut usize| -> Option<u64> {
+                    let value = data.get(*pos..*pos + 8)?;
+                    *pos += 8;
+                    Some(u64::from_le_bytes(value.try_into().ok()?))
+                };
+                if size == 0xFFFF_FFFF {
+                    size = read_u64(data, &mut pos).ok_or("invalid zip64 size")?;
+                }
+                if compressed_size == 0xFFFF_FFFF {
+                    compressed_size =
+                        read_u64(data, &mut pos).ok_or("invalid zip64 size")?;
+                }
+                if local_offset == 0xFFFF_FFFF {
+                    local_offset =
+                        read_u64(data, &mut pos).ok_or("invalid zip64 offset")?;
+                }
+            }
+            extra_pos += 4 + len;
+        }
+        offset += 46 + name_len + extra_len + comment_len;
+
+        if flags & 0x1 != 0 {
+            return Err(format!("encrypted zip entries are not supported: {name}"));
+        }
+        let is_dir = name.ends_with('/');
+        let rel = safe_archive_rel(Path::new(name.trim_end_matches('/')))?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        // Tryb unixowy tylko gdy wpis utworzony na Unixie (made_by >> 8 == 3).
+        let unix_mode = if made_by >> 8 == 3 {
+            external_attrs >> 16
+        } else {
+            0
+        };
+        let file_type = unix_mode & 0o170000;
+        if file_type != 0 && file_type != 0o100000 && file_type != 0o040000 {
+            return Err(format!(
+                "zip entry type is not allowed (links/devices/FIFO): {name}"
+            ));
+        }
+        if is_dir || file_type == 0o040000 {
+            let target = ensure_extract_parents(dest, &rel.join(".rdza-dir-marker"))?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
+        if size > MAX_EXTRACTED_FILE_BYTES {
+            return Err(format!("zip file {name} exceeds the per-file size limit"));
+        }
+        total = total.saturating_add(size);
+        if total > MAX_EXTRACTED_BYTES {
+            return Err(format!(
+                "archive extracted size exceeds the {MAX_EXTRACTED_BYTES}-byte limit"
+            ));
+        }
+        if !seen.insert(rel.clone()) {
+            return Err(format!("duplicate zip entry: {name}"));
+        }
+        // Nagłówek lokalny: dane po nazwie i extra.
+        let local = local_offset as usize;
+        if bytes.get(local..local + 4) != Some(b"PK\x03\x04") {
+            return Err(format!("invalid zip: bad local header for {name}"));
+        }
+        let local_name_len = u16le(local + 26).ok_or("invalid zip")? as usize;
+        let local_extra_len = u16le(local + 28).ok_or("invalid zip")? as usize;
+        let data_start = local + 30 + local_name_len + local_extra_len;
+        let data_end = data_start
+            .checked_add(compressed_size as usize)
+            .filter(|end| *end <= bytes.len())
+            .ok_or("invalid zip: truncated entry data")?;
+        let compressed = &bytes[data_start..data_end];
+        let mode = if unix_mode & 0o777 == 0 {
+            0o644
+        } else {
+            unix_mode & 0o777
+        };
+        let written = match method {
+            0 => write_extracted_file(dest, &rel, &mut io::Cursor::new(compressed), mode)?,
+            8 => {
+                let mut decoder = flate2::read::DeflateDecoder::new(compressed);
+                write_extracted_file(dest, &rel, &mut decoder, mode)?
+            }
+            other => {
+                return Err(format!(
+                    "unsupported zip compression method {other} for {name}"
+                ))
+            }
+        };
+        if written != size {
+            return Err(format!(
+                "zip entry {name} size mismatch (declared {size}, extracted {written})"
+            ));
+        }
+        let extracted = fs::read(dest.join(&rel)).map_err(|e| e.to_string())?;
+        if crc32(&extracted) != crc {
+            let _ = fs::remove_file(dest.join(&rel));
+            return Err(format!("zip entry {name} CRC-32 mismatch"));
+        }
+    }
+    Ok(())
+}
+
+/// Preflight listy 7z/rar przed ekstrakcją narzędziem, które mogłoby
+/// podążyć za symlinkiem: odrzuca traversal i wpisy-linki.
+fn preflight_external_listing(kind: &ArchiveKind, path: &Path) -> Result<(), String> {
+    let absolute = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let (program, args): (&str, Vec<String>) = match kind {
+        ArchiveKind::SevenZip => (
+            "7z",
+            vec![
+                "l".into(),
+                "-slt".into(),
+                "--".into(),
+                absolute.to_string_lossy().into_owned(),
+            ],
+        ),
+        ArchiveKind::Rar => (
+            "unrar",
+            vec!["lt".into(), absolute.to_string_lossy().into_owned()],
+        ),
+        _ => return Ok(()),
+    };
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    let spec = sandbox::SandboxSpec::new(
+        sandbox::SandboxMode::Limits,
+        &cwd,
+        Some(std::time::Duration::from_secs(60)),
+    );
+    let output = sandbox::run_output(
+        &spec,
+        Path::new(program),
+        &args,
+        &cwd,
+        &[],
+        &format!("list archive with {program}"),
+        16 * 1024 * 1024,
+    )
+    .map_err(|e| format!("cannot list archive with {program}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{program} cannot list {}; refusing to extract without preflight",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        let entry_name = line
+            .strip_prefix("Path = ")
+            .or_else(|| line.strip_prefix("Name: "));
+        if let Some(name) = entry_name {
+            if name != path.to_string_lossy() {
+                safe_archive_rel(Path::new(name.trim()))?;
+            }
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("symbolic link")
+            || lower.starts_with("hard link")
+            || lower == "type: symlink"
+            || lower == "type: hard link"
+            || lower.contains("attributes = l")
+        {
+            return Err(
+                "archive contains link entries; refusing external extraction".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Rozpakowanie dowolnego archiwum do katalogu. Czysty Rust: tar,
+/// tar.gz, zip; tar.bz2/xz/zst/lz4 przez dekompresor do własnego
+/// ekstraktora; 7z/rar przez bsdtar (bezpieczne domyślne) albo
+/// 7z/unrar po preflight; rpm przez rpm2cpio+cpio po preflight.
 fn extract_archive_file(path: &Path, dest: &Path) -> Result<ArchiveKind, String> {
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+    extract_archive_file_full(path, dest).map(|(kind, _control)| kind)
+}
+
+fn extract_archive_file_full(
+    path: &Path,
+    dest: &Path,
+) -> Result<(ArchiveKind, Option<PathBuf>), String> {
+    let metadata = fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if metadata.len() > MAX_DOWNLOAD_BYTES {
         return Err("archive exceeds the size limit".into());
     }
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let kind = detect_archive(path, &bytes);
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let path_text = path.to_string_lossy().to_string();
+    if fs::symlink_metadata(dest)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("extraction destination is a symlink".into());
+    }
+    let absolute = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let path_text = absolute.to_string_lossy().to_string();
     let dest_text = dest.to_string_lossy().to_string();
+    let mut control_dir = None;
     match kind {
         ArchiveKind::Tar => extract_tar_bytes(&bytes, dest, false)?,
         ArchiveKind::TarGz | ArchiveKind::ApkAlpine => extract_tar_bytes(&bytes, dest, true)?,
-        ArchiveKind::TarBz2 | ArchiveKind::TarXz | ArchiveKind::TarZst | ArchiveKind::TarLz4 => {
-            // GNU tar sam rozpoznaje kompresję po zawartości.
-            run_tool("tar", &["-xf", &path_text, "-C", &dest_text], None)
-                .map_err(|e| format!("{e}; install GNU tar with bzip2/xz/zstd/lz4 support"))?;
-            validate_extracted(dest)?;
-        }
-        ArchiveKind::Zip | ArchiveKind::ApkAndroid => {
-            if executable_on_path("unzip") {
-                run_tool("unzip", &["-q", "-o", &path_text, "-d", &dest_text], None)?;
-            } else if executable_on_path("bsdtar") {
+        ArchiveKind::TarBz2 => extract_compressed_tar(path, dest, "bzip2")?,
+        ArchiveKind::TarXz => extract_compressed_tar(path, dest, "xz")?,
+        ArchiveKind::TarZst => extract_compressed_tar(path, dest, "zstd")?,
+        ArchiveKind::TarLz4 => extract_compressed_tar(path, dest, "lz4")?,
+        ArchiveKind::Zip | ArchiveKind::ApkAndroid => extract_zip_bytes(&bytes, dest)?,
+        ArchiveKind::SevenZip | ArchiveKind::Rar => {
+            if executable_on_path("bsdtar") {
+                // bsdtar domyślnie odrzuca absolutne ścieżki, .. i
+                // podążanie za symlinkami (--insecure to wyłącza).
                 run_tool("bsdtar", &["-xf", &path_text, "-C", &dest_text], None)?;
-            } else {
-                return Err("tool 'unzip' (or bsdtar) is required for .zip archives".into());
-            }
-            validate_extracted(dest)?;
-        }
-        ArchiveKind::SevenZip => {
-            if executable_on_path("7z") {
+            } else if kind == ArchiveKind::SevenZip && executable_on_path("7z") {
+                preflight_external_listing(&kind, path)?;
                 let out = format!("-o{dest_text}");
-                run_tool("7z", &["x", "-y", &path_text, &out], None)?;
-            } else if executable_on_path("bsdtar") {
-                run_tool("bsdtar", &["-xf", &path_text, "-C", &dest_text], None)?;
-            } else {
-                return Err("tool '7z' (p7zip) or bsdtar is required for .7z archives".into());
-            }
-            validate_extracted(dest)?;
-        }
-        ArchiveKind::Rar => {
-            if executable_on_path("unrar") {
+                run_tool("7z", &["x", "-y", "--", &path_text, &out], None)?;
+            } else if kind == ArchiveKind::Rar && executable_on_path("unrar") {
+                preflight_external_listing(&kind, path)?;
                 run_tool("unrar", &["x", "-y", &path_text, &dest_text], None)?;
-            } else if executable_on_path("bsdtar") {
-                run_tool("bsdtar", &["-xf", &path_text, "-C", &dest_text], None)?;
+            } else if kind == ArchiveKind::SevenZip {
+                return Err("tool 'bsdtar' or '7z' (p7zip) is required for .7z archives".into());
             } else {
-                return Err("tool 'unrar' or bsdtar is required for .rar archives".into());
+                return Err("tool 'bsdtar' or 'unrar' is required for .rar archives".into());
             }
             validate_extracted(dest)?;
         }
@@ -3805,17 +4774,30 @@ fn extract_archive_file(path: &Path, dest: &Path) -> Result<ArchiveKind, String>
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file".into());
-            let output = Command::new(tool)
-                .args(["-dc", &path_text])
-                .output()
+            if stem.is_empty() || stem == "." || stem == ".." || stem.contains(['/', '\\']) {
+                return Err("invalid single-file archive name".into());
+            }
+            let mut child = Command::new(tool)
+                .arg("-dc")
+                .arg("--")
+                .arg(&absolute)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
                 .map_err(|e| e.to_string())?;
-            if !output.status.success() {
+            let mut stdout = child.stdout.take().ok_or("decompressor stdout missing")?;
+            // Strumieniowo z limitem, nie całość do pamięci (bomba).
+            let written =
+                write_extracted_file(dest, Path::new(&stem), &mut stdout, 0o644)?;
+            let status = child.wait().map_err(|e| e.to_string())?;
+            if !status.success() {
                 return Err(format!("{tool} failed to decompress {}", path.display()));
             }
-            fs::write(dest.join(stem), output.stdout).map_err(|e| e.to_string())?;
+            let _ = written;
         }
         ArchiveKind::Deb => {
-            let (_control, _scripts) = extract_deb(&bytes, dest)?;
+            let (_control, dir) = extract_deb(&bytes, dest)?;
+            control_dir = Some(dir);
         }
         ArchiveKind::Rpm => extract_rpm(path, dest)?,
         ArchiveKind::AppImage | ArchiveKind::Flatpak | ArchiveKind::Snap => {
@@ -3832,7 +4814,7 @@ fn extract_archive_file(path: &Path, dest: &Path) -> Result<ArchiveKind, String>
             ));
         }
     }
-    Ok(kind)
+    Ok((kind, control_dir))
 }
 
 /// Parsowanie archiwum ar (.deb): zwraca członków nazwa -> bajty.
@@ -3843,7 +4825,13 @@ fn parse_ar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut members = Vec::new();
     let mut offset = 8usize;
     while offset + 60 <= bytes.len() {
+        if members.len() > 64 {
+            return Err("ar archive has too many members".into());
+        }
         let header = &bytes[offset..offset + 60];
+        if &header[58..60] != b"`\n" {
+            return Err("invalid ar member header".into());
+        }
         let name = String::from_utf8_lossy(&header[0..16])
             .trim()
             .trim_end_matches('/')
@@ -3865,7 +4853,7 @@ fn parse_ar(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
 }
 
 fn parse_deb_control(text: &str) -> BTreeMap<String, String> {
-    let mut fields = BTreeMap::new();
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut current_key = String::new();
     for line in text.lines() {
         if line.starts_with(' ') || line.starts_with('\t') {
@@ -3884,30 +4872,60 @@ fn parse_deb_control(text: &str) -> BTreeMap<String, String> {
 }
 
 /// .deb: control.tar.* (metadane + skrypty) i data.tar.* (pliki).
-/// Zwraca pola control i katalog ze skryptami maintainerów.
+/// Zwraca pola control i katalog ze skryptami maintainerów POZA
+/// katalogiem danych, żeby data.tar nie mógł nadpisać skryptów
+/// control (np. wpisem .rdza-deb-control/postinst).
+/// Nazwy członków ar są na allowliście; wcześniej nazwa członka
+/// trafiała do ścieżki pliku tymczasowego (../../ = zapis poza dest).
 fn extract_deb(bytes: &[u8], dest: &Path) -> Result<(BTreeMap<String, String>, PathBuf), String> {
     let members = parse_ar(bytes)?;
     let mut control = BTreeMap::new();
-    let control_dir = dest.join(".rdza-deb-control");
-    for (name, data) in &members {
-        if name.starts_with("control.tar") {
-            let tmp_file = dest.join(format!(".rdza-{name}"));
-            fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-            fs::write(&tmp_file, data).map_err(|e| e.to_string())?;
-            extract_archive_file(&tmp_file, &control_dir)?;
-            let _ = fs::remove_file(&tmp_file);
-            if let Ok(text) = fs::read_to_string(control_dir.join("control")) {
-                control = parse_deb_control(&text);
+    let control_dir = temp_dir("rdza-deb-control");
+    let _ = fs::remove_dir_all(&control_dir);
+    fs::create_dir_all(&control_dir).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        for (name, data) in &members {
+            let (target_dir, fixed_name) = if name.starts_with("control.tar") {
+                (control_dir.as_path(), "control.tar")
+            } else if name.starts_with("data.tar") {
+                (dest, "data.tar")
+            } else if name == "debian-binary" || name == "_gpgorigin" {
+                continue;
+            } else {
+                return Err(format!("unexpected .deb member: {name}"));
+            };
+            // Rozszerzenie kompresji z nazwy członka, ale tylko znane.
+            let suffix = name
+                .strip_prefix("control.tar")
+                .or_else(|| name.strip_prefix("data.tar"))
+                .unwrap_or("");
+            if !matches!(suffix, "" | ".gz" | ".xz" | ".bz2" | ".zst" | ".lz4") {
+                return Err(format!("unsupported .deb member compression: {name}"));
             }
-        } else if name.starts_with("data.tar") {
-            let tmp_file = dest.join(format!(".rdza-{name}"));
-            fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+            let tmp_file = target_dir.join(format!(".rdza-{fixed_name}{suffix}"));
+            fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
             fs::write(&tmp_file, data).map_err(|e| e.to_string())?;
-            extract_archive_file(&tmp_file, dest)?;
+            let extracted = if target_dir == dest {
+                extract_archive_file(&tmp_file, dest)
+            } else {
+                extract_archive_file(&tmp_file, &control_dir)
+            };
             let _ = fs::remove_file(&tmp_file);
+            extracted?;
+            if fixed_name == "control.tar" {
+                if let Ok(text) = fs::read_to_string(control_dir.join("control")) {
+                    control = parse_deb_control(&text);
+                }
+            }
         }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&control_dir);
+        return Err(error);
     }
     if control.is_empty() {
+        let _ = fs::remove_dir_all(&control_dir);
         return Err("invalid .deb: no control.tar member with control file".into());
     }
     Ok((control, control_dir))
@@ -3920,14 +4938,61 @@ fn extract_rpm(path: &Path, dest: &Path) -> Result<(), String> {
                 .into(),
         );
     }
+    let absolute = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    // Preflight: lista cpio -itv, odrzuć linki/urządzenia/traversal
+    // zanim cpio cokolwiek zapisze.
+    {
+        let mut producer = Command::new("rpm2cpio")
+            .arg(&absolute)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let stdout = producer.stdout.take().ok_or("rpm2cpio stdout missing")?;
+        let listing = Command::new("cpio")
+            .args(["-itv", "--quiet"])
+            .stdin(stdout)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let _ = producer.wait();
+        if !listing.status.success() {
+            return Err("cpio cannot list .rpm payload; refusing to extract".into());
+        }
+        let text = String::from_utf8_lossy(&listing.stdout);
+        let mut count = 0usize;
+        for line in text.lines() {
+            count += 1;
+            if count > MAX_ARCHIVE_ENTRIES {
+                return Err(format!(
+                    "archive exceeds the {MAX_ARCHIVE_ENTRIES}-entry limit"
+                ));
+            }
+            let mut fields = line.split_whitespace();
+            let mode = fields.next().unwrap_or("");
+            let name = line.split_whitespace().last().unwrap_or("");
+            if mode.starts_with('l')
+                || mode.starts_with('b')
+                || mode.starts_with('c')
+                || mode.starts_with('p')
+                || mode.starts_with('s')
+            {
+                return Err(format!(
+                    ".rpm payload contains link/device/FIFO entry: {name}"
+                ));
+            }
+            if !name.is_empty() {
+                safe_archive_rel(Path::new(name.trim_start_matches("./")))?;
+            }
+        }
+    }
     let mut producer = Command::new("rpm2cpio")
-        .arg(path)
+        .arg(&absolute)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
     let stdout = producer.stdout.take().ok_or("rpm2cpio stdout missing")?;
     let status = Command::new("cpio")
-        .args(["-idmv", "--quiet"])
+        .args(["-idmv", "--quiet", "--no-absolute-filenames"])
         .current_dir(dest)
         .stdin(stdout)
         .status()
@@ -3944,10 +5009,13 @@ fn archive_package_identity(
     path: &Path,
     kind: &ArchiveKind,
     extracted: &Path,
+    control_dir: Option<&Path>,
 ) -> (String, String, String) {
     // (nazwa, wersja, opis)
     if *kind == ArchiveKind::Deb {
-        if let Ok(text) = fs::read_to_string(extracted.join(".rdza-deb-control/control")) {
+        if let Some(text) = control_dir
+            .and_then(|dir| fs::read_to_string(dir.join("control")).ok())
+        {
             let control = parse_deb_control(&text);
             let name = control
                 .get("Package")
@@ -4051,6 +5119,10 @@ fn sanitize_version(version: &str) -> String {
 }
 
 fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
+    let metadata = fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if metadata.len() > MAX_DOWNLOAD_BYTES {
+        return Err("archive exceeds the size limit".into());
+    }
     let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let kind = detect_archive(path, &bytes);
     let archive_sha = sha256(&bytes);
@@ -4066,9 +5138,10 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
             println!("Aborted.");
             return Ok(());
         }
+        let absolute = fs::canonicalize(path).map_err(|e| e.to_string())?;
         return run_tool(
             "flatpak",
-            &["install", "--user", "-y", &path.to_string_lossy()],
+            &["install", "--user", "-y", &absolute.to_string_lossy()],
             None,
         );
     }
@@ -4084,16 +5157,19 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
             println!("Aborted.");
             return Ok(());
         }
+        let absolute = fs::canonicalize(path).map_err(|e| e.to_string())?;
         return run_tool(
             "snap",
-            &["install", "--dangerous", &path.to_string_lossy()],
+            &["install", "--dangerous", &absolute.to_string_lossy()],
             None,
         );
     }
     let temp = temp_dir("rdza-archive");
     let _ = fs::remove_dir_all(&temp);
+    let mut deb_control_dir: Option<PathBuf> = None;
     let result = (|| -> Result<Option<String>, String> {
-        extract_archive_file(path, &temp)?;
+        let (_kind, control) = extract_archive_file_full(path, &temp)?;
+        deb_control_dir = control;
         // Pojedynczy katalog na górze archiwum.
         let mut source = temp.clone();
         let entries: Vec<_> = fs::read_dir(&temp)
@@ -4103,7 +5179,8 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
         if entries.len() == 1 && entries[0].path().is_dir() {
             source = entries[0].path();
         }
-        let (name, version, description) = archive_package_identity(path, &kind, &source);
+        let (name, version, description) =
+            archive_package_identity(path, &kind, &source, deb_control_dir.as_deref());
         let mut files = Vec::new();
         walk_files(&source, &source, &mut files);
         files.sort();
@@ -4135,13 +5212,25 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
             return Ok(None);
         }
         let _lock = TransactionLock::acquire()?;
+        if fs::symlink_metadata(&dest)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "refusing to install over {}: destination is a symlink",
+                dest.display()
+            ));
+        }
         if dest.exists() {
             fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
         }
-        // Skrypty .deb przed instalacją.
-        let control_dir = source.join(".rdza-deb-control");
-        if kind == ArchiveKind::Deb && control_dir.join("preinst").exists() {
-            run_maintainer_script(&control_dir, "preinst", "pre_install", &name)?;
+        // Skrypty .deb przed instalacją (control poza katalogiem danych).
+        if kind == ArchiveKind::Deb {
+            if let Some(control_dir) = &deb_control_dir {
+                if control_dir.join("preinst").exists() {
+                    run_maintainer_script(control_dir, "preinst", "pre_install", &name)?;
+                }
+            }
         }
         copy_tree(&source, &dest).map_err(|e| e.to_string())?;
         let _ = fs::remove_dir_all(dest.join(".rdza-deb-control"));
@@ -4161,31 +5250,64 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
             println!("note: Android .apk stored as app archive; RDZA does not install it into Android (use adb install)");
         }
         // Syntetyczny manifest, żeby list/remove/status działały.
+        // Budowany serializerem formatu, nie format! z danymi archiwum
+        // (opis z .deb mógł wstrzyknąć pola manifestu przez cudzysłów).
         if !dest.join("rdza.rdza").exists() {
-            let manifest = format!(
-                "package {{\n    name = \"{name}\"\n    version = \"{version}\"\n    description = \"{}\"\n    kind = \"application\"\n    language = \"native\"\n    target = \"{}\"\n}}\napplication {{\n    entrypoint = \"{}\"\n}}\n",
-                description.replace('"', "'").lines().next().unwrap_or(""),
-                host_target(),
-                files.first().cloned().unwrap_or_default()
-            );
-            // language native wymaga entrypoint; bez plików użyj library.
-            let manifest = if files.is_empty() {
-                format!(
-                    "package {{\n    name = \"{name}\"\n    version = \"{version}\"\n    kind = \"library\"\n    language = \"rust\"\n}}\n"
-                )
-            } else {
-                manifest
+            let mut package = format::Block {
+                name: "package".into(),
+                assignments: Vec::new(),
+                children: Vec::new(),
+                line: 0,
             };
+            package.set("name", format::Value::String(name.clone()));
+            package.set("version", format::Value::String(version.clone()));
+            let mut blocks = vec![package];
+            if files.is_empty() {
+                blocks[0].set("kind", format::Value::String("library".into()));
+                blocks[0].set("language", format::Value::String("rust".into()));
+            } else {
+                blocks[0].set(
+                    "description",
+                    format::Value::String(
+                        description.lines().next().unwrap_or("").to_string(),
+                    ),
+                );
+                blocks[0].set("kind", format::Value::String("application".into()));
+                blocks[0].set("language", format::Value::String("native".into()));
+                blocks[0].set(
+                    "target",
+                    format::Value::String(host_target().to_string()),
+                );
+                let mut application = format::Block {
+                    name: "application".into(),
+                    assignments: Vec::new(),
+                    children: Vec::new(),
+                    line: 0,
+                };
+                application.set(
+                    "entrypoint",
+                    format::Value::String(files.first().cloned().unwrap_or_default()),
+                );
+                blocks.push(application);
+            }
+            let manifest = format::serialize(&format::Document { blocks });
             fs::write(dest.join("rdza.rdza"), manifest).map_err(|e| e.to_string())?;
         }
-        if kind == ArchiveKind::Deb && control_dir.join("postinst").exists() {
-            run_maintainer_script(&control_dir, "postinst", "post_install", &name)?;
+        if kind == ArchiveKind::Deb {
+            if let Some(control_dir) = &deb_control_dir {
+                if control_dir.join("postinst").exists() {
+                    run_maintainer_script(control_dir, "postinst", "post_install", &name)?;
+                }
+            }
         }
         let _ = append_history("install-archive", &[format!("{name}@{version}")]);
         println!("Installed {name} {version} from {}", path.display());
         Ok(Some(name))
     })();
     let _ = fs::remove_dir_all(&temp);
+    if let Some(control_dir) = &deb_control_dir {
+        let _ = fs::remove_dir_all(control_dir);
+    }
     let installed_name = result?;
     sync_status(&[], &[])?;
     // Zapisz checksum archiwum w statusie.
@@ -4303,15 +5425,32 @@ fn pack_command(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     if i18n::language() == "pl" {
-        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.");
+        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
     } else {
-        println!("RDZA 0.7.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <FILE|DIR> [--json] | timeline <DIR> | hash <FILE>\n  rdza translate [--from LANG] [--to LANG] [FILE] [-o OUT]\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAME]|list|restore <NAME> [-y]|delete <NAME>\n  rdza why <PACKAGE>\n  rdza size [PACKAGE]\n  rdza bundle export <FILE.tar.gz> [PACKAGES...] | bundle import <FILE> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PACKAGE] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFILE.rdza> [-y]\n  rdza verify [PACKAGE]\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR]\n  rdza clean [--system BACKEND] [--dir DIR]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n  cola apk <build|check|install|run> [--dir DIR]\n  cola chimera [--dir DIR]\n  cola maltego export [-o FILE]\n  rdza backend list|new <NAME> [DIR]|detect|run <build|test|install|clean> [--system BACKEND] [--dir DIR]\n\nCOLA reads Cola.rdza (legacy OdRdza.rdza for configuration compatibility). The package manifest is rdza.rdza.");
+        println!("RDZA 0.7.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <FILE|DIR> [--json] | timeline <DIR> | hash <FILE>\n  rdza translate [--from LANG] [--to LANG] [FILE] [-o OUT]\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAME]|list|restore <NAME> [-y]|delete <NAME>\n  rdza why <PACKAGE>\n  rdza size [PACKAGE]\n  rdza bundle export <FILE.tar.gz> [PACKAGES...] | bundle import <FILE> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PACKAGE] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFILE.rdza> [-y]\n  rdza verify [PACKAGE]\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir DIR]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n  cola apk <build|check|install|run> [--dir DIR]\n  cola chimera [--dir DIR]\n  cola maltego export [-o FILE]\n  rdza backend list|new <NAME> [DIR]|detect|run <build|test|install|clean> [--system BACKEND] [--dir DIR]\n\nCOLA reads Cola.rdza (legacy OdRdza.rdza for configuration compatibility). The package manifest is rdza.rdza.\nMaintainer-script/build sandbox: --sandbox=full|limits|off (default limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full never silently downgrades.");
     }
 }
 fn main() {
     // Globalne flagi transportu przed komendą:
     // rdza --tor update | rdza --no-tor install x | rdza --tor=auto search y
     let mut argv: Vec<String> = env::args().skip(1).collect();
+    // Globalna flaga sandboxa tylko przed komendą:
+    // rdza --sandbox=full install x (po komendzie obsługuje ją
+    // parse_opts / cola, a argumenty aplikacji zostają nietknięte).
+    if argv
+        .first()
+        .is_some_and(|first| first == "--sandbox" || first.starts_with("--sandbox="))
+    {
+        match sandbox::extract_flag(&argv[..argv.len().min(2)]) {
+            Ok((Some(mode), _)) => {
+                env::set_var("RDZA_SANDBOX", mode.as_str());
+                env::set_var("RDZA_SANDBOX_CLI", "1");
+                argv.drain(..if argv[0] == "--sandbox" { 2 } else { 1 });
+            }
+            Ok((None, _)) => {}
+            Err(e) => fail(e),
+        }
+    }
     while let Some(first) = argv.first() {
         let mode = match first.as_str() {
             "--tor" => Some("1"),
@@ -4985,6 +6124,205 @@ mod tests {
             Some("scripts/post.sh")
         );
         assert_eq!(manifest.conffiles, vec!["etc/demo.conf"]);
+    }
+
+
+    #[test]
+    fn registry_package_name_traversal_is_rejected() {
+        // Nazwa z indeksu przez provides mogła zawierać ../ i pisać
+        // poza ~/.rdza (package_dir/cache).
+        let mut release = RegistryPackage {
+            name: "../../evil".into(),
+            version: "1.0.0".into(),
+            url: "https://example.test/evil.tar.gz".into(),
+            sha256: "a".repeat(64),
+            provides: vec!["demo".into()],
+            ..Default::default()
+        };
+        assert!(validate_registry_package(&release).is_err());
+        release.name = "demo".into();
+        release.url = "https://user:token@example.test/demo.tar.gz".into();
+        assert!(validate_registry_package(&release).is_err());
+        release.url = "http://example.test/demo.tar.gz".into();
+        assert!(validate_registry_package(&release).is_err());
+        release.url = "https://example.test/demo.tar.gz".into();
+        assert!(validate_registry_package(&release).is_ok());
+    }
+
+    #[test]
+    fn download_url_and_tor_proxy_reject_credentials() {
+        assert!(validate_download_url("https://user:pass@example.test/x").is_err());
+        assert!(validate_download_url("https://example.test/x").is_ok());
+        assert!(validate_download_url("http://abcdefghijklmnop.onion/x").is_ok());
+        assert!(validate_download_url("http://example.test/x").is_err());
+        assert!(normalize_tor_proxy("user:pass@127.0.0.1:9050").is_err());
+        assert!(normalize_tor_proxy("127.0.0.1:0").is_err());
+        assert!(normalize_tor_proxy("127.0.0.1:9050").is_ok());
+        assert_eq!(
+            sanitize_url_for_display("https://user:token@example.test/index.json?x=1"),
+            "https://example.test/index.json"
+        );
+    }
+
+    #[test]
+    fn git_url_rejects_ssh_option_injection() {
+        assert!(validate_git_url("git@-oProxyCommand=evil:repo").is_err());
+        assert!(validate_git_url("https://user:token@example.test/repo.git").is_err());
+        assert!(validate_git_url("https://example.test/repo.git").is_ok());
+        assert!(validate_git_url("git@example.test:repo.git").is_ok());
+        assert!(validate_git_url("ext::sh -c evil").is_err());
+    }
+
+    fn stored_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        // Minimalny ZIP stored z trybem unixowym w external attrs.
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data, unix_mode) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method stored
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes()); // made by unix
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            central.extend_from_slice(&(*unix_mode << 16).to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let central_offset = out.len() as u32;
+        let central_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&central_size.to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn zip_extractor_rejects_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = stored_zip(&[("hello.txt", b"hello", 0o100644)]);
+        let dest = dir.path().join("good");
+        extract_zip_bytes(&good, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("hello.txt")).unwrap(), "hello");
+
+        let traversal = stored_zip(&[("../evil.txt", b"evil", 0o100644)]);
+        assert!(extract_zip_bytes(&traversal, &dir.path().join("bad1")).is_err());
+        assert!(!dir.path().join("evil.txt").exists());
+
+        // Symlink jako pierwszy wpis, potem plik przez niego (zip-slip).
+        let slip = stored_zip(&[
+            ("link", b"/tmp", 0o120777),
+            ("link/evil.txt", b"evil", 0o100644),
+        ]);
+        assert!(extract_zip_bytes(&slip, &dir.path().join("bad2")).is_err());
+    }
+
+    #[test]
+    fn tar_extractor_rejects_links_and_strips_setuid() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_tar = |entry_type: tar::EntryType, mode: u32| -> Vec<u8> {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mode(mode);
+            header.set_entry_type(entry_type);
+            if entry_type.is_symlink() {
+                header.set_link_name("/etc/passwd").unwrap();
+                header.set_size(0);
+            }
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "entry", &b"data"[..])
+                .unwrap();
+            builder.into_inner().unwrap()
+        };
+        let link_tar = make_tar(tar::EntryType::Symlink, 0o777);
+        assert!(extract_tar_reader(&link_tar[..], &dir.path().join("link")).is_err());
+
+        let setuid_tar = make_tar(tar::EntryType::Regular, 0o4755);
+        let dest = dir.path().join("setuid");
+        extract_tar_reader(&setuid_tar[..], &dest).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dest.join("entry")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7000, 0, "setuid bit must be stripped");
+        }
+    }
+
+    #[test]
+    fn deb_member_name_traversal_is_rejected() {
+        let member = |name: &str, data: &[u8]| -> Vec<u8> {
+            let mut out = format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                name,
+                "0",
+                "0",
+                "0",
+                "100644",
+                data.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                out.push(b'\n');
+            }
+            out
+        };
+        let mut deb = b"!<arch>\n".to_vec();
+        deb.extend(member("debian-binary", b"2.0\n"));
+        deb.extend(member("../../evil", b"evil"));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        assert!(extract_deb(&deb, &dest).is_err());
+        assert!(!dir.path().join("evil").exists());
+    }
+
+    #[test]
+    fn manifest_conffiles_and_bin_traversal_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("rdza.rdza"),
+            "package {\n    name = \"demo\"\n    version = \"1.0.0\"\n}\nconffiles {\n    files = [\"../../config.rdza\"]\n}\n",
+        )
+        .unwrap();
+        assert!(read_manifest(dir.path()).is_err());
+        fs::write(
+            dir.path().join("rdza.rdza"),
+            "package {\n    name = \"demo\"\n    version = \"1.0.0\"\n    kind = \"application\"\n    language = \"python\"\n}\napplication {\n    bin = \"../../evil\"\n    runtime = \"python3\"\n    entrypoint = \"main.py\"\n}\n",
+        )
+        .unwrap();
+        assert!(read_manifest(dir.path()).is_err());
     }
 
     #[test]

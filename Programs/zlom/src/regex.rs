@@ -262,6 +262,7 @@ pub fn regex_search(pattern: &str, text: &str) -> Result<Option<Vec<String>>, St
         chars: pattern.chars().collect(),
         pos: 0,
         groups: 0,
+        depth: 0,
     };
     let alternatives = parser.parse_alt()?;
     if parser.pos != parser.chars.len() {
@@ -309,6 +310,7 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     groups: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -426,6 +428,12 @@ impl Parser {
             '^' => Node::AssertStart,
             '$' => Node::AssertEnd,
             '(' => {
+                if self.depth >= 64 {
+                    return Err("za głębokie zagnieżdżenie grup regex (limit 64)".to_string());
+                }
+                if self.groups >= 100 {
+                    return Err("za dużo grup przechwytujących regex (limit 100)".to_string());
+                }
                 // (?:...) — grupa bez przechwytywania.
                 let capturing = if self.peek() == Some('?')
                     && self.chars.get(self.pos + 1) == Some(&':')
@@ -441,7 +449,10 @@ impl Parser {
                 } else {
                     None
                 };
-                let alternatives = self.parse_alt()?;
+                self.depth += 1;
+                let alternatives = self.parse_alt();
+                self.depth -= 1;
+                let alternatives = alternatives?;
                 if self.peek() == Some(')') {
                     self.pos += 1;
                     Node::Group(index, Box::new(Node::Alt(alternatives)))

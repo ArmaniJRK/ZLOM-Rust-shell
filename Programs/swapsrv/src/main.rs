@@ -33,6 +33,16 @@ KLIENT:
   po cichu (409, --force wymusza), zapisuje audit log.
   Token klienta: zmienna SWAPSRV_TOKEN.
 
+AUDYT WŁASNEGO SERWERA:
+  swapsrv nikto [URL] [--i-own-this-server]
+  Defensywny audyt własnego SWAPSRV: nagłówki, metody, ścieżki,
+  upload bez tokenu, TLS. Domyślnie localhost; poza localhost
+  wymaga --i-own-this-server i audit {{ own_server = true }}
+  w ~/.swapsrv/config.rdza.
+  swapsrv burp [--bind 127.0.0.1:8080] [--server ADRES] [--log PLIK]
+  Proxy-audyt własnego ruchu: loguje metodę, ścieżkę, status i czas,
+  tokeny redaguje. Klienta ustaw na adres proxy.
+
 Katalog modułów: modules/<nazwa>/<wersja>/<plik>
   opcjonalnie module.rdza z blokiem module {{ description, signature }}.
 Integracja RDZA: rdza repo add http://127.0.0.1:7421
@@ -56,6 +66,8 @@ struct Args {
     signature: Option<String>,
     translate: bool,
     keep_extension: bool,
+    own_server: bool,
+    log: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Args {
@@ -76,6 +88,8 @@ fn parse_args(argv: &[String]) -> Args {
         signature: None,
         translate: false,
         keep_extension: std::env::var("RDZA_KEEP_EXTENSION").map(|v| v == "1").unwrap_or(false),
+        own_server: false,
+        log: None,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -109,6 +123,8 @@ fn parse_args(argv: &[String]) -> Args {
             "--allow-upload" => a.allow_upload = true,
             "--translate" => a.translate = true,
             "--keep-extension" => a.keep_extension = true,
+            "--i-own-this-server" => a.own_server = true,
+            "--log" => { i += 1; a.log = argv.get(i).cloned(); }
             "--force" => a.force = true,
             "--name" => { i += 1; a.name = argv.get(i).cloned(); }
             "--version" => { i += 1; a.version = argv.get(i).cloned(); }
@@ -207,6 +223,12 @@ fn main() {
             if cfg.audit_log.is_none() {
                 cfg.audit_log = Some(PathBuf::from("swapsrv-audit.log"));
             }
+            if cfg.token.as_deref().map(|t| t.len() < 16).unwrap_or(false) {
+                eprintln!("swapsrv: UWAGA token krótszy niż 16 znaków");
+            }
+            if !cfg.bind.starts_with("127.0.0.1") && !cfg.bind.starts_with("[::1]") && cfg.token.is_none() {
+                fail("bind poza localhost wymaga tokenu".into());
+            }
             if cfg.upload && cfg.token.is_none() {
                 fail("upload wymaga tokenu (--token albo token w configu)".into());
             }
@@ -279,6 +301,8 @@ fn main() {
                         r.header("Content-Disposition")
                             .and_then(|h| h.split("filename=\"").nth(1))
                             .and_then(|s| s.split('"').next())
+                            .map(|f| f.rsplit(['/', '\\']).next().unwrap_or("module.bin"))
+                            .filter(|f| !f.is_empty() && *f != "." && *f != "..")
                             .unwrap_or("module.bin")
                             .to_string()
                     });
@@ -321,7 +345,11 @@ fn main() {
             if args.keep_extension {
                 headers.push(("X-Keep-Extension", "1".to_string()));
             }
-            if let Some(sig) = &args.signature {
+            if let Ok(key) = std::env::var("SWAPSRV_SIGN_KEY") {
+                if !key.is_empty() {
+                    headers.push(("X-Signature", format!("hmac-sha256:{}", swapsrv::hmac_sha256_hex(&key, &data))));
+                }
+            } else if let Some(sig) = &args.signature {
                 headers.push(("X-Signature", sig.clone()));
             }
             match request_ext(
@@ -335,6 +363,31 @@ fn main() {
                 Ok(r) if r.status == 201 => println!("{}", String::from_utf8_lossy(&r.body)),
                 Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
                 Err(e) => fail(e),
+            }
+        }
+        "nikto" => {
+            let target = args.pos.first().cloned().unwrap_or_else(|| args.server.clone());
+            if let Err(e) = swapsrv::audit::check_target(&target, args.own_server) {
+                fail(e);
+            }
+            match swapsrv::audit::nikto_audit(&target, args.token.as_deref()) {
+                Ok(findings) => {
+                    swapsrv::audit::print_findings(&findings);
+                    if findings.iter().any(|x| x.level == swapsrv::audit::Level::Fail) {
+                        std::process::exit(2);
+                    }
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "burp" => {
+            let bind = args.bind.clone().unwrap_or_else(|| "127.0.0.1:8080".into());
+            if let Err(e) = swapsrv::audit::check_target(&args.server, args.own_server) {
+                fail(e);
+            }
+            if let Err(e) = swapsrv::audit::burp_proxy(
+                &bind, &args.server, args.log.clone().map(PathBuf::from)) {
+                fail(e);
             }
         }
         other => fail(format!("nieznana komenda {other}, zobacz swapsrv --help")),

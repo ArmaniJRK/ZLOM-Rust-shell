@@ -140,12 +140,17 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 struct ExprParser {
     tokens: Vec<Token>,
     cursor: usize,
+    depth: usize,
 }
 impl ExprParser {
     fn new(input: &str) -> Result<Self, String> {
+        if input.len() > 1024 * 1024 {
+            return Err("expression exceeds the 1 MiB limit".into());
+        }
         Ok(Self {
             tokens: tokenize(input)?,
             cursor: 0,
+            depth: 0,
         })
     }
     fn peek(&self) -> Option<&Token> {
@@ -159,6 +164,18 @@ impl ExprParser {
         value
     }
     fn parse_atom(&mut self) -> Result<Expr, String> {
+        // Głębokość nawiasów/minusów: bez limitu spreparowane źródło
+        // przepełniało stos parsera.
+        self.depth += 1;
+        if self.depth > 128 {
+            return Err("expression nesting exceeds 128 levels".into());
+        }
+        let result = self.parse_atom_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_atom_inner(&mut self) -> Result<Expr, String> {
         match self.take() {
             Some(Token::Integer(value)) => Ok(Expr::Integer(value)),
             Some(Token::Ident(name)) if name == "true" => Ok(Expr::Boolean(true)),

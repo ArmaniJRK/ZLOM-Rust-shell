@@ -63,3 +63,21 @@ Snippets in `integration/`. Shared config: `Programs/SWAPSRV.arm21`,
 Limits: HTTP/1.1 subset, no TLS/keep-alive, one artifact per version,
 signature is a metadata field (Ed25519 verification in RDZA keyring).
 Tests: `cargo test`.
+
+## Security
+See docs/audit.en.md. Token required off-localhost, upload needs token+consent, HMAC-SHA256 signature with signing_key, HTTP transport localhost/Tor/TLS proxy only.
+
+## Own-server audit: nikto and burp
+
+Own server only. Localhost by default; a non-localhost target requires
+`--i-own-this-server` and `audit { own_server = true }` in
+`~/.swapsrv/config.rdza`.
+
+    swapsrv nikto [URL] [--i-own-this-server]
+    swapsrv burp [--bind 127.0.0.1:8080] [--server ADDR] [--log FILE]
+
+`nikto` checks security headers, HTTP methods, version disclosure,
+dangerous paths and traversal, unauthenticated upload and TLS, with
+recommendations; exit code 2 on FAIL. `burp` is a proxy audit of your
+own traffic: forwards requests to SWAPSRV/registry, logs method, path,
+status and timing, redacts tokens.

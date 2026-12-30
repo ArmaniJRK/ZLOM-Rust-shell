@@ -93,6 +93,28 @@ Podpis indeksu i suma archiwum to różne mechanizmy. Aktualna implementacja
 weryfikuje podpis indeksu, nie podpis wydawcy każdego archiwum. Bez wymuszenia
 podpisów indeks bez podpisu może być akceptowany z ostrzeżeniem.
 
+### Sandbox skryptów i buildów
+
+Skrypty maintainerów i buildy (backendy RDZA, kroki COLA, delegacja
+cargo/make w cola, narzędzia APK, auto-translate, moduły audytu)
+działają w sandboxie wybieranym przez użytkownika:
+`--sandbox=full|limits|off` (flaga > `RDZA_SANDBOX` > config
+`sandbox { mode = "limits" }` > domyślnie `limits`).
+
+- `full`: Linux + bubblewrap — namespace'y, root read-only, zapis
+  tylko katalog projektu/pakietu i `/tmp`, brak sieci, seccomp,
+  czyste środowisko. Gdy niedostępny (brak bwrap, Termux/Android,
+  macOS/Windows), polecenie nie jest uruchamiane i wraca jasny błąd —
+  nigdy cichy downgrade do słabszego trybu.
+- `limits` (domyślny): allowlista środowiska (sekrety odrzucane),
+  timeout z zabijaniem grupy procesów, rlimity CPU/pliku. Bez
+  izolacji filesystemu i sieci.
+- `off`: jawnie bez sandboxa, pełne środowisko.
+
+Zgoda na skrypty maintainerów jest osobna od potwierdzenia
+instalacji (prompt albo `RDZA_ALLOW_SCRIPTS=1`); `RDZA_YES=1` jej nie
+zastępuje. Pełny audyt bezpieczeństwa: docs/audit.md.
+
 ### TUI i profile
 
 Polecenie rdza tui (alias rdza ui) uruchamia interaktywny menedżer w stylu
@@ -141,8 +163,9 @@ docs/cola.pl.md.
 Recepta określa wymagane narzędzia/biblioteki oraz programy, argumenty,
 katalog roboczy i środowisko kroków. Programy są uruchamiane bez pośrednictwa
 powłoki; katalog roboczy musi pozostać w projekcie. COLA nie instaluje
-pakietów systemowych. Plik Cola.rdza jest wykonywalną receptą, a nie
-sandboxem — uruchamiaj wyłącznie zaufane definicje.
+pakietów systemowych. Plik Cola.rdza jest wykonywalną receptą — kroki działają w
+sandboxie (domyślnie limits, patrz wyżej), ale recepta to nadal kod:
+uruchamiaj wyłącznie zaufane definicje.
 
 Własny backend: `rdza backend list|detect|run <build|test|install|clean>`,
 szkielet nowego backendu generuje `rdza backend new <nazwa>` (deskryptor

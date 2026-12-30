@@ -1,5 +1,24 @@
 # CHANGELOG — ZLOM
 
+## Unreleased
+
+- Audyt bezpieczeństwa (docs/audit.md): piaskownica skryptów
+  `--sandbox=full|limits|off` + config `sandbox { mode, timeout,
+  clean_env }` (full = namespaces/chroot/seccomp albo jasny błąd
+  bez obniżania do limits; Termux/Android: full niedostępne),
+  twardszy strażnik (wrappery sudo/env/exec/xargs, normalizacja
+  ścieżek), zaufanie plików startowych (właściciel, uprawnienia,
+  katalog nadrzędny, limit 1 MiB), historia/audyt bez symlinków
+  0600, limity głębokości parserów i globu, poprawki FFI
+  (wyrównanie termios, EINTR, errno na Androidzie).
+
+- Inteligentne podpowiedzi: dopełnianie komend i argumentów,
+  subkomendy i flagi znanych narzędzi, pakiety RDZA, słowa
+  z historii, rozpoznawanie literówek komend.
+- Wbudowany multiplekser `zlom mux`: sesje projektów, panele
+  na PTY (podział poziomy/pionowy, prefix Ctrl-B), daemon
+  i socket w `~/.zlom/mux/`, detach/reattach.
+
 ## 0.5.0 — 2026-12-30
 
 - Builtin `tor on|off|status`: proxy SOCKS5 dla komend potomnych,

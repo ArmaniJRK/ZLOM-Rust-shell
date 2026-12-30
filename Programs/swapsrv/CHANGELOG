@@ -13,3 +13,7 @@
   SWAPSRV, opt-out --keep-extension / RDZA_KEEP_EXTENSION=1.
 - Integracja: builtin swapsrv w ZLOM-ie, snippety RDZA/COLA/ZLOM,
   deskryptor Programs/SWAPSRV.arm21.
+
+## Unreleased
+- nikto-audyt i burp proxy-audyt własnego serwera, nagłówki bezpieczeństwa w odpowiedziach.
+- Audyt bezpieczeństwa: constant-time token, timeouty i limity połączeń/rozmiaru, walidacja protokołu, traversal/symlink, wymagany X-Sha256, weryfikacja podpisu HMAC, zapis atomowy.

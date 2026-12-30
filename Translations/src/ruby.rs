@@ -27,7 +27,7 @@ fn parse_block(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Vec<Stm
     let mut stmts = Vec::new();
     loop {
         p.skip_seps();
-        if p.at_eof() || p.is_ident("end") || p.is_ident("else") || p.is_ident("elsif") {
+        if p.at_eof() || p.is_ident("end") || p.is_ident("else") || p.is_ident("elsif") || p.is_ident("rescue") || p.is_ident("ensure") {
             break;
         }
         stmts.push(parse_stmt(p, declared)?);
@@ -77,7 +77,16 @@ fn parse_function(p: &mut Parser) -> Result<Function, Error> {
     Ok(Function { name, params, ret: None, body })
 }
 
+/// Instrukcja z limitem głębokości zagnieżdżenia (MAX_DEPTH) —
+/// głęboko zagnieżdżone if/while/for/try nie przepełnią stosu.
 fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Error> {
+    p.enter()?;
+    let result = parse_stmt_inner(p, declared);
+    p.leave();
+    result
+}
+
+fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Error> {
     if let Tok::Comment(text) = &p.cur().tok {
         let text = text.clone();
         p.bump();
@@ -124,6 +133,57 @@ fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Er
             }
         }
         p.pos = save;
+    }
+    if p.eat_ident("begin") {
+        let body = parse_block(p, declared)?;
+        p.skip_seps();
+        let mut err_var = None;
+        let mut handler = Vec::new();
+        let mut finally = Vec::new();
+        if p.eat_ident("rescue") {
+            if p.eat_sym("=>") { err_var = Some(p.ident()?); }
+            handler = parse_block(p, declared)?;
+            p.skip_seps();
+        }
+        if p.eat_ident("ensure") {
+            finally = parse_block(p, declared)?;
+        }
+        expect_end(p)?;
+        return Ok(Stmt::Try { body, err_var, handler, finally });
+    }
+    if p.eat_ident("raise") {
+        return Ok(Stmt::Throw(p.expr()?));
+    }
+    // xs.each do |x| ... end
+    if let Tok::Ident(name) = &p.cur().tok {
+        if p.peek_is_sym(1, ".") && p.peek_is_ident(2, "each") {
+            let name = name.clone();
+            p.bump(); p.bump(); p.bump();
+            p.eat_ident("do");
+            p.expect_sym("|")?;
+            let var = p.ident()?;
+            p.expect_sym("|")?;
+            let mut inner = declared.clone();
+            inner.insert(var.clone());
+            let body = parse_block(p, &mut inner)?;
+            expect_end(p)?;
+            return Ok(Stmt::ForEach { var, iter: Expr::Var(name), body });
+        }
+        if p.peek_is_sym(1, "[") {
+            // może być setindex; sprawdź po ] jest =
+            let save = p.pos;
+            let name = name.clone();
+            p.bump(); p.bump();
+            if let Ok(index) = p.expr() {
+                if p.eat_sym("]") && (p.is_sym("=") || matches!(&p.cur().tok, Tok::Sym(x) if x.ends_with('=') && x.len()==2)) {
+                    let aug = match &p.cur().tok { Tok::Sym(x) if x.len()==2 => Some(x.trim_end_matches('=').to_string()), _ => None };
+                    p.bump();
+                    let value = p.expr()?;
+                    return Ok(Stmt::SetIndex { target: Expr::Var(name), index, op: aug, value });
+                }
+            }
+            p.pos = save;
+        }
     }
     if p.eat_ident("return") {
         if matches!(p.cur().tok, Tok::Newline | Tok::Eof) || p.is_sym(";") || p.is_ident("end") {
@@ -193,7 +253,16 @@ fn parse_range(p: &mut Parser) -> Result<(Expr, Expr), Error> {
     }
 }
 
+/// parse_if woła sam siebie dla elif/elsif — osobny guard głębokości,
+/// inaczej długi łańcuch elif przepełniał stos mimo guarda parse_stmt.
 fn parse_if(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Error> {
+    p.enter()?;
+    let result = parse_if_inner(p, declared);
+    p.leave();
+    result
+}
+
+fn parse_if_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Error> {
     let cond = p.expr()?;
     p.eat_ident("then");
     let then = parse_block(p, declared)?;

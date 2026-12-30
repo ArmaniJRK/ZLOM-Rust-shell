@@ -87,7 +87,7 @@ fn cli_help_version_and_stdin() {
         assert!(stdout.contains("Użycie:"), "{bin} --help:\n{stdout}");
         let (code, stdout, _) = run_bin(bin, &["--version"], "");
         assert_eq!(code, 0, "{bin} --version");
-        assert!(stdout.contains("0.2.0"), "{bin} --version: {stdout}");
+        assert!(stdout.contains("0.3.0"), "{bin} --version: {stdout}");
         let (code, stdout, stderr) = run_bin(bin, &[], input);
         assert_eq!(code, 0, "{bin} stdin: {stderr}");
         assert!(stdout.contains(marker), "{bin} stdin: brak {marker} w:\n{stdout}");

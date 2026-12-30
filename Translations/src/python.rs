@@ -58,7 +58,7 @@ fn parse_block(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Vec<Stm
         if p.at_eof() || p.cur().col < indent {
             break;
         }
-        if p.is_ident("elif") || p.is_ident("else") {
+        if p.is_ident("elif") || p.is_ident("else") || p.is_ident("except") || p.is_ident("finally") {
             break;
         }
         stmts.push(parse_stmt(p, declared)?);
@@ -101,7 +101,16 @@ fn parse_function(p: &mut Parser) -> Result<Function, Error> {
     Ok(Function { name, params, ret, body })
 }
 
+/// Instrukcja z limitem głębokości zagnieżdżenia (MAX_DEPTH) —
+/// głęboko zagnieżdżone if/while/for/try nie przepełnią stosu.
 fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Error> {
+    p.enter()?;
+    let result = parse_stmt_inner(p, declared);
+    p.leave();
+    result
+}
+
+fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Error> {
     if let Tok::Comment(text) = &p.cur().tok {
         let text = text.clone();
         p.bump();
@@ -122,9 +131,15 @@ fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Er
         if !p.eat_ident("in") {
             return Err(p.err("expected 'in' in for loop"));
         }
-        if !p.eat_ident("range") {
-            return Err(p.err("unsupported: for loop over non-range iterable"));
+        if !p.is_ident("range") {
+            let iter = p.expr()?;
+            p.expect_sym(":")?;
+            let mut inner = declared.clone();
+            inner.insert(var.clone());
+            let body = parse_block(p, &mut inner)?;
+            return Ok(Stmt::ForEach { var, iter, body });
         }
+        p.bump(); // range
         let args = p.arg_list()?;
         let (start, end, step) = match args.len() {
             1 => (Expr::Int("0".into()), args.into_iter().next().unwrap(), None),
@@ -143,6 +158,35 @@ fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Er
         inner.insert(var.clone());
         let body = parse_block(p, &mut inner)?;
         return Ok(Stmt::ForRange { var, start, end, step, body });
+    }
+    if p.eat_ident("try") {
+        p.expect_sym(":")?;
+        let body = parse_block(p, declared)?;
+        p.skip_seps();
+        let mut err_var = None;
+        let mut handler = Vec::new();
+        let mut finally = Vec::new();
+        if p.eat_ident("except") {
+            // except [Typ] [as nazwa]:
+            if matches!(p.cur().tok, Tok::Ident(_)) && !p.is_sym(":") {
+                let _ty = p.ident()?;
+                if p.eat_ident("as") { err_var = Some(p.ident()?); }
+            }
+            p.expect_sym(":")?;
+            handler = parse_block(p, declared)?;
+            p.skip_seps();
+        }
+        if p.eat_ident("finally") {
+            p.expect_sym(":")?;
+            finally = parse_block(p, declared)?;
+        }
+        return Ok(Stmt::Try { body, err_var, handler, finally });
+    }
+    if p.eat_ident("raise") {
+        // raise Exception("msg") / raise "msg"
+        let e = p.expr()?;
+        let msg = match e { Expr::Call(_, mut a) if a.len() == 1 => a.remove(0), other => other };
+        return Ok(Stmt::Throw(msg));
     }
     if p.eat_ident("return") {
         if matches!(p.cur().tok, Tok::Newline | Tok::Eof) || p.is_sym(";") {
@@ -166,6 +210,21 @@ fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Er
         p.bump();
         let args = p.arg_list()?;
         return Ok(Stmt::Print { args, newline: true });
+    }
+    if let Tok::Ident(name) = &p.cur().tok {
+        if p.peek_is_sym(1, "[") {
+            let name = name.clone();
+            p.bump(); p.bump();
+            let index = p.expr()?;
+            p.expect_sym("]")?;
+            let aug = match &p.cur().tok {
+                Tok::Sym(x) if ["+=", "-=", "*=", "/=", "%="].contains(&x.as_str()) => Some(x.trim_end_matches('=').to_string()),
+                _ => None,
+            };
+            if aug.is_some() { p.bump(); } else { p.expect_sym("=")?; }
+            let value = p.expr()?;
+            return Ok(Stmt::SetIndex { target: Expr::Var(name), index, op: aug, value });
+        }
     }
     // przypisanie / deklaracja: nazwa (=|+=|...) wyrażenie, ew. adnotacja typu
     if let Tok::Ident(name) = &p.cur().tok {
@@ -199,7 +258,16 @@ fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Er
     Ok(Stmt::ExprStmt(p.expr()?))
 }
 
+/// parse_if woła sam siebie dla elif/elsif — osobny guard głębokości,
+/// inaczej długi łańcuch elif przepełniał stos mimo guarda parse_stmt.
 fn parse_if(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Error> {
+    p.enter()?;
+    let result = parse_if_inner(p, declared);
+    p.leave();
+    result
+}
+
+fn parse_if_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Error> {
     let cond = p.expr()?;
     p.expect_sym(":")?;
     let then = parse_block(p, declared)?;

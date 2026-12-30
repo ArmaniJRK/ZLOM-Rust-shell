@@ -1,6 +1,6 @@
 //! RDZA module and toolchain verifier. Commands are invoked directly (never through a shell).
 use serde::Serialize;
-use std::{env, fs, process::Command};
+use std::{env, fs};
 
 #[derive(Debug)]
 struct ModuleSpec {
@@ -155,10 +155,23 @@ fn execute(spec: &ModuleSpec, run_check: bool) -> Result<String, String> {
             .map(|arg| arg.replace(placeholder, &target))
             .collect();
     }
-    let output = Command::new(&spec.program)
-        .args(&args)
-        .output()
-        .map_err(|e| format!("cannot start {}: {e}", spec.program))?;
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let sandbox = crate::sandbox::SandboxSpec::new(
+        mode,
+        &cwd,
+        Some(std::time::Duration::from_secs(30)),
+    );
+    let output = crate::sandbox::run_output(
+        &sandbox,
+        std::path::Path::new(&spec.program),
+        &args,
+        &cwd,
+        &[],
+        &format!("audit module '{}'", spec.program),
+        1024 * 1024,
+    )
+    .map_err(|e| format!("cannot start {}: {e}", spec.program))?;
     if !output.status.success() {
         return Err(format!(
             "{} exited with {}; {}",

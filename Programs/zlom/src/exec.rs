@@ -60,10 +60,20 @@ mod ffi {
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         pub fn _exit(code: c_int) -> !;
         pub fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+        #[cfg(target_os = "android")]
+        pub fn __errno() -> *mut c_int;
+        #[cfg(not(target_os = "android"))]
         pub fn __errno_location() -> *mut c_int;
     }
     pub fn errno() -> i32 {
-        unsafe { *__errno_location() }
+        #[cfg(target_os = "android")]
+        unsafe {
+            *__errno()
+        }
+        #[cfg(not(target_os = "android"))]
+        unsafe {
+            *__errno_location()
+        }
     }
 }
 
@@ -128,11 +138,17 @@ pub fn read_fd_byte(fd: i32) -> Option<u8> {
     #[cfg(unix)]
     {
         let mut byte = 0u8;
-        let n = unsafe { ffi::read(fd, &mut byte as *mut u8 as *mut std::os::raw::c_void, 1) };
-        if n == 1 {
-            Some(byte)
-        } else {
-            None
+        loop {
+            let n = unsafe {
+                ffi::read(fd, &mut byte as *mut u8 as *mut std::os::raw::c_void, 1)
+            };
+            if n == 1 {
+                return Some(byte);
+            }
+            if n < 0 && ffi::errno() == 4 {
+                continue; // EINTR to nie EOF
+            }
+            return None;
         }
     }
     #[cfg(not(unix))]
@@ -397,6 +413,18 @@ fn run_parsed(shell: &mut Shell, text: &str) -> i32 {
 /// Podstawienie komendy: podpowłoka (migawka stanu) + przechwycenie stdout.
 /// Końcowe znaki nowej linii są ucinane, jak w bashu.
 pub fn run_cmdsub(shell: &mut Shell, script: &str) -> String {
+    if shell.cmdsub_depth >= 64 {
+        eprintln!("zlom: za głębokie zagnieżdżenie $(...) (limit 64)");
+        shell.last_cmdsub_status = Some(1);
+        return String::new();
+    }
+    shell.cmdsub_depth += 1;
+    let result = run_cmdsub_inner(shell, script);
+    shell.cmdsub_depth -= 1;
+    result
+}
+
+fn run_cmdsub_inner(shell: &mut Shell, script: &str) -> String {
     // Idiom $(<plik): treść pliku bez uruchamiania komendy.
     let trimmed = script.trim();
     if let Some(target) = trimmed.strip_prefix('<') {
@@ -410,7 +438,13 @@ pub fn run_cmdsub(shell: &mut Shell, script: &str) -> String {
                 Ok(word) => expand_word_single(shell, &word),
                 Err(_) => target.to_string(),
             };
-            return match std::fs::read_to_string(&path) {
+            // Limit: $(< /dev/zero) nie może zalać pamięci.
+            let capped = std::fs::File::open(&path).and_then(|file| {
+                let mut text = String::new();
+                file.take(16 * 1024 * 1024).read_to_string(&mut text)?;
+                Ok(text)
+            });
+            return match capped {
                 Ok(mut content) => {
                     shell.last_cmdsub_status = Some(0);
                     while content.ends_with('\n') {
@@ -1389,7 +1423,11 @@ pub fn check_guard(shell: &Shell, danger: &str) -> bool {
                 if byte == b'\n' {
                     break;
                 }
-                answer.push(byte as char);
+                // Limit: wklejony megabajt nie zalewa pamięci;
+                // dłuższa odpowiedź i tak nie jest "tak".
+                if answer.len() < 64 {
+                    answer.push(byte as char);
+                }
             }
             if guard::answer_is_yes(&answer) {
                 true
@@ -2853,7 +2891,7 @@ fn spawn_external(
     if !shell.pipeline_background {
         let mut err = io::stderr();
         if let Some(status) =
-            crate::translate_cmd::try_auto_run(shell, name, args, &mut err)
+            crate::translate_cmd::try_auto_run_command(shell, name, args, &mut err)
         {
             drop(guard);
             return ElementOutcome {
@@ -2937,6 +2975,13 @@ fn spawn_external(
             }
             let status = if e.kind() == io::ErrorKind::NotFound {
                 eprintln!("{}", crate::i18n::tr_shell(shell, "command_not_found", &[name]));
+                // Rozpoznawanie literówek: najbliższa znana komenda.
+                let mut known: Vec<&str> =
+                    crate::builtins::BUILTINS.iter().map(|(n, _)| *n).collect();
+                known.extend(["git", "cargo", "rdza", "cola", "swapsrv", "zlom", "ls", "cp", "mv", "rm", "cat", "grep"]);
+                if let Some(fix) = crate::suggest::did_you_mean(name, &known) {
+                    eprintln!("zlom: czy chodziło o `{fix}`?");
+                }
                 if let Some(hint) = crate::translate_cmd::not_found_hint(shell, name) {
                     eprintln!("{hint}");
                 }
@@ -2991,10 +3036,18 @@ fn run_exec(shell: &mut Shell, expanded: &ExpandedSimple, args: &[String]) -> i3
     #[cfg(unix)]
     {
         use std::ffi::CString;
-        let c_args: Vec<CString> = args
-            .iter()
-            .map(|a| CString::new(a.as_str()).unwrap_or_default())
-            .collect();
+        // Argument z bajtem NUL: jasny błąd zamiast execvp("").
+        let mut c_args: Vec<CString> = Vec::new();
+        for arg in args {
+            match CString::new(arg.as_str()) {
+                Ok(value) => c_args.push(value),
+                Err(_) => {
+                    eprintln!("zlom: exec: argument zawiera bajt NUL");
+                    drop(guard);
+                    return 126;
+                }
+            }
+        }
         let mut argv: Vec<*const std::os::raw::c_char> =
             c_args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());

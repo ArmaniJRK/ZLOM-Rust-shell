@@ -5,10 +5,16 @@
 //! `~/.zlom/plugins/`, wykonując go w bieżącej powłoce jak `source`.
 //! Wtyczka może więc definiować aliasy, funkcje i zmienne.
 //!
-//! Zasady bezpieczeństwa (te same co dla `~/.zlomrc`):
-//! - plik wykonujemy tylko, gdy należy do bieżącego użytkownika
-//!   i nie jest zapisywalny dla grupy/innych (patrz [`trusted_file`]);
+//! Zasady bezpieczeństwa (te same co dla `~/.zlomrc` i config.rdza):
+//! - plik wykonujemy tylko, gdy jest zwykłym plikiem należącym do
+//!   bieżącego użytkownika, bez zapisu dla grupy/innych, a katalog
+//!   nadrzędny też należy do użytkownika (albo roota) i nie jest
+//!   zapisywalny dla grupy/innych — inaczej ktoś mógłby podmienić
+//!   plik/symlink między sprawdzeniem a odczytem. Odczyt idzie z tego
+//!   samego uchwytu, który sprawdziliśmy (fstat), limit 1 MiB;
 //!   niezaufany plik pomijamy z ostrzeżeniem na stderr,
+//! - symlink jest dozwolony tylko przy zaufanym katalogu nadrzędnym
+//!   i zaufanym celu (dotfiles trzymane w repo nadal działają),
 //! - `ZLOM_NO_PLUGINS=1` wyłącza wtyczki całkowicie,
 //! - błąd wtyczki (status != 0, a nawet `exit`) nie kończy powłoki:
 //!   po każdej wtyczce czyścimy `should_exit` i przepływ sterowania.
@@ -19,16 +25,26 @@
 //! jak każdy kod z `.zlomrc` — instaluj tylko zaufane.
 
 use crate::shell::{Flow, Shell};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Czy plik startowy wolno wykonać: właściciel = bieżący uid
-/// i brak zapisu dla grupy/innych. Wspólne dla ~/.zlomrc i wtyczek.
-pub fn trusted_file(path: &Path) -> bool {
+/// Limit rozmiaru pliku startowego (rc/wtyczka/config).
+pub const MAX_TRUSTED_FILE_BYTES: u64 = 1024 * 1024;
+/// Limit liczby wtyczek wczytywanych przy starcie.
+pub const MAX_PLUGINS: usize = 64;
+
+/// Czy katalog jest zaufany jako rodzic pliku startowego: właściciel
+/// = bieżący uid albo root, brak zapisu dla grupy/innych.
+pub fn trusted_dir(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         match std::fs::metadata(path) {
-            Ok(meta) => crate::guard::rc_trusted(meta.uid(), meta.mode(), crate::sys::getuid()),
+            Ok(meta) => {
+                meta.is_dir()
+                    && (meta.uid() == crate::sys::getuid() || meta.uid() == 0)
+                    && meta.mode() & 0o022 == 0
+            }
             Err(_) => false,
         }
     }
@@ -37,6 +53,60 @@ pub fn trusted_file(path: &Path) -> bool {
         let _ = path;
         true
     }
+}
+
+fn metadata_trusted(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.is_file()
+            && meta.len() <= MAX_TRUSTED_FILE_BYTES
+            && crate::guard::rc_trusted(meta.uid(), meta.mode(), crate::sys::getuid())
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file() && meta.len() <= MAX_TRUSTED_FILE_BYTES
+    }
+}
+
+/// Czy plik startowy wolno wykonać: zaufany katalog nadrzędny +
+/// zwykły plik właściciela bez zapisu dla grupy/innych.
+/// Wspólne dla ~/.zlomrc, wtyczek i config.rdza.
+#[allow(dead_code)] // API dla wołających, którzy tylko sprawdzają
+pub fn trusted_file(path: &Path) -> bool {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !trusted_dir(parent) {
+            return false;
+        }
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => metadata_trusted(&meta),
+        Err(_) => false,
+    }
+}
+
+/// Otwiera zaufany plik i czyta go z tego samego uchwytu, który
+/// przeszedł fstat (bez wyścigu check-then-read po ścieżce).
+/// None = niezaufany / za duży / nieczytelny / nie-UTF-8.
+pub fn read_trusted_file(path: &Path) -> Option<String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !trusted_dir(parent) {
+            return None;
+        }
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !metadata_trusted(&meta) {
+        return None;
+    }
+    let mut content = String::new();
+    file.take(MAX_TRUSTED_FILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    if content.len() as u64 > MAX_TRUSTED_FILE_BYTES {
+        return None;
+    }
+    Some(content)
 }
 
 /// Czy wtyczki są włączone (ZLOM_NO_PLUGINS=1 wyłącza).
@@ -50,9 +120,18 @@ pub fn plugins_dir(home: &str) -> PathBuf {
 }
 
 /// Pliki `*.zlom` z katalogu wtyczek, posortowane po nazwie.
-/// Brak katalogu = pusta lista (nie błąd).
+/// Brak katalogu = pusta lista (nie błąd). Katalogi `~/.zlom`
+/// i `~/.zlom/plugins` muszą być zaufane, inaczej pusta lista.
 pub fn plugin_files(home: &str) -> Vec<PathBuf> {
     let dir = plugins_dir(home);
+    if !trusted_dir(&dir) {
+        return Vec::new();
+    }
+    if let Some(parent) = dir.parent() {
+        if !trusted_dir(parent) {
+            return Vec::new();
+        }
+    }
     let mut files: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.filter_map(|e| e.ok()) {
@@ -67,6 +146,7 @@ pub fn plugin_files(home: &str) -> Vec<PathBuf> {
         }
     }
     files.sort();
+    files.truncate(MAX_PLUGINS);
     files
 }
 
@@ -76,27 +156,35 @@ pub fn load_plugins(shell: &mut Shell, home: &str) -> usize {
     if !plugins_enabled(shell.get_var("ZLOM_NO_PLUGINS")) {
         return 0;
     }
+    // Katalog istnieje, ale niezaufany: ostrzeż raz, zamiast
+    // po cichu nie ładować żadnej wtyczki.
+    let dir = plugins_dir(home);
+    if dir.is_dir() && (!trusted_dir(&dir) || !trusted_dir(Path::new(home).join(".zlom").as_path())) {
+        eprintln!(
+            "zlom: UWAGA: pomijam wtyczki z {}: niezaufany katalog \
+             (chmod 700 ~/.zlom ~/.zlom/plugins)",
+            dir.display()
+        );
+        return 0;
+    }
     let mut loaded = 0;
     for path in plugin_files(home) {
-        if !trusted_file(&path) {
-            eprintln!(
-                "zlom: UWAGA: pomijam wtyczkę {}: właściciel inny niż Ty albo \
-                 zapis dla grupy/innych (chmod 600 {})",
-                path.display(),
-                path.display()
-            );
-            continue;
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(content) => {
+        match read_trusted_file(&path) {
+            Some(content) => {
                 crate::exec::run_script(shell, &content);
                 // Błąd ani `exit` we wtyczce nie kończy powłoki.
                 shell.should_exit = None;
                 shell.flow = Flow::None;
                 loaded += 1;
             }
-            Err(e) => {
-                eprintln!("zlom: UWAGA: nie mogę wczytać wtyczki {}: {e}", path.display());
+            None => {
+                eprintln!(
+                    "zlom: UWAGA: pomijam wtyczkę {}: właściciel inny niż Ty, \
+                     zapis dla grupy/innych, niezaufany katalog albo plik za duży \
+                     (chmod 600 {}; chmod 700 ~/.zlom ~/.zlom/plugins)",
+                    path.display(),
+                    path.display()
+                );
             }
         }
     }
@@ -122,6 +210,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zlom-plugins-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".zlom/plugins")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [&dir, &dir.join(".zlom"), &dir.join(".zlom/plugins")] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
         dir
     }
 

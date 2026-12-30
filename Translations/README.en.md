@@ -62,12 +62,39 @@ In all languages, in every direction:
 - range loops: `range(...)`, `0..n`, `0 until n`,
   `for (i = 0; i < n; i++)`, `(0...n).each do |i|`, with step,
 - functions with parameters, `return`, function calls,
-- `break`/`continue` (Ruby: `next`), comments.
+- `break`/`continue` (Ruby: `next`), comments,
+- lists and dicts (literals, indexing `xs[i]`/`d[k]`,
+  `xs[i] = v`), for-each loops,
+- IR-known methods: `upper/lower/trim/split/join/replace/contains/
+  starts_with/ends_with/append/pop/len/keys/values/sort/reverse`,
+- math functions `abs/sqrt/floor/ceil/round/pow/min/max`,
+  conversions `int/float/len`,
+- basic exceptions: `try/except|catch|rescue/finally|ensure`,
+  `raise/throw` (Rust handler and C targets: clear error).
 
-Types are inferred simply (i64/f64/String/bool): emitting to
-Rust/C/C++/Kotlin adds annotations and `let mut`/`var` where a
-variable is reassigned; emitting to dynamic languages strips types.
-Parameters of unknown type get the integer type.
+IR type analysis: i64/f64/String/bool, list element types, dict
+key/value types, int+float promotion to float (with casts when
+emitting Rust/Kotlin/C/C++), string concatenation, function and
+method return types. Emitting to Rust/C/C++/Kotlin adds annotations
+and `let mut`/`var`; dynamic targets strip types. Parameters of
+unknown type get the integer type.
+
+A translator does not mean full language compatibility. Short
+compatibility matrix (construct × target):
+
+| construct | rust | py | node | kotlin | c | cpp | ruby |
+|---|---|---|---|---|---|---|---|
+| variables, if/while/for-range, functions | yes | yes | yes | yes | yes | yes | yes |
+| lists, indexing, for-each, append | yes | yes | yes | yes | no | yes | yes |
+| dicts | yes | yes | yes | yes | no | yes | yes |
+| string/list methods | yes | yes | yes | yes | no | partial | yes |
+| try/except + throw | no* | yes | yes | yes | no | yes | yes |
+| classes/OOP, imports, async, closures | no | no | no | no | no | no | no |
+
+*Rust: `throw` is `panic!`, a try/except handler is a clear error
+(use Result). Translation errors carry line, column and construct
+name. Conformance tests (`tests/conformance.rs`) execute a corpus
+after translation and compare stdout.
 
 ## Language-to-language programs
 
@@ -115,12 +142,24 @@ language conflict: `./script.py`, `script.py`, `zlom script.py`
 and `source script.py` invoke the `py2rust --run` equivalent
 themselves (details in the repo root README).
 
-## Honest limits of v0.2.0
+## Security
+
+Translating untrusted code should neither crash the translator nor
+inject code into the output: source-size (2 MiB) and nesting (48)
+limits, context-aware string/interpolation escaping (f-strings,
+template literals, `printf`, Kotlin `$`, Ruby `#{`), comment
+sanitization, target-language keyword renaming, `-o` refusing to
+follow symlinks (new files 0600), `--run` in a random 0700 directory
+with no current-directory binaries via PATH. Details and limits:
+`docs/audit.md` (Polish). Note: `--run` executes code with the
+user's privileges — it is not a sandbox.
+
+## Honest limits of v0.3.0
 
 - Only the subset above. No classes/OOP, imports and modules,
-  async, pointers and memory management, macros, arrays/lists
-  and dictionaries, indexing, method calls (beyond known prints
-  and `to_string`/`str` conversions), closures, exceptions, generics.
+  async, pointers and memory management, macros, closures,
+  generics, methods outside the IR-known list. Lists/dicts/methods
+  do not work for a C target.
 - An unsupported construct produces a clear error naming the line
   and the construct instead of a silent mistranslation.
 - String concatenation with `+` does not work for a C target;

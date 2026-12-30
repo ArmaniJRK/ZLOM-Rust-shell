@@ -17,12 +17,14 @@ mod guard;
 mod history_file;
 mod i18n;
 mod lexer;
+mod mux;
 mod parser;
 mod plugins;
 mod prompt;
 mod regex;
 mod sandbox;
 mod shell;
+mod suggest;
 mod sys;
 mod translate_cmd;
 mod tui;
@@ -56,7 +58,24 @@ fn real_main(args: &[String]) -> i32 {
             println!("zlom {VERSION}");
             0
         }
-        Some("--sandbox") => sandbox::run(&args[1..], unsafe_flag),
+        Some("mux") => mux::run_cli(&args[1..]),
+        Some("mux-daemon") => match (args.get(1), args.get(2)) {
+            (Some(name), Some(cwd)) => mux::run_daemon(name, std::path::Path::new(cwd)),
+            _ => 2,
+        },
+        Some("--sandbox") => sandbox::run(&args[1..], unsafe_flag, None),
+        Some(flag) if flag.starts_with("--sandbox=") => {
+            match sandbox::SandboxMode::parse(&flag["--sandbox=".len()..]) {
+                Some(mode) => sandbox::run(&args[1..], unsafe_flag, Some(mode)),
+                None => {
+                    eprintln!(
+                        "zlom: nieznany tryb piaskownicy: {} (full|limits|off)",
+                        &flag["--sandbox=".len()..]
+                    );
+                    2
+                }
+            }
+        }
         Some("-c") => match args.get(1) {
             Some(command) => {
                 // zlom -c 'komenda' [nazwa [$1...]] — jak bash.
@@ -93,6 +112,13 @@ fn real_main(args: &[String]) -> i32 {
 }
 
 fn run_script_file(path: &str, script_args: &[String], unsafe_flag: bool) -> i32 {
+    // Tryb piaskownicy z config.rdza / ZLOM_SANDBOX_MODE (full|limits)
+    // obejmuje też zwykłe `zlom skrypt`; off/brak = normalne wykonanie.
+    // Pliki obcego języka też idą przez piaskownicę (dziecko zlom
+    // auto-tłumaczy je już w środku).
+    if let Some(code) = sandbox::maybe_run_script(path, script_args, unsafe_flag) {
+        return code;
+    }
     let mut shell = Shell::new(false);
     shell.unsafe_mode |= unsafe_flag;
     shell.arg0 = path.to_string();
@@ -138,11 +164,15 @@ fn print_help() {
     println!("  zlom skrypt.py [argumenty]   plik obcego języka: auto-tłumaczenie");
     println!("                        X2rust --run (wyłącz: ZLOM_NO_AUTOTRANSLATE=1)");
     println!("                        wykonaj skrypt ($0=skrypt, $1... argumenty)");
-    println!("  zlom --sandbox [--timeout N] [--clean-env] skrypt [argumenty]");
+    println!("  zlom --sandbox[=full|limits|off] [--timeout N] [--clean-env] skrypt [argumenty]");
     println!("                        piaskownica: limity zasobów (CPU, 512 MiB RAM,");
     println!("                        pliki/procesy) i timeout (domyślnie 30 s,");
     println!("                        --timeout 0 = bez timeoutu ściennego);");
     println!("                        --clean-env = środowisko tylko PATH/HOME/TERM/LANG.");
+    println!("                        full = namespaces+chroot+seccomp albo jasny błąd");
+    println!("                        (nigdy ciche obniżenie do limits); limits = limity");
+    println!("                        zasobów/timeout; off = jawny brak piaskownicy.");
+    println!("                        Domyślny tryb: config sandbox.mode / ZLOM_SANDBOX_MODE");
     println!("                        UWAGA: to nie izolacja namespace — skrypt działa");
     println!("                        jako Ty, w bieżącym katalogu, z dostępem do plików");
     println!("                        i sieci; limity chronią przed zawieszeniem/zalaniem,");
@@ -155,7 +185,10 @@ fn print_help() {
     println!("bez zapisu dla grupy/innych), potem wtyczki ~/.zlom/plugins/*.zlom");
     println!("(alfabetycznie, te same zasady zaufania; ZLOM_NO_PLUGINS=1 wyłącza),");
     println!("historia w ~/.zlom_history (0600).");
-    println!("Edytor: podpowiedzi z historii (strzałka w prawo/End przyjmuje,");
+    println!("  zlom mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux kill <nazwa>");
+    println!("                        multiplekser: sesje/panele, Ctrl-B %/\" podział, Ctrl-B d detach");
+    println!("Edytor: inteligentne podpowiedzi (historia, subkomendy, flagi,");
+    println!("literówki; strzałka w prawo/End przyjmuje, Tab dopełnia,");
     println!("ZLOM_NO_SUGGEST=1 wyłącza), podświetlanie składni (ZLOM_NO_COLOR");
     println!("albo NO_COLOR wyłącza), Ctrl-R = szukanie w historii wstecz.");
     println!("Prompt: ZLOM_THEME=plain|color|minimal, prawy prompt z godziną");
@@ -212,15 +245,13 @@ fn repl(unsafe_flag: bool) -> i32 {
         if let Some(home) = shell.get_var("HOME").map(|s| s.to_string()) {
             let rc = format!("{home}/.zlomrc");
             if std::path::Path::new(&rc).exists() {
-                if plugins::trusted_file(std::path::Path::new(&rc)) {
-                    if let Ok(content) = std::fs::read_to_string(&rc) {
-                        exec::run_script(&mut shell, &content);
-                    }
-                } else {
-                    eprintln!(
-                        "zlom: UWAGA: pomijam {rc}: właściciel inny niż Ty albo \
-                         zapis dla grupy/innych (chmod 600 ~/.zlomrc)"
-                    );
+                match plugins::read_trusted_file(std::path::Path::new(&rc)) {
+                    Some(content) => { exec::run_script(&mut shell, &content); }
+                    None => eprintln!(
+                        "zlom: UWAGA: pomijam {rc}: właściciel inny niż Ty, \
+                         zapis dla grupy/innych albo niezaufany katalog HOME \
+                         (chmod 600 ~/.zlomrc; HOME bez zapisu dla grupy/innych)"
+                    ),
                 }
             }
             // Wtyczki ~/.zlom/plugins/*.zlom po .zlomrc (plugins.rs);
@@ -339,11 +370,26 @@ fn repl(unsafe_flag: bool) -> i32 {
 
 /// Ekspansja historii: `!!` = poprzednia komenda, `!n` = komenda numer n.
 fn expand_history(shell: &Shell, line: &str) -> String {
+    // Jak bash: brak ekspansji w pojedynczych cudzysłowach i po \!.
+    // Wklejony tekst z '!!' nie może wykonać poprzedniej komendy.
     let mut out = String::new();
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
+    let mut in_single = false;
     while i < chars.len() {
-        if chars[i] == '!' && i + 1 < chars.len() {
+        let c = chars[i];
+        if c == '\\' && !in_single && i + 1 < chars.len() && chars[i + 1] == '!' {
+            out.push('!');
+            i += 2;
+            continue;
+        }
+        if c == '\'' {
+            in_single = !in_single;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_single && c == '!' && i + 1 < chars.len() {
             if chars[i + 1] == '!' {
                 if let Some(prev) = shell.history.last() {
                     out.push_str(prev);
@@ -368,7 +414,7 @@ fn expand_history(shell: &Shell, line: &str) -> String {
                 }
             }
         }
-        out.push(chars[i]);
+        out.push(c);
         i += 1;
     }
     out
@@ -386,5 +432,7 @@ mod tests {
         assert_eq!(expand_history(&shell, "!!"), "echo b");
         assert_eq!(expand_history(&shell, "!1"), "echo a");
         assert_eq!(expand_history(&shell, "echo !"), "echo !");
+        assert_eq!(expand_history(&shell, "echo '!!'"), "echo '!!'");
+        assert_eq!(expand_history(&shell, "echo \\!!"), "echo !!");
     }
 }

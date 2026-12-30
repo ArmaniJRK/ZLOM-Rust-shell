@@ -5,6 +5,7 @@
 //! Domyślnie read-only i tylko localhost; upload wymaga tokenu
 //! i jawnej flagi zgody `--allow-upload`.
 
+pub mod audit;
 pub mod format;
 pub mod sha256;
 
@@ -12,7 +13,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -21,6 +24,10 @@ pub struct Config {
     pub token: Option<String>,
     pub upload: bool,
     pub audit_log: Option<PathBuf>,
+    pub max_body: usize,
+    pub timeout_secs: u64,
+    pub signing_key: Option<String>,
+    pub require_signature: bool,
 }
 
 impl Default for Config {
@@ -31,6 +38,10 @@ impl Default for Config {
             token: None,
             upload: false,
             audit_log: None,
+            max_body: 64 * 1024 * 1024,
+            timeout_secs: 10,
+            signing_key: None,
+            require_signature: false,
         }
     }
 }
@@ -56,6 +67,10 @@ impl Config {
             if let Some(v) = s.get_bool("upload") {
                 cfg.upload = v;
             }
+            if let Some(v) = s.get_str("signing_key") {
+                if !v.is_empty() { cfg.signing_key = Some(v.to_string()); }
+            }
+            if let Some(v) = s.get_bool("require_signature") { cfg.require_signature = v; }
             if let Some(v) = s.get_str("audit_log") {
                 if !v.is_empty() {
                     cfg.audit_log = Some(PathBuf::from(v));
@@ -69,10 +84,49 @@ impl Config {
 fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
-        && s != "."
-        && s != ".."
+        && !s.starts_with('.')
+        && !s.contains("..")
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u32;
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0)) as u32;
+    }
+    diff == 0
+}
+
+pub fn hmac_sha256_hex(key: &str, data: &[u8]) -> String {
+    let mut k = key.as_bytes().to_vec();
+    if k.len() > 64 { k = hex_bytes(&sha256::sha256_hex(&k)); }
+    k.resize(64, 0);
+    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    let inner = hex_bytes(&sha256::sha256_hex(&[ipad, data.to_vec()].concat()));
+    sha256::sha256_hex(&[opad, inner].concat())
+}
+fn hex_bytes(h: &str) -> Vec<u8> {
+    (0..h.len()).step_by(2).filter_map(|i| u8::from_str_radix(&h[i..i+2], 16).ok()).collect()
+}
+
+/// Canonical path must stay inside canonical root (symlink escape check).
+fn inside_root(root: &Path, path: &Path) -> bool {
+    let (Ok(r), Ok(p)) = (root.canonicalize(), path.canonicalize()) else { return false };
+    p.starts_with(&r)
+}
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes(); let mut out = Vec::new(); let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() { return None; }
+            out.push(u8::from_str_radix(std::str::from_utf8(&b[i+1..i+3]).ok()?, 16).ok()?);
+            i += 3;
+        } else { out.push(b[i]); i += 1; }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +144,7 @@ fn payload_file(dir: &Path) -> Option<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
+        .filter(|p| p.is_file() && !p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(true))
         .filter(|p| p.file_name().map(|n| n != "module.rdza").unwrap_or(true))
         .collect();
     files.sort();
@@ -99,7 +153,9 @@ fn payload_file(dir: &Path) -> Option<PathBuf> {
 
 fn version_info(root: &Path, name: &str, version: &str) -> Option<VersionInfo> {
     let dir = root.join(name).join(version);
+    if !inside_root(root, &dir) { return None; }
     let file = payload_file(&dir)?;
+    if !inside_root(root, &file) { return None; }
     let data = fs::read(&file).ok()?;
     let mut signature = String::new();
     let mut description = String::new();
@@ -172,9 +228,12 @@ pub fn list_modules(root: &Path) -> Vec<(String, Vec<VersionInfo>)> {
 }
 
 fn json_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
+    s.chars().flat_map(|c| match c {
+        '"' => "\\\"".chars().collect::<Vec<_>>(),
+        '\\' => "\\\\".chars().collect(),
+        c if (c as u32) < 0x20 => format!("\\u{:04x}", c as u32).chars().collect(),
+        c => vec![c],
+    }).collect()
 }
 
 fn module_json(name: &str, versions: &[VersionInfo]) -> String {
@@ -218,12 +277,16 @@ fn audit(cfg: &Config, event: &str) {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{ts} {event}");
+            let clean: String = event.chars().map(|c| if (c as u32) < 0x20 { '?' } else { c }).take(512).collect();
+            let _ = writeln!(f, "{ts} {clean}");
         }
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
+fn read_request(stream: &mut TcpStream, cfg: &Config) -> Option<Request> {
+    let deadline = Instant::now() + Duration::from_secs(cfg.timeout_secs.max(1));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(cfg.timeout_secs.max(1))));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(cfg.timeout_secs.max(1))));
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let header_end;
@@ -237,7 +300,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             header_end = pos + 4;
             break;
         }
-        if buf.len() > 64 * 1024 {
+        if buf.len() > 16 * 1024 || Instant::now() > deadline {
             return None;
         }
     }
@@ -247,13 +310,22 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
+    let version = parts.next()?;
+    if parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+        || !matches!(method.as_str(), "GET" | "PUT")
+        || !path.starts_with('/') || path.len() > 2048
+        || path.chars().any(|c| (c as u32) < 0x20) { return None; }
     let mut token = None;
     let mut sha256 = None;
     let mut signature = None;
     let mut force = false;
     let mut keep_extension = false;
     let mut content_length = 0usize;
+    let mut seen_cl = false;
+    let mut header_count = 0usize;
     for line in lines {
+        header_count += 1;
+        if header_count > 64 || line.len() > 8192 || line.chars().any(|c| (c as u32) < 0x20 && c != '\t') { return None; }
         if let Some((k, v)) = line.split_once(':') {
             let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
             match k.as_str() {
@@ -265,22 +337,25 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
                 "x-signature" => signature = Some(v.to_string()),
                 "x-force" => force = v == "1" || v.eq_ignore_ascii_case("true"),
                 "x-keep-extension" => keep_extension = v == "1" || v.eq_ignore_ascii_case("true"),
-                "content-length" => content_length = v.parse().unwrap_or(0),
+                "content-length" => { if seen_cl { return None; } seen_cl = true; content_length = v.parse().ok()?; }
+                "transfer-encoding" => return None,
                 _ => {}
             }
         }
     }
-    if content_length > 512 * 1024 * 1024 {
+    if content_length > cfg.max_body {
         return None;
     }
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
+        if Instant::now() > deadline + Duration::from_secs(cfg.timeout_secs.max(1)) { return None; }
         let n = stream.read(&mut tmp).ok()?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&tmp[..n]);
     }
+    if body.len() < content_length { return None; }
     body.truncate(content_length);
     Some(Request {
         method,
@@ -300,7 +375,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8], extra: &[(&str, String)]) {
     let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\n",
         body.len()
     );
     for (k, v) in extra {
@@ -314,20 +389,29 @@ fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8], extra
 fn authorized(cfg: &Config, req: &Request) -> bool {
     match &cfg.token {
         None => true,
-        Some(t) => req.token.as_deref() == Some(t.as_str()),
+        Some(t) => req.token.as_deref().map(|x| constant_time_eq(x.as_bytes(), t.as_bytes())).unwrap_or(false),
     }
 }
 
 fn handle(cfg: &Config, stream: &mut TcpStream) {
-    let Some(req) = read_request(stream) else {
+    let Some(req) = read_request(stream, cfg) else {
         respond(stream, "400 Bad Request", "text/plain", b"bad request\n", &[]);
         return;
     };
     let path = req.path.split('?').next().unwrap_or("/").to_string();
-    let seg: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let seg_owned: Vec<String> = match path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(percent_decode).collect::<Option<Vec<_>>>() {
+        Some(v) => v,
+        None => { respond(stream, "400 Bad Request", "text/plain", b"bad encoding\n", &[]); return; }
+    };
+    let seg: Vec<&str> = seg_owned.iter().map(|s| s.as_str()).collect();
 
     // GET / — lista modułów (publiczna, bez artefaktów)
     if req.method == "GET" && seg.is_empty() {
+        if cfg.token.is_some() && !authorized(cfg, &req) {
+            audit(cfg, "auth-fail GET /");
+            respond(stream, "401 Unauthorized", "text/plain", b"token required\n", &[]);
+            return;
+        }
         let mods = list_modules(&cfg.root);
         let items: Vec<String> = mods
             .iter()
@@ -419,13 +503,22 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
                     respond(stream, "400 Bad Request", "text/plain", b"bad path\n", &[]);
                     return;
                 }
+                if file == "module.rdza" {
+                    respond(stream, "400 Bad Request", "text/plain", b"reserved file name\n", &[]);
+                    return;
+                }
                 let actual = sha256::sha256_hex(&req.body);
-                if let Some(expected) = &req.sha256 {
-                    if expected != &actual {
+                match &req.sha256 {
+                    None => {
+                        respond(stream, "400 Bad Request", "text/plain", b"X-Sha256 required\n", &[]);
+                        return;
+                    }
+                    Some(expected) if !constant_time_eq(expected.as_bytes(), actual.as_bytes()) => {
                         audit(cfg, &format!("publish-reject-checksum {name}/{version}"));
                         respond(stream, "400 Bad Request", "text/plain", b"sha256 mismatch\n", &[]);
                         return;
                     }
+                    Some(_) => {}
                 }
                 // Zasada Armaniego: pliki po wyjściu z rdza/cola i moduły
                 // SWAPSRV domyślnie dostają rozszerzenie .rdza (oryginalna
@@ -440,24 +533,61 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
                     format!("{}.rdza", file.rsplit_once('.').map(|(a, _)| a).unwrap_or(file))
                 };
                 let file = stored_file.as_str();
+                // Signature: HMAC-SHA256 verified when signing_key configured;
+                // otherwise stored unverified and marked as such.
+                let mut sig_verified = false;
+                if cfg.require_signature && req.signature.is_none() {
+                    respond(stream, "403 Forbidden", "text/plain", b"signature required\n", &[]);
+                    return;
+                }
+                if let (Some(key), Some(sig)) = (&cfg.signing_key, &req.signature) {
+                    let expected = format!("hmac-sha256:{}", hmac_sha256_hex(key, &req.body));
+                    if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
+                        audit(cfg, &format!("publish-reject-signature {name}/{version}"));
+                        respond(stream, "403 Forbidden", "text/plain", b"bad signature\n", &[]);
+                        return;
+                    }
+                    sig_verified = true;
+                } else if cfg.signing_key.is_some() && cfg.require_signature {
+                    respond(stream, "403 Forbidden", "text/plain", b"signature required\n", &[]);
+                    return;
+                }
                 let dir = cfg.root.join(name).join(version);
+                // Symlink escape: existing ancestors must stay in root.
+                for anc in [cfg.root.join(name), dir.clone()] {
+                    if anc.exists() && !inside_root(&cfg.root, &anc) {
+                        respond(stream, "403 Forbidden", "text/plain", b"path escapes root\n", &[]);
+                        return;
+                    }
+                }
                 let target = dir.join(file);
+                if target.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                    respond(stream, "403 Forbidden", "text/plain", b"symlink target refused\n", &[]);
+                    return;
+                }
                 if target.exists() && !req.force {
                     audit(cfg, &format!("publish-reject-exists {name}/{version}/{file}"));
                     respond(stream, "409 Conflict", "text/plain", b"already exists, use --force\n", &[]);
                     return;
                 }
+                let tmp = dir.join(format!(".upload-{}-{}", std::process::id(), actual[..12].to_string()));
                 if fs::create_dir_all(&dir).is_err()
-                    || fs::write(&target, &req.body).is_err()
+                    || fs::write(&tmp, &req.body).is_err()
+                    || fs::rename(&tmp, &target).is_err()
                 {
+                    let _ = fs::remove_file(&tmp);
                     respond(stream, "500 Internal Server Error", "text/plain", b"write failed\n", &[]);
                     return;
                 }
-                if let Some(sig) = &req.signature {
+                {
+                    let esc = |x: &str| x.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ").replace('\r', " ");
                     let meta = format!(
-                        "module {{\n    name = \"{name}\"\n    version = \"{version}\"\n    signature = \"{}\"\n    original_name = \"{}\"\n}}\n",
-                        sig.replace('"', ""),
-                        seg[3]
+                        "module {{\n    name = \"{name}\"\n    version = \"{version}\"\n    signature = \"{}\"\n    signature_verified = {sig_verified}\n    sha256 = \"{actual}\"\n    original_name = \"{}\"\n}}\n",
+                        esc(req.signature.as_deref().unwrap_or_else(|| {
+                            // force bez podpisu nie kasuje poprzedniego
+                            Box::leak(version_info(&cfg.root, name, version).map(|i| i.signature).unwrap_or_default().into_boxed_str())
+                        })),
+                        esc(seg[3])
                     );
                     let _ = fs::write(dir.join("module.rdza"), meta);
                 }
@@ -478,10 +608,20 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
 
 pub fn serve_on(listener: TcpListener, cfg: Config) {
     let cfg = Arc::new(cfg);
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         if let Ok(mut s) = stream {
+            if active.fetch_add(1, Ordering::SeqCst) >= 64 {
+                active.fetch_sub(1, Ordering::SeqCst);
+                respond(&mut s, "503 Service Unavailable", "text/plain", b"busy\n", &[]);
+                continue;
+            }
             let cfg = Arc::clone(&cfg);
-            std::thread::spawn(move || handle(&cfg, &mut s));
+            let active = Arc::clone(&active);
+            std::thread::spawn(move || {
+                handle(&cfg, &mut s);
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     }
 }
@@ -540,6 +680,8 @@ pub fn request_ext(
         .unwrap_or(server)
         .trim_end_matches('/');
     let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
@@ -556,7 +698,9 @@ pub fn request_ext(
         .and_then(|_| stream.write_all(body))
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let mut limited = stream.take(64 * 1024 * 1024 + 65536);
+    limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    if raw.len() > 64 * 1024 * 1024 + 65536 { return Err("response too large".into()); }
     let split = find(&raw, b"\r\n\r\n").ok_or("bad response")?;
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let mut lines = head.lines();

@@ -264,7 +264,16 @@ fn parse_body(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Vec<Stmt
     }
 }
 
+/// Instrukcja z limitem głębokości zagnieżdżenia (MAX_DEPTH) —
+/// głęboko zagnieżdżone if/while/for/try nie przepełnią stosu.
 fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<(Stmt, bool), Error> {
+    p.enter()?;
+    let result = parse_stmt_inner(p, declared);
+    p.leave();
+    result
+}
+
+fn parse_stmt_inner(p: &mut Parser, declared: &mut HashSet<String>) -> Result<(Stmt, bool), Error> {
     if let Tok::Comment(text) = &p.cur().tok {
         let text = text.clone();
         p.bump();
@@ -309,6 +318,38 @@ fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<(Stmt, b
     }
     if p.is_ident("for") {
         return Ok((parse_for(p, declared)?, true));
+    }
+    if p.eat_ident("try") {
+        let body = parse_body(p, declared)?;
+        p.skip_newlines();
+        let mut err_var = None;
+        let mut handler = Vec::new();
+        let mut finally = Vec::new();
+        if p.eat_ident("catch") {
+            if p.eat_sym("(") {
+                // catch (e) / catch (Exception e) / catch (e: Exception)
+                let first = p.ident()?;
+                if p.is_ident("e") || matches!(p.cur().tok, Tok::Ident(_)) && !p.is_sym(")") && !p.is_sym(":") {
+                    err_var = Some(p.ident()?);
+                } else {
+                    err_var = Some(first);
+                }
+                if p.eat_sym(":") { let _ = p.ident()?; }
+                p.expect_sym(")")?;
+            }
+            handler = parse_body(p, declared)?;
+            p.skip_newlines();
+        }
+        if p.eat_ident("finally") {
+            finally = parse_body(p, declared)?;
+        }
+        return Ok((Stmt::Try { body, err_var, handler, finally }, true));
+    }
+    if p.eat_ident("throw") {
+        let e = p.expr()?;
+        let msg = match e { Expr::Call(_, mut a) if a.len() == 1 => a.remove(0), other => other };
+        let semi = p.eat_sym(";");
+        return Ok((Stmt::Throw(msg), semi));
     }
     if p.eat_ident("return") {
         if p.is_sym(";") || p.is_sym("}") || matches!(p.cur().tok, Tok::Newline) {
@@ -483,6 +524,23 @@ fn parse_stmt(p: &mut Parser, declared: &mut HashSet<String>) -> Result<(Stmt, b
         ));
     }
 
+    if let Tok::Ident(name) = &p.cur().tok {
+        if p.peek_is_sym(1, "[") {
+            let save = p.pos;
+            let name = name.clone();
+            p.bump(); p.bump();
+            if let Ok(index) = p.expr() {
+                if p.eat_sym("]") && (p.is_sym("=") || matches!(&p.cur().tok, Tok::Sym(x) if x.len()==2 && x.ends_with('='))) {
+                    let aug = match &p.cur().tok { Tok::Sym(x) if x.len()==2 => Some(x.trim_end_matches('=').to_string()), _ => None };
+                    p.bump();
+                    let value = p.expr()?;
+                    let semi = p.eat_sym(";");
+                    return Ok((Stmt::SetIndex { target: Expr::Var(name), index, op: aug, value }, semi));
+                }
+            }
+            p.pos = save;
+        }
+    }
     // przypisanie / x++ / wywołanie / wyrażenie
     if let Tok::Ident(name) = &p.cur().tok {
         let name = name.clone();
@@ -536,7 +594,10 @@ fn parse_for(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Err
             } else if p.eat_sym("..") {
                 (p.expr()?, false)
             } else {
-                return Err(p.err("unsupported: for loop over non-range iterable"));
+                let mut inner = declared.clone();
+                inner.insert(var.clone());
+                let body = parse_body(p, &mut inner)?;
+                return Ok(Stmt::ForEach { var, iter: start, body });
             };
             let end = if inclusive {
                 Expr::Bin(Box::new(end), "+".into(), Box::new(Expr::Int("1".into())))
@@ -561,7 +622,11 @@ fn parse_for(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Err
                 let e = p.expr()?;
                 Expr::Bin(Box::new(e), "+".into(), Box::new(Expr::Int("1".into())))
             } else {
-                return Err(p.err("unsupported: for loop over non-range iterable"));
+                p.expect_sym(")")?;
+                let mut inner = declared.clone();
+                inner.insert(var.clone());
+                let body = parse_body(p, &mut inner)?;
+                return Ok(Stmt::ForEach { var, iter: start, body });
             };
             let step = if p.eat_ident("step") {
                 Some(p.expr()?)
@@ -590,6 +655,14 @@ fn parse_for(p: &mut Parser, declared: &mut HashSet<String>) -> Result<Stmt, Err
                 }
             }
             let var = p.ident()?;
+            if p.eat_ident("of") || p.eat_ident("in") {
+                let iter = p.expr()?;
+                p.expect_sym(")")?;
+                let mut inner = declared.clone();
+                inner.insert(var.clone());
+                let body = parse_body(p, &mut inner)?;
+                return Ok(Stmt::ForEach { var, iter, body });
+            }
             p.expect_sym("=")?;
             let start = p.expr()?;
             p.expect_sym(";")?;

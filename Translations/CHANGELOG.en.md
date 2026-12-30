@@ -1,5 +1,22 @@
 # CHANGELOG — Translations
 
+## 0.3.0 — 2026-12-30
+
+- IR: lists, dicts, indexing, for-each, IR-known methods,
+  math functions, basic try/except/throw.
+- Type analysis: list element types, dict types, int+float
+  promotion, function and method return types.
+- Errors with line, column and construct name.
+- Execution-result conformance tests (tests/conformance.rs),
+  compatibility matrix in README PL+EN.
+- Security audit (docs/audit.md): size/nesting limits instead of
+  stack overflow, context-aware string/interpolation escaping
+  (f-string/template/printf/Kotlin/Ruby), comment sanitization,
+  keyword renaming, IR validation, `-o`/input refusing symlinks
+  and FIFOs, `--run` in a random 0700 directory with no cwd
+  binaries via PATH, non-UTF8 arguments without panic, regression
+  tests in tests/security.rs.
+
 ## 0.2.0 — 2026-12-30
 
 - 42 language2language programs: every pair among rust, py,

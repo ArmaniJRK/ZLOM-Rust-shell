@@ -1,7 +1,7 @@
 //! Wspólny lekser dla wszystkich języków źródłowych.
 //! Różnice (komentarze, interpolacja) wybiera parametr `Language`.
 
-use crate::{Error, Language};
+use crate::{Error, Language, MAX_TOKENS};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RawPart {
@@ -29,21 +29,72 @@ pub struct Token {
     pub col: usize,
 }
 
+/// Dekoduje escape'y stringa źródłowego do prawdziwych znaków, żeby
+/// emitter mógł je zakodować bezpiecznie dla języka docelowego.
+/// `\xHH`, `\uHHHH`, `\u{...}`, `\UHHHHHHHH` są dekodowane (inaczej
+/// np. `\u2028` przeszłoby jako tekst "u2028", a znak sterujący
+/// zakodowany escape'em ominąłby escapowanie przy emisji).
+/// Nieznany escape `\c` daje `c` (np. `\$` w Kotlinie, `\#` w Ruby).
 fn unescape(s: &str) -> String {
+    fn take_hex(chars: &mut std::iter::Peekable<std::str::Chars>, n: usize) -> Option<u32> {
+        let mut value: u32 = 0;
+        for _ in 0..n {
+            let digit = chars.peek()?.to_digit(16)?;
+            chars.next();
+            value = value * 16 + digit;
+        }
+        Some(value)
+    }
     let mut out = String::new();
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('0') => out.push('\0'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
+        if c != '\\' {
             out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some('a') => out.push('\u{7}'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('v') => out.push('\u{b}'),
+            Some('e') => out.push('\u{1b}'),
+            Some('x') => match take_hex(&mut chars, 2).and_then(char::from_u32) {
+                Some(ch) => out.push(ch),
+                None => out.push('x'),
+            },
+            Some('u') => {
+                let decoded = if chars.peek() == Some(&'{') {
+                    chars.next();
+                    let mut value: u32 = 0;
+                    let mut digits = 0;
+                    while let Some(d) = chars.peek().and_then(|c| c.to_digit(16)) {
+                        if digits >= 6 { break; }
+                        chars.next();
+                        value = value.saturating_mul(16).saturating_add(d);
+                        digits += 1;
+                    }
+                    if digits > 0 && chars.peek() == Some(&'}') {
+                        chars.next();
+                        char::from_u32(value)
+                    } else { None }
+                } else {
+                    take_hex(&mut chars, 4).and_then(char::from_u32)
+                };
+                match decoded {
+                    Some(ch) => out.push(ch),
+                    None => out.push('u'),
+                }
+            }
+            Some('U') => match take_hex(&mut chars, 8).and_then(char::from_u32) {
+                Some(ch) => out.push(ch),
+                None => out.push('U'),
+            },
+            Some(other) => out.push(other),
+            None => out.push('\\'),
         }
     }
     out
@@ -62,6 +113,16 @@ fn split_interp(raw: &str, open: &str, dollar_ident: bool) -> Vec<RawPart> {
         if bytes[i] == '\\' && i + 1 < bytes.len() {
             text.push(bytes[i]);
             text.push(bytes[i + 1]);
+            i += 2;
+            continue;
+        }
+        // Python f-string: {{ i }} to literalne klamry, nie interpolacja.
+        if open == "{"
+            && i + 1 < bytes.len()
+            && ((bytes[i] == '{' && bytes[i + 1] == '{')
+                || (bytes[i] == '}' && bytes[i + 1] == '}'))
+        {
+            text.push(bytes[i]);
             i += 2;
             continue;
         }
@@ -131,6 +192,9 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
     let hash_comment = matches!(lang, Language::Python | Language::Ruby);
 
     while i < chars.len() {
+        if tokens.len() > MAX_TOKENS {
+            return Err(Error::at(line, &format!("too many tokens (limit {MAX_TOKENS})")));
+        }
         let c = chars[i];
         let col = i - line_start;
         if c == '\n' {
@@ -169,7 +233,12 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
             let start_line = line;
             i += 2;
             let mut text = String::new();
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+            let mut closed = false;
+            while i + 1 < chars.len() {
+                if chars[i] == '*' && chars[i + 1] == '/' {
+                    closed = true;
+                    break;
+                }
                 if chars[i] == '\n' {
                     line += 1;
                     line_start = i + 1;
@@ -178,6 +247,9 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
                     text.push(chars[i]);
                 }
                 i += 1;
+            }
+            if !closed {
+                return Err(Error::at(start_line, "unterminated block comment"));
             }
             i += 2;
             tokens.push(Token {
@@ -278,6 +350,9 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
             while i < chars.len() && (chars[i].is_ascii_alphabetic()) {
                 i += 1;
             }
+            if num.len() > 128 {
+                return Err(Error::at(line, "number literal too long (limit 128)"));
+            }
             tokens.push(Token { tok: Tok::Number(num), line, col });
             continue;
         }
@@ -290,6 +365,9 @@ pub fn tokenize(source: &str, lang: Language) -> Result<Vec<Token>, Error> {
                 i += 1;
             }
             // Ruby: puts? / empty? — '?' na końcu nazwy metody odrzucamy z nazwą
+            if name.len() > 256 {
+                return Err(Error::at(line, "identifier too long (limit 256)"));
+            }
             tokens.push(Token { tok: Tok::Ident(name), line, col });
             continue;
         }

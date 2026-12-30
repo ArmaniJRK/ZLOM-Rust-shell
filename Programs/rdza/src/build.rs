@@ -1,7 +1,6 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,12 +104,25 @@ pub(crate) fn detect_backend(root: &Path, requested: Option<&str>) -> Result<Bac
 }
 
 pub(crate) fn execute(program: &str, args: &[String], cwd: &Path) -> Result<(), String> {
-    eprintln!("rdza-build: {} {}", program, args.join(" "));
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .status()
-        .map_err(|e| format!("cannot start {program}: {e}"))?;
+    eprintln!(
+        "rdza-build: {} {}",
+        program,
+        crate::sandbox::redact_args(args).join(" ")
+    );
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let spec = crate::sandbox::SandboxSpec::new(
+        mode,
+        cwd,
+        Some(std::time::Duration::from_secs(3600)),
+    );
+    let status = crate::sandbox::run(
+        &spec,
+        Path::new(program),
+        args,
+        cwd,
+        &[],
+        &format!("build step '{program}'"),
+    )?;
     if status.success() {
         Ok(())
     } else {
@@ -274,7 +286,16 @@ pub(crate) fn project_root(args: &[String]) -> Result<(PathBuf, Option<String>, 
     let mut extra = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--system" {
+        if let Some(value) = arg.strip_prefix("--sandbox=") {
+            let mode = crate::sandbox::parse_mode(value)?;
+            env::set_var("RDZA_SANDBOX", mode.as_str());
+            env::set_var("RDZA_SANDBOX_CLI", "1");
+        } else if arg == "--sandbox" {
+            let value = iter.next().ok_or("--sandbox requires full|limits|off")?;
+            let mode = crate::sandbox::parse_mode(value)?;
+            env::set_var("RDZA_SANDBOX", mode.as_str());
+            env::set_var("RDZA_SANDBOX_CLI", "1");
+        } else if arg == "--system" {
             system = Some(
                 iter.next()
                     .ok_or("--system requires a backend name")?

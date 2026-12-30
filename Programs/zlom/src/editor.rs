@@ -163,6 +163,8 @@ pub struct Editor {
     pub tab_pending: bool,
     /// Podpowiedzi z historii (fish-style ghost); ZLOM_NO_SUGGEST=1 wyłącza.
     pub suggest_enabled: bool,
+    /// Komendy do inteligentnego ducha (subkomendy/flagi/literówki).
+    pub suggest_commands: Vec<String>,
     /// Aktywny tryb Ctrl-R, jeśli trwa.
     pub reverse: Option<ReverseSearch>,
 }
@@ -176,6 +178,7 @@ impl Editor {
             saved_line: String::new(),
             tab_pending: false,
             suggest_enabled: true,
+            suggest_commands: Vec::new(),
             reverse: None,
         }
     }
@@ -188,6 +191,7 @@ impl Editor {
             return None;
         }
         compute_suggestion(&self.line(), history)
+            .or_else(|| crate::suggest::smart_ghost(&self.line(), &self.suggest_commands))
     }
 
     /// Przyjmuje podpowiedź (cała linia z historii). True, gdy była.
@@ -481,6 +485,10 @@ pub struct CompletionContext {
     /// Nazwy zmiennych do $VAR.
     pub variables: Vec<String>,
     pub home: Option<String>,
+    /// Historia do dopełniania argumentów.
+    pub history: Vec<String>,
+    /// Zainstalowane pakiety RDZA (dopełnianie argumentów rdza).
+    pub packages: Vec<String>,
 }
 
 impl CompletionContext {
@@ -506,18 +514,27 @@ impl CompletionContext {
             .get_var("PATH")
             .unwrap_or("")
             .split(':')
-            .filter(|entry| !entry.is_empty() && *entry != ".")
+            .filter(|entry| entry.starts_with('/'))
             .map(|entry| entry.to_string())
             .collect();
         let mut variables: Vec<String> = shell.vars.keys().cloned().collect();
         variables.extend(shell.arrays.keys().cloned());
         variables.sort();
         variables.dedup();
+        let packages = shell
+            .get_var("HOME")
+            .and_then(|home| {
+                std::fs::read_to_string(format!("{home}/.rdza/status.rdza")).ok()
+            })
+            .map(|text| crate::suggest::package_names_from_status(&text))
+            .unwrap_or_default();
         CompletionContext {
             commands,
             path_dirs,
             variables,
             home: shell.get_var("HOME").map(|s| s.to_string()),
+            history: shell.history.clone(),
+            packages,
         }
     }
 }
@@ -605,6 +622,13 @@ pub fn complete(line: &str, pos: usize, ctx: &CompletionContext) -> Completion {
                 candidates.push(name.clone());
             }
         }
+        if candidates.is_empty() {
+            // Literówka komendy: Tab proponuje poprawkę.
+            let names: Vec<&str> = ctx.commands.iter().map(|c| c.as_str()).collect();
+            if let Some(fix) = crate::suggest::did_you_mean(&word, &names) {
+                candidates.push(fix.to_string());
+            }
+        }
         for dir in &ctx.path_dirs {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.filter_map(|e| e.ok()) {
@@ -616,7 +640,26 @@ pub fn complete(line: &str, pos: usize, ctx: &CompletionContext) -> Completion {
             }
         }
     } else {
-        candidates = complete_path(&word, ctx.home.as_deref());
+        // Argument: flagi/subkomendy/pakiety/historia z suggest.rs,
+        // a gdy nic nie pasuje — ścieżki plików.
+        let segment_words: Vec<&str> = segment.split_whitespace().collect();
+        let command = segment_words.first().copied().unwrap_or("");
+        let sub = if segment_words.len() > 1 {
+            Some(segment_words[1])
+        } else {
+            None
+        };
+        candidates = crate::suggest::argument_candidates(
+            command,
+            sub,
+            &word,
+            segment_words.len() == 1,
+            &ctx.packages,
+            &ctx.history,
+        );
+        if candidates.is_empty() && !word.starts_with('-') {
+            candidates = complete_path(&word, ctx.home.as_deref());
+        }
     }
     candidates.sort();
     candidates.dedup();
@@ -1013,6 +1056,13 @@ pub enum ReadResult {
 /// prompt wyszukiwania zamiast normalnego.
 /// Uczciwy limit: linia dłuższa niż szerokość terminala zawija się
 /// i kursor może się rozjechać (jak przed 0.3.0).
+/// Znaki sterujące -> '?' przy wyświetlaniu danych z plików/historii.
+fn sanitize_display(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() && c != '\t' { '?' } else { c })
+        .collect()
+}
+
 fn redraw(
     stdout: &mut dyn Write,
     prompt: &str,
@@ -1023,17 +1073,23 @@ fn redraw(
     color: bool,
 ) {
     if let Some(search) = &editor.reverse {
-        let _ = write!(stdout, "\r\x1b[K{}", search.prompt(&shell.history));
+        let _ = write!(
+            stdout,
+            "\r\x1b[K{}",
+            sanitize_display(&search.prompt(&shell.history))
+        );
         let _ = stdout.flush();
         return;
     }
-    let line = editor.line();
+    // Znaki sterujące z linii/historii nie mogą wstrzykiwać sekwencji
+    // terminala przy rysowaniu (wklejona historia, nazwa pliku).
+    let line = sanitize_display(&editor.line());
     let rendered = if color {
         highlight(&line, ctx)
     } else {
         line.clone()
     };
-    let ghost = editor.suggestion(&shell.history).unwrap_or_default();
+    let ghost = sanitize_display(&editor.suggestion(&shell.history).unwrap_or_default());
     let _ = write!(stdout, "\r\x1b[K{prompt}{rendered}");
     if !ghost.is_empty() {
         let _ = write!(stdout, "{ANSI_DIM}{ghost}{ANSI_RESET}");
@@ -1092,6 +1148,7 @@ pub fn read_line_raw_rprompt(
     let ctx = CompletionContext::from_shell(shell);
     let mut editor = Editor::new();
     editor.suggest_enabled = shell.get_var("ZLOM_NO_SUGGEST") != Some("1");
+    editor.suggest_commands = ctx.commands.clone();
     let color = colors_enabled(shell.get_var("ZLOM_NO_COLOR"), shell.get_var("NO_COLOR"));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -1286,6 +1343,8 @@ mod tests {
             path_dirs: vec![dir.to_string_lossy().to_string()],
             variables: vec!["HOME".into(), "HOSTNAME".into(), "PATH".into()],
             home: Some(dir.to_string_lossy().to_string()),
+            history: vec!["cat raport.txt".to_string()],
+            packages: vec!["zlom".to_string()],
         }
     }
 

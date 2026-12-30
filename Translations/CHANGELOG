@@ -1,5 +1,22 @@
 # CHANGELOG — Translations
 
+## 0.3.0 — 2026-12-30
+
+- IR: listy, słowniki, indeksowanie, for-each, metody znane IR,
+  funkcje matematyczne, try/except/throw podstawowe.
+- Analiza typów: typ elementu listy, typy słownika, promocja
+  int+float, typy zwracane funkcji i metod.
+- Błędy z linią, kolumną i nazwą konstrukcji.
+- Testy zgodności wyników wykonywania (tests/conformance.rs),
+  macierz kompatybilności w README PL+EN.
+- Audyt bezpieczeństwa (docs/audit.md): limity rozmiaru/zagnieżdżenia
+  zamiast stack overflow, kontekstowe escapowanie stringów
+  i interpolacji (f-string/template/printf/Kotlin/Ruby), czyszczenie
+  komentarzy, przemianowanie słów kluczowych, walidacja IR,
+  `-o`/wejście bez symlinków i FIFO, `--run` w losowym katalogu
+  0700 bez binarek z cwd przez PATH, argumenty spoza UTF-8 bez
+  paniki, testy regresji tests/security.rs.
+
 ## 0.2.0 — 2026-12-30
 
 - 42 programy język2język: każda para spośród rust, py, kotlin,

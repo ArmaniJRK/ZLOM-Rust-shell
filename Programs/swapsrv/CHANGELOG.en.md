@@ -13,3 +13,7 @@
   modules, opt out --keep-extension / RDZA_KEEP_EXTENSION=1.
 - Integration: swapsrv builtin in ZLOM, RDZA/COLA/ZLOM snippets,
   Programs/SWAPSRV.arm21 descriptor.
+
+## Unreleased
+- nikto audit and burp proxy audit of your own server, security headers in responses.
+- Security audit fixes: constant-time token, timeouts/limits, protocol validation, traversal/symlink, required X-Sha256, HMAC signature verification, atomic write.

@@ -20,6 +20,12 @@
 //! plugins {
 //!     enabled = true
 //! }
+//! sandbox {
+//!     mode = "limits"        # full | limits | off (domyślny tryb
+//!                            # dla `zlom skrypt` i `zlom --sandbox`)
+//!     timeout = 30           # sekundy; 0 = bez timeoutu ściennego
+//!     clean_env = false
+//! }
 //! ```
 //!
 //! Zasady (te same co dla `~/.zlomrc` i wtyczek):
@@ -61,6 +67,11 @@ pub struct Config {
     pub suggest: Option<bool>,
     pub highlight: Option<bool>,
     pub plugins_enabled: Option<bool>,
+    /// Tryb piaskownicy z bloku `sandbox`: "full" | "limits" | "off".
+    pub sandbox_mode: Option<String>,
+    /// Timeout piaskownicy w sekundach (0 = bez timeoutu ściennego).
+    pub sandbox_timeout: Option<u64>,
+    pub sandbox_clean_env: Option<bool>,
     pub aliases: Vec<(String, String)>,
     pub env: Vec<(String, String)>,
     pub warnings: Vec<String>,
@@ -88,21 +99,14 @@ pub fn load(home: &str) -> Config {
     }
     cfg.exists = true;
 
-    if !crate::plugins::trusted_file(&path) {
-        cfg.warnings.push(format!(
-            "zlom: UWAGA: pomijam konfigurację {}: właściciel inny niż Ty albo \
-             zapis dla grupy/innych (chmod 600 {})",
-            path.display(),
-            path.display()
-        ));
-        return cfg;
-    }
-
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(e) => {
+    let content = match crate::plugins::read_trusted_file(&path) {
+        Some(content) => content,
+        None => {
             cfg.warnings.push(format!(
-                "zlom: UWAGA: nie mogę wczytać konfiguracji {}: {e} — ignoruję plik",
+                "zlom: UWAGA: pomijam konfigurację {}: właściciel inny niż Ty, \
+                 zapis dla grupy/innych, niezaufany katalog albo plik za duży \
+                 (chmod 600 {}; chmod 700 ~/.zlom)",
+                path.display(),
                 path.display()
             ));
             return cfg;
@@ -126,9 +130,10 @@ pub fn load(home: &str) -> Config {
             "alias" => load_alias_block(&mut cfg, block),
             "env" => load_env_block(&mut cfg, block),
             "plugins" => load_plugins_block(&mut cfg, block),
+            "sandbox" => load_sandbox_block(&mut cfg, block),
             other => cfg.warnings.push(format!(
                 "config.rdza: nieznany blok '{other}' (linia {}) — pomijam; \
-                 znane bloki: shell, alias, env, plugins",
+                 znane bloki: shell, alias, env, plugins, sandbox",
                 block.line
             )),
         }
@@ -200,12 +205,18 @@ fn load_shell_block(cfg: &mut Config, block: &Block) {
                 None => warn_wrong_type(cfg, "shell", key, assignment.line, "tekst", value),
             },
             "prompt" => match as_text(value) {
-                Some(prompt) => cfg.prompt = Some(prompt.to_string()),
+                Some(prompt) if prompt.len() <= 512 => {
+                    cfg.prompt = Some(prompt.to_string())
+                }
+                Some(_) => cfg.warnings.push(format!(
+                    "config.rdza: prompt (linia {}) dłuższy niż 512 znaków — pomijam",
+                    assignment.line
+                )),
                 None => warn_wrong_type(cfg, "shell", key, assignment.line, "tekst", value),
             },
             "history_size" => match value {
                 Value::Number(number) => match number.parse::<usize>() {
-                    Ok(size) if size > 0 => cfg.history_size = Some(size),
+                    Ok(size) if size > 0 && size <= 100_000 => cfg.history_size = Some(size),
                     _ => cfg.warnings.push(format!(
                         "config.rdza: history_size (linia {}) musi być dodatnią \
                          liczbą całkowitą, a jest '{number}' — pomijam",
@@ -267,6 +278,81 @@ fn load_plugins_block(cfg: &mut Config, block: &Block) {
     }
 }
 
+fn load_sandbox_block(cfg: &mut Config, block: &Block) {
+    warn_children(cfg, block);
+    for assignment in &block.assignments {
+        match assignment.key.as_str() {
+            "mode" => match as_text(&assignment.value) {
+                Some(mode) => {
+                    let mode = mode.trim().to_ascii_lowercase();
+                    if matches!(mode.as_str(), "full" | "limits" | "off") {
+                        cfg.sandbox_mode = Some(mode);
+                    } else {
+                        cfg.warnings.push(format!(
+                            "config.rdza: nieznany tryb sandbox '{mode}' (linia {}) — \
+                             pomijam; znane tryby: full, limits, off",
+                            assignment.line
+                        ));
+                    }
+                }
+                None => warn_wrong_type(
+                    cfg, "sandbox", "mode", assignment.line, "tekst", &assignment.value,
+                ),
+            },
+            "timeout" => match &assignment.value {
+                Value::Number(number) => match number.parse::<u64>() {
+                    Ok(secs) if secs <= crate::sandbox::MAX_TIMEOUT_SECS => {
+                        cfg.sandbox_timeout = Some(secs)
+                    }
+                    _ => cfg.warnings.push(format!(
+                        "config.rdza: sandbox.timeout (linia {}) musi być liczbą \
+                         0..={}, a jest '{number}' — pomijam",
+                        assignment.line,
+                        crate::sandbox::MAX_TIMEOUT_SECS
+                    )),
+                },
+                other => warn_wrong_type(
+                    cfg, "sandbox", "timeout", assignment.line, "liczba całkowita", other,
+                ),
+            },
+            "clean_env" => match assignment.value.as_bool() {
+                Some(clean) => cfg.sandbox_clean_env = Some(clean),
+                None => warn_wrong_type(
+                    cfg, "sandbox", "clean_env", assignment.line, "true/false",
+                    &assignment.value,
+                ),
+            },
+            other => cfg.warnings.push(format!(
+                "config.rdza: nieznany klucz '{other}' w bloku 'sandbox' \
+                 (linia {}) — pomijam; znane klucze: mode, timeout, clean_env",
+                assignment.line
+            )),
+        }
+    }
+}
+
+/// Zmienne, których blok `env` nie może ustawić: wstrzykiwałyby kod
+/// do procesów potomnych (LD_*/DYLD_*), wyłączały zabezpieczenia
+/// (ZLOM_UNSAFE, ZLOM_NO_PLUGINS — od tego jest blok plugins),
+/// przekierowywały audyt/HOME albo podmieniały kompilator.
+/// Ustaw je w środowisku procesu, jeśli naprawdę musisz.
+fn dangerous_env_name(name: &str) -> bool {
+    name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+        || name.starts_with("_RLD")
+        || matches!(
+            name,
+            "ZLOM_UNSAFE"
+                | "ZLOM_NO_PLUGINS"
+                | "ZLOM_SANDBOX_MODE"
+                | "ZLOM_SANDBOX_ACTIVE"
+                | "ZLOM_AUDIT"
+                | "ZLOM_NO_AUTOTRANSLATE"
+                | "HOME"
+                | "RUSTC"
+        )
+}
+
 /// Dopisuje parę albo nadpisuje istniejącą o tej samej nazwie
 /// (powtórzony wpis w pliku: ostatni wygrywa, kolejność pierwszego).
 fn upsert(list: &mut Vec<(String, String)>, name: &str, value: &str) {
@@ -280,8 +366,24 @@ fn upsert(list: &mut Vec<(String, String)>, name: &str, value: &str) {
 fn load_alias_block(cfg: &mut Config, block: &Block) {
     warn_children(cfg, block);
     for assignment in &block.assignments {
+        if assignment.key.is_empty()
+            || assignment.key.contains('/')
+            || assignment.key.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            cfg.warnings.push(format!(
+                "config.rdza: '{}' (linia {}) nie jest poprawną nazwą aliasu — pomijam",
+                assignment.key, assignment.line
+            ));
+            continue;
+        }
         match as_text(&assignment.value) {
-            Some(command) => upsert(&mut cfg.aliases, &assignment.key, command),
+            Some(command) if command.len() <= 4096 && cfg.aliases.len() < 256 => {
+                upsert(&mut cfg.aliases, &assignment.key, command)
+            }
+            Some(_) => cfg.warnings.push(format!(
+                "config.rdza: alias '{}' (linia {}) za długi albo za dużo aliasów — pomijam",
+                assignment.key, assignment.line
+            )),
             None => warn_wrong_type(
                 cfg,
                 "alias",
@@ -317,8 +419,31 @@ fn load_env_block(cfg: &mut Config, block: &Block) {
             ));
             continue;
         }
+        if dangerous_env_name(&assignment.key) {
+            cfg.warnings.push(format!(
+                "config.rdza: env '{}' (linia {}) jest zablokowane ze względów \
+                 bezpieczeństwa — pomijam (ustaw w środowisku procesu, jeśli musisz)",
+                assignment.key, assignment.line
+            ));
+            continue;
+        }
         match as_text(&assignment.value) {
-            Some(value) => upsert(&mut cfg.env, &assignment.key, value),
+            Some(value)
+                if assignment.key == "PATH"
+                    && crate::guard::path_has_unsafe_entry(value) =>
+            {
+                cfg.warnings.push(format!(
+                    "config.rdza: env PATH (linia {}) zawiera pusty/względny wpis — pomijam",
+                    assignment.line
+                ));
+            }
+            Some(value) if value.len() <= 4096 && cfg.env.len() < 256 => {
+                upsert(&mut cfg.env, &assignment.key, value)
+            }
+            Some(_) => cfg.warnings.push(format!(
+                "config.rdza: env '{}' (linia {}) za długie albo za dużo wpisów — pomijam",
+                assignment.key, assignment.line
+            )),
             None => warn_wrong_type(
                 cfg,
                 "env",
@@ -363,6 +488,9 @@ pub fn apply(shell: &mut crate::shell::Shell, cfg: &Config) {
     }
     if cfg.plugins_enabled == Some(false) {
         set_if_env_absent(shell, "ZLOM_NO_PLUGINS", "1", false);
+    }
+    if let Some(mode) = &cfg.sandbox_mode {
+        set_if_env_absent(shell, "ZLOM_SANDBOX_MODE", mode, false);
     }
     for (name, command) in &cfg.aliases {
         shell.aliases.insert(name.clone(), command.clone());
@@ -411,6 +539,16 @@ env {
 plugins {
     # Wtyczki ~/.zlom/plugins/*.zlom (false = ZLOM_NO_PLUGINS=1).
     enabled = true
+}
+
+sandbox {
+    # Domyślny tryb piaskownicy skryptów: full | limits | off.
+    # Bez tego bloku: `zlom skrypt` działa bez piaskownicy (off),
+    # a `zlom --sandbox skrypt` używa limits. CLI --sandbox=TRYB
+    # i ZLOM_SANDBOX_MODE mają pierwszeństwo przed tym plikiem.
+    # mode = \"limits\"
+    # timeout = 30
+    # clean_env = false
 }
 "
     .to_string()
@@ -465,6 +603,21 @@ pub fn describe(cfg: &Config) -> String {
         "Wtyczki (plugins.enabled): {}\n",
         describe_bool(cfg.plugins_enabled, "włączone")
     ));
+    out.push_str(&format!(
+        "Piaskownica (sandbox.mode): {}\n",
+        cfg.sandbox_mode.as_deref().unwrap_or(
+            "nie ustawiony (skrypt: off, --sandbox: limits)"
+        )
+    ));
+    if let Some(timeout) = cfg.sandbox_timeout {
+        out.push_str(&format!("Piaskownica timeout (sandbox.timeout): {timeout} s\n"));
+    }
+    if let Some(clean) = cfg.sandbox_clean_env {
+        out.push_str(&format!(
+            "Piaskownica clean_env (sandbox.clean_env): {}\n",
+            if clean { "włączone" } else { "wyłączone" }
+        ));
+    }
 
     if cfg.aliases.is_empty() {
         out.push_str("Aliasy: brak\n");
@@ -504,6 +657,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zlom-config-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".zlom")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [&dir, &dir.join(".zlom")] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
         dir
     }
 
@@ -747,6 +907,30 @@ plugins {
         for name in names {
             std::env::remove_var(name);
         }
+    }
+
+
+    #[test]
+    fn sandbox_block_and_dangerous_env() {
+        let home = temp_home("sandbox");
+        write_config(
+            &home,
+            "sandbox {\n    mode = \"full\"\n    timeout = 5\n    clean_env = true\n}\n\
+             env {\n    LD_PRELOAD = \"/tmp/zlo.so\"\n    ZLOM_UNSAFE = \"1\"\n\
+             PATH = \".:/usr/bin\"\n    EDITOR = \"vim\"\n}\n",
+        );
+        let cfg = load(home.to_str().unwrap());
+        assert_eq!(cfg.sandbox_mode.as_deref(), Some("full"));
+        assert_eq!(cfg.sandbox_timeout, Some(5));
+        assert_eq!(cfg.sandbox_clean_env, Some(true));
+        assert_eq!(cfg.env, vec![("EDITOR".to_string(), "vim".to_string())]);
+        assert_eq!(cfg.warnings.len(), 3, "{:?}", cfg.warnings);
+        // Zły tryb = ostrzeżenie i brak ustawienia (nie cichy fallback).
+        write_config(&home, "sandbox {\n    mode = \"mocny\"\n}\n");
+        let cfg = load(home.to_str().unwrap());
+        assert_eq!(cfg.sandbox_mode, None);
+        assert_eq!(cfg.warnings.len(), 1, "{:?}", cfg.warnings);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -160,6 +160,10 @@ pub struct Shell {
     pub pipeline_background: bool,
     /// Głębokość dynamicznego rozwijania aliasu (ochrona przed cyklem).
     pub alias_depth: usize,
+    /// Zagnieżdżenie `source` (cykl a->b->a nie może zabić stosu).
+    pub source_depth: usize,
+    /// Zagnieżdżenie podstawiania komend `$(...)`.
+    pub cmdsub_depth: usize,
     next_job_id: usize,
 }
 
@@ -206,6 +210,8 @@ impl Shell {
             pipeline_depth: 0,
             pipeline_background: false,
             alias_depth: 0,
+            source_depth: 0,
+            cmdsub_depth: 0,
             next_job_id: 1,
         };
         // Środowisko procesu staje się wyeksportowanymi zmiennymi powłoki.

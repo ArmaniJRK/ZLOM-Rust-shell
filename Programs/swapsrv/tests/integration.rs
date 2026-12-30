@@ -144,3 +144,122 @@ fn upload_disabled_without_consent() {
     assert_eq!(r.status, 403);
     let _ = fs::remove_dir_all(root);
 }
+
+fn raw(server: &str, req: &[u8]) -> String {
+    use std::io::{Read, Write};
+    let addr = server.strip_prefix("http://").unwrap();
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    s.write_all(req).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+#[test]
+fn audit_traversal_encoded_and_reserved() {
+    let root = temp_root("trav");
+    let server = start(Config { root: root.clone(), token: Some("sekret-dlugi-token-123".into()), upload: true, ..Config::default() });
+    for path in ["/module/%2e%2e/1.0.0/x.txt", "/module/..%2fetc/1.0.0/x.txt", "/module/.hidden/1.0.0/x.txt", "/module/ok/1.0.0/module.rdza"] {
+        let r = request_ext(&server, "PUT", path, Some("sekret-dlugi-token-123"), b"d", &[("X-Sha256", sha256::sha256_hex(b"d"))]).unwrap();
+        assert!(r.status == 400 || r.status == 404, "{path} -> {}", r.status);
+    }
+    // list requires token when configured
+    assert_eq!(request(&server, "GET", "/", None, &[]).unwrap().status, 401);
+    // missing checksum header rejected
+    let r = request(&server, "PUT", "/module/ok/1.0.0/ok.txt", Some("sekret-dlugi-token-123"), b"d").unwrap();
+    assert_eq!(r.status, 400);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn audit_malformed_protocol() {
+    let root = temp_root("malformed");
+    let server = start(Config { root: root.clone(), ..Config::default() });
+    assert!(raw(&server, b"GARBAGE\r\n\r\n").contains("400"));
+    assert!(raw(&server, b"GET / HTTP/9.9\r\n\r\n").contains("400"));
+    assert!(raw(&server, b"DELETE / HTTP/1.1\r\n\r\n").contains("400"));
+    assert!(raw(&server, b"PUT /module/a/1/a.txt HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc").contains("400"));
+    assert!(raw(&server, b"PUT /module/a/1/a.txt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").contains("400"));
+    assert!(raw(&server, b"PUT /module/a/1/a.txt HTTP/1.1\r\nContent-Length: 999999999\r\n\r\nx").contains("400"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn audit_signature_hmac_verified() {
+    let root = temp_root("sig");
+    let server = start(Config { root: root.clone(), token: Some("sekret-dlugi-token-123".into()), upload: true,
+        signing_key: Some("klucz-podpisu".into()), require_signature: true, ..Config::default() });
+    let data = b"podpisany modul";
+    // no signature -> 403
+    let r = request_ext(&server, "PUT", "/module/sig/1.0.0/sig.txt", Some("sekret-dlugi-token-123"), data,
+        &[("X-Sha256", sha256::sha256_hex(data))]).unwrap();
+    assert_eq!(r.status, 403);
+    // bad signature -> 403
+    let r = request_ext(&server, "PUT", "/module/sig/1.0.0/sig.txt", Some("sekret-dlugi-token-123"), data,
+        &[("X-Sha256", sha256::sha256_hex(data)), ("X-Signature", "hmac-sha256:00".into())]).unwrap();
+    assert_eq!(r.status, 403);
+    // good HMAC -> 201
+    let sig = format!("hmac-sha256:{}", swapsrv::hmac_sha256_hex("klucz-podpisu", data));
+    let r = request_ext(&server, "PUT", "/module/sig/1.0.0/sig.txt", Some("sekret-dlugi-token-123"), data,
+        &[("X-Sha256", sha256::sha256_hex(data)), ("X-Signature", sig)]).unwrap();
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_symlink_escape_refused() {
+    let root = temp_root("symlink");
+    let outside = std::env::temp_dir().join(format!("swapsrv-outside-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&outside);
+    fs::create_dir_all(outside.join("1.0.0")).unwrap();
+    fs::write(outside.join("1.0.0/secret.txt"), b"tajne").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("evil")).unwrap();
+    let server = start(Config { root: root.clone(), ..Config::default() });
+    let r = request(&server, "GET", "/module/evil/1.0.0", None, &[]).unwrap();
+    assert_ne!(r.status, 200);
+    assert!(!String::from_utf8_lossy(&r.body).contains("tajne"));
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(outside);
+}
+
+#[test]
+fn nikto_audit_own_server() {
+    let root = temp_root("nikto");
+    let server = start(Config {
+        root: root.clone(),
+        token: Some("sekret-testowy-123".into()),
+        upload: true,
+        ..Config::default()
+    });
+    let findings = swapsrv::audit::nikto_audit(&server, Some("sekret-testowy-123")).unwrap();
+    assert!(!findings.iter().any(|x| x.level == swapsrv::audit::Level::Fail),
+        "{findings:?}");
+    assert!(findings.iter().any(|x| x.check == "upload bez tokenu"
+        && x.level == swapsrv::audit::Level::Ok));
+    assert!(swapsrv::audit::check_target("http://example.com", false).is_err());
+}
+
+#[test]
+fn burp_proxy_forwards_and_redacts() {
+    let root = temp_root("burp");
+    let upstream = start(Config { root: root.clone(), ..Config::default() });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let log = root.join("burp.log");
+    let (up, lg) = (upstream.clone(), log.clone());
+    std::thread::spawn(move || {
+        let _ = swapsrv::audit::burp_proxy(&addr.to_string(), &up, Some(lg));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let proxy = format!("http://{addr}");
+    let r = request(&proxy, "GET", "/", Some("sekret-burp"), &[]).unwrap();
+    assert_eq!(r.status, 200);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.contains("GET / -> 200"), "{text}");
+    assert!(!text.contains("sekret-burp"), "token wyciekł do logu: {text}");
+    assert!(text.contains("[REDACTED]"));
+}

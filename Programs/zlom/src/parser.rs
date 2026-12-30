@@ -244,7 +244,11 @@ pub fn is_complete(input: &str) -> bool {
 }
 
 pub fn parse(tokens: Vec<Token>) -> Result<CommandList, ParseError> {
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let list = parser.parse_list(&[])?;
     parser.skip_separators();
     if let Some(token) = parser.peek() {
@@ -256,6 +260,9 @@ pub fn parse(tokens: Vec<Token>) -> Result<CommandList, ParseError> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Zagnieżdżenie konstrukcji — limit chroni stos przed
+    /// złośliwym `((((...` (panic/DoS zamiast błędu składni).
+    depth: usize,
 }
 
 impl Parser {
@@ -445,6 +452,18 @@ impl Parser {
     }
 
     fn parse_command(&mut self) -> Result<CommandNode, ParseError> {
+        if self.depth >= 128 {
+            return Err(syntax(
+                "za głębokie zagnieżdżenie konstrukcji (limit 128)".to_string(),
+            ));
+        }
+        self.depth += 1;
+        let result = self.parse_command_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_command_inner(&mut self) -> Result<CommandNode, ParseError> {
         match self.peek().cloned() {
             None => Err(incomplete("brak komendy")),
             Some(Token::ArithCmd(expr)) => {

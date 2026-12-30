@@ -10,7 +10,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use translations::Language;
 
@@ -132,6 +131,15 @@ pub fn translate_and_build(
     from: Language,
     bin_name: &str,
 ) -> Result<PathBuf, String> {
+    let stem = bin_name.strip_suffix(".exe").unwrap_or(bin_name);
+    if stem.is_empty()
+        || stem.len() > 64
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("invalid binary name: {bin_name}"));
+    }
     let source = fs::read_to_string(entrypoint)
         .map_err(|e| format!("cannot read {}: {e}", entrypoint.display()))?;
     eprintln!(
@@ -153,13 +161,28 @@ pub fn translate_and_build(
     if let Some(parent) = binary.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let status = Command::new("rustc")
-        .args(["--edition=2021", "-O"])
-        .arg(&rs_path)
-        .arg("-o")
-        .arg(&binary)
-        .status()
-        .map_err(|e| format!("cannot start rustc (needed for auto-translation): {e}"))?;
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let spec = crate::sandbox::SandboxSpec::new(
+        mode,
+        package_dir,
+        Some(std::time::Duration::from_secs(300)),
+    );
+    let rustc_args: Vec<String> = vec![
+        "--edition=2021".into(),
+        "-O".into(),
+        rs_path.to_string_lossy().into_owned(),
+        "-o".into(),
+        binary.to_string_lossy().into_owned(),
+    ];
+    let status = crate::sandbox::run(
+        &spec,
+        Path::new("rustc"),
+        &rustc_args,
+        package_dir,
+        &[],
+        "rustc (auto-translation)",
+    )
+    .map_err(|e| format!("cannot start rustc (needed for auto-translation): {e}"))?;
     if !status.success() {
         let _ = fs::remove_file(&binary);
         return Err(format!(

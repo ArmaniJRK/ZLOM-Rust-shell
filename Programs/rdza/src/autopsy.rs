@@ -155,6 +155,12 @@ pub struct Report {
 }
 
 pub fn analyze_file(path: &Path) -> Result<Report, String> {
+    if fs::metadata(path).map(|meta| meta.len() > 512 * 1024 * 1024).unwrap_or(false) {
+        return Err(format!(
+            "autopsy: {} exceeds the 512 MiB analysis limit",
+            path.display()
+        ));
+    }
     let data = fs::read(path).map_err(|e| format!("autopsy: cannot read {}: {e}", path.display()))?;
     let meta = fs::metadata(path).ok();
     let (strings, sample) = strings_sample(&data, 6, 10);
@@ -193,12 +199,27 @@ pub fn print_report(r: &Report) {
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() { walk(&p, out); } else { out.push(p); }
+    fn inner(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        if depth > 32 || out.len() >= 100_000 {
+            return;
+        }
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                // Bez podążania za symlinkami: cykl linków zapętlał
+                // rekurencję, a link na zewnątrz wyciągał analizę poza katalog.
+                if p.is_symlink() {
+                    continue;
+                }
+                if p.is_dir() {
+                    inner(&p, out, depth + 1);
+                } else if p.is_file() {
+                    out.push(p);
+                }
+            }
         }
     }
+    inner(dir, out, 0)
 }
 
 pub fn autopsy_command(args: &[String]) -> Result<(), String> {

@@ -123,6 +123,10 @@ fn parse_descriptor(source: &str) -> Result<Descriptor, String> {
     })
 }
 
+fn read_descriptor(root: &Path) -> Result<Descriptor, String> {
+    read_descriptor_named(root, DESCRIPTOR_NAMES)
+}
+
 fn read_descriptor_named(root: &Path, names: &[&str]) -> Result<Descriptor, String> {
     let path = descriptor_path_named(root, names).ok_or_else(|| {
         format!("missing descriptor ({})", names.join(", "))
@@ -206,6 +210,21 @@ fn validate_step_program(root: &Path, step: &Step) -> Result<(), String> {
     Ok(())
 }
 
+/// Nazwa biblioteki idzie jako argument pkg-config; wiodące '-'
+/// byłoby wstrzyknięciem opcji (np. --define-variable).
+fn validate_library_name(library: &str) -> Result<(), String> {
+    if library.is_empty()
+        || library.len() > 128
+        || library.starts_with('-')
+        || !library
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+    {
+        return Err(format!("invalid native library name: {library}"));
+    }
+    Ok(())
+}
+
 fn pkg_config_program(root: &Path) -> Option<&'static str> {
     if command_available("pkg-config", root) {
         Some("pkg-config")
@@ -247,8 +266,9 @@ fn check_dependencies(
             "COLA needs pkg-config or pkgconf to check native libraries; install one first",
         )?;
         for library in &dependencies.libraries {
+            validate_library_name(library)?;
             let status = Command::new(pkg_config)
-                .args(["--exists", library])
+                .args(["--exists", "--", library])
                 .status()
                 .map_err(|e| format!("cannot run {pkg_config}: {e}"))?;
             if !status.success() {
@@ -272,12 +292,27 @@ fn library_environment(
     let pkg_config = pkg_config_program(root)
         .ok_or("COLA needs pkg-config or pkgconf to export native library flags")?;
 
+    for library in &dependencies.libraries {
+        validate_library_name(library)?;
+    }
     let output_for = |flag: &str| -> Result<String, String> {
-        let output = Command::new(pkg_config)
-            .arg(flag)
-            .args(&dependencies.libraries)
-            .output()
-            .map_err(|e| format!("cannot run {pkg_config}: {e}"))?;
+        let mut args: Vec<String> = vec![flag.to_string(), "--".to_string()];
+        args.extend(dependencies.libraries.iter().cloned());
+        let spec = crate::sandbox::SandboxSpec::new(
+            crate::sandbox::SandboxMode::Limits,
+            root,
+            Some(std::time::Duration::from_secs(30)),
+        );
+        let output = crate::sandbox::run_output(
+            &spec,
+            Path::new(pkg_config),
+            &args,
+            root,
+            &[],
+            pkg_config,
+            1024 * 1024,
+        )
+        .map_err(|e| format!("cannot run {pkg_config}: {e}"))?;
         if !output.status.success() {
             return Err(format!(
                 "{pkg_config} {flag} failed for declared native libraries"
@@ -322,21 +357,36 @@ fn execute_plan(
     if plan.steps.is_empty() {
         return Err(format!("COLA {label} plan has no steps"));
     }
+    let mode = crate::sandbox::resolve_mode(None)?;
     for (index, step) in plan.steps.iter().enumerate() {
         let cwd = step_cwd(root, step)?;
-        let mut command = Command::new(&step.program);
-        command
-            .args(&step.args)
-            .current_dir(cwd)
-            .envs(dependency_env)
-            .envs(&step.env);
+        let mut args = step.args.clone();
         if index + 1 == plan.steps.len() {
-            command.args(extra);
+            args.extend_from_slice(extra);
         }
-        eprintln!("[COLA:{label}] {} {}", step.program, step.args.join(" "));
-        let status = command
-            .status()
-            .map_err(|e| format!("cannot start COLA step '{}': {e}", step.program))?;
+        eprintln!(
+            "[COLA:{label}] {} {}",
+            step.program,
+            crate::sandbox::redact_args(&args).join(" ")
+        );
+        let mut extra_env: Vec<(String, String)> = dependency_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        extra_env.extend(step.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let spec = crate::sandbox::SandboxSpec::new(
+            mode,
+            root,
+            Some(std::time::Duration::from_secs(3600)),
+        );
+        let status = crate::sandbox::run(
+            &spec,
+            Path::new(&step.program),
+            &args,
+            &cwd,
+            &extra_env,
+            &format!("COLA step '{}'", step.program),
+        )?;
         if !status.success() {
             return Err(format!(
                 "COLA step '{}' failed with {status}",

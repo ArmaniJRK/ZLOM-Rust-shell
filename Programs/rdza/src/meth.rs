@@ -106,6 +106,9 @@ pub fn meth_command(args: &[String]) -> Result<(), String> {
     let json = args.iter().any(|a| a == "--json");
     let target = args.get(1).ok_or(usage)?;
     let path = Path::new(target);
+    if fs::metadata(path).map(|meta| meta.len() > 512 * 1024 * 1024).unwrap_or(false) {
+        return Err(format!("meth: {target} exceeds the 512 MiB analysis limit"));
+    }
     let data = fs::read(path).map_err(|e| format!("meth: cannot read {}: {e}", path.display()))?;
     let kind = detect_type(&data);
     let sections = if data.starts_with(b"\x7fELF") { elf_sections(&data) }

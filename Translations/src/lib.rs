@@ -27,6 +27,19 @@ pub use ir::{Expr, Function, Item, Part, Program, Stmt, Type};
 
 use std::fmt;
 
+/// Maksymalny rozmiar kodu źródłowego (bajty). Chroni przed DoS
+/// pamięcią przy tłumaczeniu niezaufanego/huge wejścia.
+pub const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+/// Maksymalna liczba tokenów z jednego źródła.
+pub const MAX_TOKENS: usize = 200_000;
+/// Maksymalna głębokość zagnieżdżenia wyrażeń/instrukcji.
+/// Chroni rekurencyjny parser, emitter i Drop IR przed stack overflow
+/// (48, nie więcej: ramki debug parsera są duże, a wątek testowy/
+/// osadzony może mieć tylko 2 MiB stosu).
+pub const MAX_DEPTH: usize = 48;
+/// Maksymalny rozmiar wygenerowanego kodu (bajty).
+pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Rust,
@@ -102,23 +115,33 @@ impl fmt::Display for Language {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error {
     pub line: Option<usize>,
+    pub col: Option<usize>,
+    /// Nazwa konstrukcji, której dotyczy błąd (np. "class", "method '.foo()'").
+    pub construct: Option<String>,
     pub message: String,
 }
 
 impl Error {
     pub fn at(line: usize, message: &str) -> Self {
-        Error { line: Some(line), message: message.to_string() }
+        Error { line: Some(line), col: None, construct: None, message: message.to_string() }
+    }
+    pub fn at_col(line: usize, col: usize, message: &str) -> Self {
+        Error { line: Some(line), col: Some(col), construct: None, message: message.to_string() }
+    }
+    pub fn construct(line: usize, col: usize, construct: &str, message: &str) -> Self {
+        Error { line: Some(line), col: Some(col), construct: Some(construct.to_string()), message: message.to_string() }
     }
     pub fn msg(message: &str) -> Self {
-        Error { line: None, message: message.to_string() }
+        Error { line: None, col: None, construct: None, message: message.to_string() }
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.line {
-            Some(line) => write!(f, "line {line}: {}", self.message),
-            None => f.write_str(&self.message),
+        match (self.line, self.col) {
+            (Some(line), Some(col)) => write!(f, "line {line}:{col}: {}", self.message),
+            (Some(line), None) => write!(f, "line {line}: {}", self.message),
+            _ => f.write_str(&self.message),
         }
     }
 }
@@ -127,6 +150,12 @@ impl std::error::Error for Error {}
 
 /// Parsuje kod źródłowy do wspólnej reprezentacji pośredniej.
 pub fn parse(source: &str, from: Language) -> Result<Program, Error> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(Error::msg(&format!(
+            "source too large: {} bytes (limit {MAX_SOURCE_BYTES})",
+            source.len()
+        )));
+    }
     match from {
         Language::Python => python::parse(source),
         Language::Ruby => ruby::parse(source),

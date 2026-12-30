@@ -22,6 +22,22 @@ Transport: builtin `tor on|off|status` ustawia proxy SOCKS5
 komendom potomnym. Builtiny `rdza`, `cola` i `swapsrv` znajdują
 bundlowane programy z `Programs/`.
 
+Inteligentne podpowiedzi: Tab dopełnia komendy, argumenty,
+subkomendy i flagi znanych narzędzi (git, cargo, rdza, cola,
+swapsrv, builtiny), pakiety RDZA i słowa z historii; duch
+podpowiedzi bierze historię, a gdy jej brak, jedynego kandydata
+z tabel. Literówka komendy dostaje propozycję poprawki
+(„czy chodziło o `git`?”). Wyłączenie: `ZLOM_NO_SUGGEST=1`
+albo `suggest = false` w configu.
+
+Multiplekser: `zlom mux new <nazwa> [katalog]`, `mux attach`,
+`mux list`, `mux kill` — sesje projektów z panelami na PTY,
+daemon i socket w `~/.zlom/mux/`, detach/reattach bez utraty
+procesów. W sesji prefix Ctrl-B: % podział pionowy, " poziomy,
+o następny panel, c nowy, x zamknij, d detach. Limity wobec
+tmux: minimalny emulator terminala (bez kolorów SGR i ekranu
+alternatywnego), jeden klient na sesję, brak okien i scrollbacku.
+
 Budowanie i testy:
 
     cargo test
@@ -30,3 +46,16 @@ Budowanie i testy:
 
 Szczegóły i limity: root README repozytorium. English:
 [README.en.md](README.en.md).
+
+Bezpieczeństwo: piaskownica skryptów ma trzy tryby do wyboru
+użytkownika — `zlom --sandbox=full|limits|off skrypt` (domyślny
+też w configu: `sandbox { mode = "limits" }`, pierwszeństwo
+CLI > `ZLOM_SANDBOX_MODE` > config). `full` = namespaces
+(user/mount/pid/net) + chroot + seccomp, tylko Linux
+x86_64/aarch64, widoczny tylko plik skryptu, brak sieci;
+niedostępne `full` (np. Termux/Android) to jasny błąd i skrypt
+nie startuje — nigdy ciche obniżenie do `limits`. `limits` =
+timeout, limity zasobów i opcjonalny czysty env, bez izolacji
+plików/sieci. `off` = jawny brak piaskownicy. Strażnik
+destrukcyjnych komend jest pasem bezpieczeństwa, nie sandboxem.
+Szczegóły: [docs/audit.md](docs/audit.md).

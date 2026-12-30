@@ -37,6 +37,14 @@ impl Theme {
 }
 
 /// Skraca katalog domowy do `~` (jak dotychczasowy prompt).
+/// Nazwa katalogu/gałęzi z ESC nie może wstrzykiwać sekwencji
+/// terminala do promptu.
+pub fn sanitize_prompt_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 pub fn shorten_home(cwd: &str, home: Option<&str>) -> String {
     match home {
         Some(home) if cwd == home => "~".to_string(),
@@ -171,7 +179,7 @@ fn current_cwd() -> PathBuf {
 /// Lewy prompt REPL-a (motyw + cwd + status z powłoki).
 pub fn left_prompt(shell: &Shell) -> String {
     let cwd = current_cwd().to_string_lossy().to_string();
-    let shown = shorten_home(&cwd, shell.get_var("HOME"));
+    let shown = sanitize_prompt_text(&shorten_home(&cwd, shell.get_var("HOME")));
     // PS1 z config.rdza (shell.prompt) albo ustawione ręcznie:
     // \w = katalog (~), \W = ostatni składnik, \$ = $, \\ = \.
     if let Some(ps1) = shell.get_var("PS1") {
@@ -198,7 +206,7 @@ pub fn right_prompt(shell: &Shell) -> Option<String> {
     format_rprompt(
         Theme::from_shell(shell),
         &hhmm,
-        branch.as_deref(),
+        branch.as_deref().map(sanitize_prompt_text).as_deref(),
         disabled,
     )
 }

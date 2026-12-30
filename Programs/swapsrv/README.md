@@ -82,3 +82,21 @@ Podzbiór HTTP/1.1 bez TLS i bez keep-alive, jeden artefakt na wersję,
 podpis to pole metadata (weryfikacja Ed25519 po stronie RDZA keyring),
 brak limitów szybkości. Testy: `cargo test` (lista/info/pobranie,
 auth, publikacja dwukierunkowa, 409/--force, checksum, audit).
+
+## Bezpieczeństwo
+Zobacz docs/audit.md. Token wymagany poza localhost, upload tylko z tokenem i zgodą, podpis HMAC-SHA256 przy signing_key, transport HTTP tylko localhost/Tor/TLS proxy.
+
+## Audyt własnego serwera: nikto i burp
+
+Tylko własny serwer. Domyślnie localhost; cel spoza localhost wymaga
+`--i-own-this-server` i `audit { own_server = true }` w
+`~/.swapsrv/config.rdza`.
+
+    swapsrv nikto [URL] [--i-own-this-server]
+    swapsrv burp [--bind 127.0.0.1:8080] [--server ADRES] [--log PLIK]
+
+`nikto` sprawdza nagłówki bezpieczeństwa, metody HTTP, ujawnianie
+wersji, niebezpieczne ścieżki i traversal, upload bez tokenu oraz TLS,
+z rekomendacjami; kod wyjścia 2 przy FAIL. `burp` to proxy-audyt
+własnego ruchu: przekazuje zapytania do SWAPSRV/rejestru, loguje
+metodę, ścieżkę, status i czas, tokeny redaguje.

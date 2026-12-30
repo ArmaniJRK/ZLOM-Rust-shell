@@ -1205,6 +1205,13 @@ fn interpret_escapes(value: &str) -> String {
 /// Rozwija `{a,b,c}`, `{1..10}`, `{a..z}` w niecytowanych literałach słowa.
 /// Zwraca warianty słowa (co najmniej jeden — samo słowo, gdy brak nawiasów).
 fn brace_expand(word: &Word) -> Vec<Word> {
+    brace_expand_depth(word, 0)
+}
+
+fn brace_expand_depth(word: &Word, depth: usize) -> Vec<Word> {
+    if depth >= 32 {
+        return vec![word.clone()];
+    }
     // Znajdź pierwszy niecytowany literał z poprawną grupą {...}.
     for (part_idx, part) in word.parts.iter().enumerate() {
         if let Part::Lit { text, quoted: false } = part {
@@ -1220,7 +1227,7 @@ fn brace_expand(word: &Word) -> Vec<Word> {
                         text: new_text,
                         quoted: false,
                     };
-                    variants.extend(brace_expand(&new_word));
+                    variants.extend(brace_expand_depth(&new_word, depth + 1));
                     if variants.len() > 1000 {
                         return variants;
                     }
@@ -1308,7 +1315,8 @@ fn parse_brace_range(inner: &str) -> Option<Vec<String>> {
         return None;
     }
     let step: i64 = if parts.len() == 3 {
-        parts[2].parse::<i64>().ok()?.abs().max(1)
+        // unsigned_abs: abs() na i64::MIN panikuje w debug.
+        (parts[2].parse::<i64>().ok()?.unsigned_abs().min(i64::MAX as u64) as i64).max(1)
     } else {
         1
     };
@@ -1329,14 +1337,14 @@ fn parse_brace_range(inner: &str) -> Option<Vec<String>> {
                 break;
             }
             if from <= to {
-                value += step;
-                if value > to {
-                    break;
+                match value.checked_add(step) {
+                    Some(next) if next <= to => value = next,
+                    _ => break,
                 }
             } else {
-                value -= step;
-                if value < to {
-                    break;
+                match value.checked_sub(step) {
+                    Some(next) if next >= to => value = next,
+                    _ => break,
                 }
             }
         }
@@ -1434,6 +1442,9 @@ fn glob_walk(
     dirs_only: bool,
     out: &mut Vec<String>,
 ) {
+    if out.len() >= MAX_GLOB_RESULTS {
+        return;
+    }
     if components.is_empty() {
         if std::fs::symlink_metadata(path).is_ok()
             && (!dirs_only || path.is_dir())
@@ -1451,11 +1462,11 @@ fn glob_walk(
         glob_walk(display.clone(), path, rest, dirs_only, out);
         if rest.is_empty() {
             // Końcowe **: wszystko rekurencyjnie pod bieżącym katalogiem.
-            collect_recursive(&display, path, dirs_only, out);
+            collect_recursive(&display, path, dirs_only, out, 0);
         } else {
             // Jeden i więcej katalogów w głąb.
             let mut subdirs = Vec::new();
-            collect_subdirs(&display, path, &mut subdirs);
+            collect_subdirs(&display, path, &mut subdirs, 0);
             for (sub_display, sub_path) in subdirs {
                 glob_walk(Some(sub_display), &sub_path, rest, dirs_only, out);
             }
@@ -1498,12 +1509,18 @@ fn glob_walk(
 
 /// Wszystkie wpisy (pliki i katalogi) rekurencyjnie, bez ukrytych,
 /// bez podążania za symlinkami do katalogów.
+const MAX_GLOB_RESULTS: usize = 10_000;
+
 fn collect_recursive(
     display: &Option<String>,
     path: &std::path::Path,
     dirs_only: bool,
     out: &mut Vec<String>,
+    depth: usize,
 ) {
+    if depth >= 64 || out.len() >= MAX_GLOB_RESULTS {
+        return;
+    }
     let mut entries: Vec<(String, std::path::PathBuf, bool, bool)> = Vec::new();
     if let Ok(read) = std::fs::read_dir(path) {
         for entry in read.flatten() {
@@ -1523,7 +1540,7 @@ fn collect_recursive(
             out.push(child_display.clone());
         }
         if is_dir && !is_symlink {
-            collect_recursive(&Some(child_display), &child_path, dirs_only, out);
+            collect_recursive(&Some(child_display), &child_path, dirs_only, out, depth + 1);
         }
     }
 }
@@ -1532,7 +1549,11 @@ fn collect_subdirs(
     display: &Option<String>,
     path: &std::path::Path,
     out: &mut Vec<(String, std::path::PathBuf)>,
+    depth: usize,
 ) {
+    if depth >= 64 || out.len() >= MAX_GLOB_RESULTS {
+        return;
+    }
     let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
     if let Ok(read) = std::fs::read_dir(path) {
         for entry in read.flatten() {
@@ -1551,7 +1572,7 @@ fn collect_subdirs(
     for (name, child_path) in entries {
         let child_display = join_display(display, &name);
         out.push((child_display.clone(), child_path.clone()));
-        collect_subdirs(&Some(child_display), &child_path, out);
+        collect_subdirs(&Some(child_display), &child_path, out, depth + 1);
     }
 }
 
@@ -1562,10 +1583,13 @@ fn collect_subdirs(
 pub fn pattern_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    match_here(&p, 0, &t, 0)
+    match_here(&p, 0, &t, 0, 0)
 }
 
-fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize) -> bool {
+fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize, depth: usize) -> bool {
+    if depth >= 64 {
+        return false;
+    }
     while pi < p.len() {
         // extglob: ?(...) *(...) +(...) @(...) !(...) z alternatywami |.
         // Działa w globie, case i [[ == ]] (wszystkie idą przez ten
@@ -1574,7 +1598,7 @@ fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize) -> bool {
             && p.get(pi + 1) == Some(&'(')
         {
             if let Some((alternatives, next_pi)) = parse_extglob(p, pi) {
-                return match_extglob(p[pi], &alternatives, p, next_pi, t, ti);
+                return match_extglob(p[pi], &alternatives, p, next_pi, t, ti, depth);
             }
             // Brak zamykającego ): znak jest literalny (jak w bashu
             // dla niekompletnego extgloba wzorzec po prostu nie pasuje
@@ -1589,7 +1613,7 @@ fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize) -> bool {
                     return true;
                 }
                 for skip in ti..=t.len() {
-                    if match_here(p, pi, t, skip) {
+                    if match_here(p, pi, t, skip, depth + 1) {
                         return true;
                     }
                 }
@@ -1707,12 +1731,13 @@ fn parse_extglob(p: &[char], pi: usize) -> Option<(Vec<Vec<char>>, usize)> {
 }
 
 /// Czy któraś alternatywa extgloba pasuje w całości do t[ti..end].
-fn extglob_alt_matches(alternatives: &[Vec<char>], t: &[char], ti: usize, end: usize) -> bool {
+fn extglob_alt_matches(alternatives: &[Vec<char>], t: &[char], ti: usize, end: usize, depth: usize) -> bool {
     alternatives
         .iter()
-        .any(|alt| match_here(alt, 0, &t[ti..end], 0))
+        .any(|alt| match_here(alt, 0, &t[ti..end], 0, depth + 1))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_extglob(
     op: char,
     alternatives: &[Vec<char>],
@@ -1720,18 +1745,22 @@ fn match_extglob(
     rest_pi: usize,
     t: &[char],
     ti: usize,
+    depth: usize,
 ) -> bool {
+    if depth >= 64 {
+        return false;
+    }
     match op {
-        '@' => match_extglob_repeat(alternatives, 1, Some(1), p, rest_pi, t, ti, 0),
-        '?' => match_extglob_repeat(alternatives, 0, Some(1), p, rest_pi, t, ti, 0),
-        '*' => match_extglob_repeat(alternatives, 0, None, p, rest_pi, t, ti, 0),
-        '+' => match_extglob_repeat(alternatives, 1, None, p, rest_pi, t, ti, 0),
+        '@' => match_extglob_repeat(alternatives, 1, Some(1), p, rest_pi, t, ti, 0, depth),
+        '?' => match_extglob_repeat(alternatives, 0, Some(1), p, rest_pi, t, ti, 0, depth),
+        '*' => match_extglob_repeat(alternatives, 0, None, p, rest_pi, t, ti, 0, depth),
+        '+' => match_extglob_repeat(alternatives, 1, None, p, rest_pi, t, ti, 0, depth),
         '!' => {
             // !(wzorce): dowolny fragment, który NIE pasuje w całości
             // do żadnej alternatywy; reszta wzorca musi pasować dalej.
             for end in ti..=t.len() {
-                if !extglob_alt_matches(alternatives, t, ti, end)
-                    && match_here(p, rest_pi, t, end)
+                if !extglob_alt_matches(alternatives, t, ti, end, depth)
+                    && match_here(p, rest_pi, t, end, depth + 1)
                 {
                     return true;
                 }
@@ -1752,7 +1781,11 @@ fn match_extglob_repeat(
     t: &[char],
     ti: usize,
     count: usize,
+    depth: usize,
 ) -> bool {
+    if depth >= 64 {
+        return false;
+    }
     // Najpierw próbuj kolejnego powtórzenia (dłuższe dopasowania),
     // potem resztę wzorca — kolejność nie wpływa na wynik bool,
     // bo sprawdzamy wszystkie podziały (backtracking).
@@ -1764,11 +1797,11 @@ fn match_extglob_repeat(
                 // alternatywą.
                 continue;
             }
-            if extglob_alt_matches(alternatives, t, ti, end) {
+            if extglob_alt_matches(alternatives, t, ti, end, depth) {
                 if end == ti {
                     // Pusta alternatywa: liczy się jako jedno
                     // powtórzenie, dalej tylko reszta wzorca.
-                    if count + 1 >= min && match_here(p, rest_pi, t, ti) {
+                    if count + 1 >= min && match_here(p, rest_pi, t, ti, depth + 1) {
                         return true;
                     }
                     continue;
@@ -1782,13 +1815,14 @@ fn match_extglob_repeat(
                     t,
                     end,
                     count + 1,
+                    depth + 1,
                 ) {
                     return true;
                 }
             }
         }
     }
-    count >= min && match_here(p, rest_pi, t, ti)
+    count >= min && match_here(p, rest_pi, t, ti, depth + 1)
 }
 
 

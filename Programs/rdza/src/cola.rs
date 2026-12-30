@@ -241,18 +241,53 @@ fn find_tool(env_key: &str, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Komendy cargo, które nie są buildem: sandbox builda ich nie
+/// obejmuje (run = uruchomienie aplikacji, login/publish = token).
+const NON_BUILD_CARGO: &[&str] = &["run", "login", "logout", "publish", "search", "owner", "yank"];
+
 /// Delegacja do narzędzia z tymi samymi argumentami; zwraca kod wyjścia.
+/// Buildy (cargo build/test/..., make) idą przez wybrany sandbox
+/// (--sandbox=full|limits|off, domyślnie limits); jawny --sandbox przy
+/// komendzie nie-buildowej to błąd zamiast cichego ignorowania.
 fn delegate(env_key: &str, name: &str, args: &[String], root: &Path) -> Result<i32, String> {
     let program = find_tool(env_key, name).ok_or_else(|| {
         format!(
             "cola: brak programu {name} w PATH; cola deleguje komendy {name} do prawdziwego {name} (zainstaluj {name} albo ustaw {env_key})"
         )
     })?;
-    let status = Command::new(&program)
-        .args(args)
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("cola: nie mogę uruchomić {}: {e}", program.display()))?;
+    let explicit = std::env::var_os("RDZA_SANDBOX_CLI").is_some();
+    let non_build = name == "cargo"
+        && args
+            .first()
+            .is_some_and(|cmd| NON_BUILD_CARGO.contains(&cmd.as_str()));
+    if non_build {
+        if explicit {
+            return Err(format!(
+                "cola {}: --sandbox applies to builds and maintainer scripts, not to this command; refusing to silently ignore it",
+                args.first().map(String::as_str).unwrap_or("")
+            ));
+        }
+        let status = Command::new(&program)
+            .args(args)
+            .current_dir(root)
+            .status()
+            .map_err(|e| format!("cola: nie mogę uruchomić {}: {e}", program.display()))?;
+        return Ok(status.code().unwrap_or(1));
+    }
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let spec = crate::sandbox::SandboxSpec::new(
+        mode,
+        root,
+        Some(std::time::Duration::from_secs(3600)),
+    );
+    let status = crate::sandbox::run(
+        &spec,
+        &program,
+        args,
+        root,
+        &[],
+        &format!("cola {name}"),
+    )?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -285,6 +320,10 @@ MODUŁY:
   cola chimera             Chimera CI z bloku chimera w Cola.rdza
   cola maltego export      encje i transformy Maltego
   cola --install-alias     jak postawić cola w miejscu cargo
+  cola --sandbox=full|limits|off <KOMENDA>
+                           sandbox builda (domyślnie limits; full =
+                           namespace/seccomp, błąd gdy niedostępny,
+                           nigdy cichy downgrade; off = jawnie bez)
   cola --version
 
 Priorytet: flagi cargo (--release, -p, ...) idą do cargo; bez flag
@@ -320,6 +359,10 @@ MODULES:
   cola chimera             Chimera CI from the chimera block
   cola maltego export      Maltego entities and transforms
   cola --install-alias     put cola in place of cargo
+  cola --sandbox=full|limits|off <COMMAND>
+                           build sandbox (default limits; full =
+                           namespaces/seccomp, error when unavailable,
+                           never a silent downgrade; off = explicit)
   cola --version
 
 Priority: cargo flags (--release, -p, ...) go to cargo; without flags
@@ -343,7 +386,12 @@ fn install_alias_text() -> String {
 /// Program `cola`: komendy cargo, make, deskryptora i modułów.
 /// Zwraca kod wyjścia delegowanego narzędzia.
 pub fn cola_command(args: &[String]) -> Result<i32, String> {
-    let (root, rest) = split_root(args);
+    let (sandbox_mode, args) = crate::sandbox::extract_flag(args)?;
+    if let Some(mode) = sandbox_mode {
+        std::env::set_var("RDZA_SANDBOX", mode.as_str());
+        std::env::set_var("RDZA_SANDBOX_CLI", "1");
+    }
+    let (root, rest) = split_root(&args);
     let project = ProjectKind::detect(&root);
     // Konflikt języka: obcy entrypoint bez Cargo.toml — cola
     // build|run|test|check tłumaczy go na Rust automatycznie
@@ -472,12 +520,19 @@ pub fn is_apk_project(root: &Path) -> bool {
 }
 
 fn run_tool(program: &str, args: &[&str], root: &Path) -> Result<(), String> {
-    eprintln!("[cola:apk] {program} {}", args.join(" "));
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("cannot start {program}: {e} (zainstaluj: cargo install cargo-apk, Android SDK/NDK)"))?;
+    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    eprintln!(
+        "[cola:apk] {program} {}",
+        crate::sandbox::redact_args(&owned).join(" ")
+    );
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let spec = crate::sandbox::SandboxSpec::new(
+        mode,
+        root,
+        Some(std::time::Duration::from_secs(3600)),
+    );
+    let status = crate::sandbox::run(&spec, Path::new(program), &owned, root, &[], program)
+        .map_err(|e| format!("{e} (zainstaluj: cargo install cargo-apk, Android SDK/NDK)"))?;
     if status.success() {
         Ok(())
     } else {
@@ -736,7 +791,7 @@ mod tests {
     fn chimera_pipeline_parses_descriptor_block() {
         let pipeline = parse_chimera(
             "build { step { program = \"cargo\" } }\n\
-             chimera { stages = [\"build\", \"test\"] artifacts = [\"target/release/app\"] targets = [\"aarch64\"] }",
+             chimera {\n stages = [\"build\", \"test\"]\n artifacts = [\"target/release/app\"]\n targets = [\"aarch64\"]\n }",
         )
         .unwrap();
         assert_eq!(pipeline.stages, ["build", "test"]);
