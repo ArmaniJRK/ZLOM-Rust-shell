@@ -1,0 +1,17 @@
+plugin {
+    name = "witaj-rust"
+    version = "0.1.0"
+    api = "2.0"
+    kind = "rust"
+    entry = "witaj-rust"
+    description = "Przykładowy plugin Rust, proces JSON-RPC (Plugin API 2.0)"
+    commands = ["witaj-rust"]
+    sandbox = "limits"
+    timeout = 10
+    permissions {
+        fs_read = []
+        network = false
+        exec = false
+        env = []
+    }
+}

@@ -14,6 +14,16 @@ heredocs, plugins in `~/.zlom/plugins`, config
 history/files/jobs), PL/EN i18n, script sandbox, command audit,
 destructive-command guard.
 
+Plugin API 2.0: `plugin list|install|enable|disable|info|run`,
+`plugin.rdza` manifests, dynamic loading without restart, Python
+plugins (`zlom_plugin` shim), Rust/process plugins (JSON-RPC over
+stdio) and native .so (dlopen, explicit `--trust-native`, no
+isolation). Manifest permissions: fs_read/fs_write, network, exec,
+env; per-plugin isolation `sandbox = "full|limits|off"` (full =
+bubblewrap or a clear error). Details:
+[docs/plugins.en.md](docs/plugins.en.md), examples in
+`examples/plugins/`.
+
 Auto-translation: a foreign-language file (`./script.py`, `.rb`,
 `.js`, `.kt`, `.c`, `.cpp`, foreign shebang) is automatically
 translated to Rust via Translations and run. Disable with

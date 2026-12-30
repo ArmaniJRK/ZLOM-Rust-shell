@@ -82,6 +82,7 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
         "swapsrv" => &["get", "info", "list", "put", "serve"],
         "zlom" => &["mux"],
         "mux" => &["attach", "detach", "kill", "list", "new"],
+        "plugin" => &["disable", "enable", "info", "install", "list", "run"],
         "tor" => &["off", "on", "status"],
         "config" => &["edit", "init", "path"],
         "translate" => &["plan", "routes"],
@@ -184,6 +185,8 @@ pub fn subcommand_flags(command: &str, sub: &str) -> &'static [&'static str] {
         ("swapsrv", "serve") => &["--allow-upload", "--bind", "--config", "--root", "--token"],
         ("swapsrv", "put") => &["--force", "--keep-extension", "--name", "--signature"],
         ("swapsrv", "get") => &["--keep-extension", "--translate"],
+        ("plugin", "install") => &["--force"],
+        ("plugin", "run") => &["--trust-native"],
         _ => &[],
     }
 }

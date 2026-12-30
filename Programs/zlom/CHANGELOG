@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Plugin API 2.0: dynamiczne ładowanie rozszerzeń bez restartu,
+  manifesty `plugin.rdza`, wersjonowanie API (host 2.x), pluginy
+  Python (shim `zlom_plugin`), Rust/proces (JSON-RPC po stdio),
+  native .so przez dlopen za jawnym zaufaniem, uprawnienia
+  fs_read/fs_write/network/exec/env egzekwowane przez host API,
+  izolacja per plugin sandbox full (bubblewrap)/limits/off,
+  timeout, komendy `plugin list|install|enable|disable|info|run`
+  i komendy zadeklarowane przez pluginy. Docs: docs/plugins.md.
+
 - Audyt bezpieczeństwa (docs/audit.md): piaskownica skryptów
   `--sandbox=full|limits|off` + config `sandbox { mode, timeout,
   clean_env }` (full = namespaces/chroot/seccomp albo jasny błąd

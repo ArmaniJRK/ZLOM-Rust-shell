@@ -1,0 +1,144 @@
+# Pluginy ZLOM — Plugin API 2.0
+
+ZLOM ma dwa rodzaje wtyczek:
+
+- **legacy** `~/.zlom/plugins/*.zlom` — skrypty powłoki wykonywane przy
+  starcie (aliasy, funkcje, zmienne), pełne prawa użytkownika,
+- **pluginy API 2.0** — katalogi `~/.zlom/plugins/<nazwa>/` z manifestem
+  `plugin.rdza`, ładowane dynamicznie na żądanie, bez restartu powłoki.
+
+## Komendy
+
+    plugin list
+    plugin info <nazwa>
+    plugin install <katalog> [--force]
+    plugin enable <nazwa>
+    plugin disable <nazwa>
+    plugin run <nazwa> [--trust-native] [argumenty...]
+
+Plugin może zadeklarować własne komendy powłoki (`commands` w manifeście);
+wywołanie takiej komendy ładuje plugin dynamicznie. `ZLOM_NO_PLUGINS=1`
+wyłącza oba rodzaje wtyczek.
+
+## Manifest plugin.rdza
+
+    plugin {
+        name = "witaj"
+        version = "0.1.0"
+        api = "2.0"
+        kind = "python"
+        entry = "witaj.py"
+        description = "Przykładowy plugin"
+        commands = ["witaj"]
+        sandbox = "limits"
+        timeout = 10
+        permissions {
+            fs_read = ["~/docs"]
+            fs_write = []
+            network = false
+            exec = false
+            env = ["MOJ_TOKEN"]
+        }
+    }
+
+- `api`: wersjonowanie API. Host obsługuje 2.x; inny major (1.x, 3.x)
+  jest odrzucany przy instalacji i ładowaniu.
+- `kind`: `python` (python3 + shim `zlom_plugin`), `rust` albo `process`
+  (binarka mówiąca protokołem), `native` (biblioteka .so przez dlopen).
+- `entry`: ścieżka względna wewnątrz katalogu pluginu; `../` odrzucane.
+- `sandbox`: `full | limits | off`, per plugin (patrz Izolacja).
+- `timeout`: sekundy 1..3600, domyślnie 30; po czasie grupa procesów
+  pluginu dostaje SIGTERM/SIGKILL, status 124.
+
+Instalacja kopiuje katalog do `~/.zlom/plugins/<nazwa>` (0700/0600,
+binarki 0700), odrzuca symlinki i paczki powyżej 512 plików / 64 MiB.
+Manifest musi być zaufany jak plik startowy (właściciel, brak zapisu
+dla grupy/innych), inaczej plugin jest pomijany z ostrzeżeniem.
+
+## Protokół (python / rust / process)
+
+JSON-RPC 2.0 po stdio, jedna wiadomość = jedna linia JSON. Host wysyła:
+
+    {"jsonrpc":"2.0","id":1,"method":"plugin.run",
+     "params":{"api":"2.0","args":["..."],"cwd":"/bieżący/katalog"}}
+
+Plugin odpowiada wynikiem albo błędem:
+
+    {"jsonrpc":"2.0","id":1,"result":{"status":0,"output":"tekst"}}
+    {"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"..."}}
+
+W trakcie działania plugin może wołać metody hosta (osobne id):
+
+- `host.log {message}` — komunikat na stderr powłoki,
+- `host.env {name}` — wartość zmiennej, tylko z `permissions.env`,
+- `host.fs.read {path}` — treść pliku, tylko pod prefiksami `fs_read`,
+- `host.fs.write {path, content}` — zapis, tylko pod `fs_write`,
+- `host.exec {argv}` — uruchomienie komendy, tylko przy `exec = true`;
+  zwraca `{status, output}`.
+
+Brak uprawnienia = błąd JSON-RPC -32001. Ścieżki host.fs są
+kanonizowane, więc symlink ani `../` nie wyprowadzi poza zadeklarowany
+prefiks.
+
+Python: host ustawia `PYTHONPATH` na shim `zlom_plugin`
+(`~/.zlom/plugin-api/zlom_plugin.py`):
+
+    import zlom_plugin
+
+    @zlom_plugin.command
+    def run(args, host):
+        host.log("start")
+        return (0, "witaj!")
+
+    zlom_plugin.main()
+
+Rust: binarka czyta linię `plugin.run` ze stdin i odpowiada jedną
+linią JSON (przykład: `examples/plugins/witaj-rust/`).
+
+## Uprawnienia
+
+`permissions` deklaruje: `fs_read`, `fs_write` (prefiksy ścieżek dla
+host.fs.*), `network`, `exec`, `env` (dodatkowe zmienne poza białą
+listą PATH/HOME/TERM/LANG; środowisko procesu jest czyszczone).
+
+Uczciwy limit: uprawnienia egzekwuje host API i czyszczenie
+środowiska. W trybie `limits`/`off` plugin to osobny proces tego
+samego użytkownika i może sam sięgnąć po pliki lub sieć poza host
+API. Pełną izolację daje `sandbox = "full"`.
+
+## Izolacja (sandbox per plugin)
+
+- `full`: bubblewrap — katalog pluginu read-only pod `/plugin`,
+  system read-only, tmpfs `/tmp`, zadeklarowane `fs_read`/`fs_write`
+  montowane pod swoimi ścieżkami, sieć tylko przy `network = true`.
+  Brak `bwrap` albo błąd startu = jasny błąd 126, nigdy ciche
+  obniżenie do `limits`. W Termuxie/Androidzie bwrap zwykle
+  niedostępny — wybierz świadomie `limits`.
+- `limits`: limity zasobów (CPU, pamięć, pliki, fd), timeout,
+  czyste środowisko. Bez izolacji plików i sieci.
+- `off`: jawny brak piaskownicy (timeout i czyste środowisko
+  nadal obowiązują).
+
+## Plugin native (.so)
+
+`kind = "native"` ładuje bibliotekę dlopen w proces powłoki. Symbole:
+
+    const char *zlom_plugin_api(void);            // np. "2.0"
+    int zlom_plugin_run(const char *request_json,
+                        char *out, size_t cap);   // status, tekst w out
+
+To kod w procesie hosta: **nie ma izolacji ani egzekwowania
+uprawnień**. Wymagane jest jawne zaufanie: `native_trust = true`
+w manifeście ORAZ flaga `--trust-native` przy `plugin run`, oraz
+`sandbox = "off"` w manifeście. Przykład:
+`examples/plugins/witaj-native/`.
+
+## Przykłady
+
+    plugin install examples/plugins/witaj-python
+    plugin run witaj Armani
+    witaj Armani
+
+    cd examples/plugins/witaj-rust && rustc -O main.rs -o witaj-rust
+    plugin install examples/plugins/witaj-rust
+    plugin run witaj-rust Armani

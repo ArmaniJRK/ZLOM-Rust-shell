@@ -19,6 +19,7 @@ mod i18n;
 mod lexer;
 mod mux;
 mod parser;
+mod plugin_api;
 mod plugins;
 mod prompt;
 mod regex;
@@ -185,6 +186,8 @@ fn print_help() {
     println!("bez zapisu dla grupy/innych), potem wtyczki ~/.zlom/plugins/*.zlom");
     println!("(alfabetycznie, te same zasady zaufania; ZLOM_NO_PLUGINS=1 wyłącza),");
     println!("historia w ~/.zlom_history (0600).");
+    println!("Pluginy API 2.0: plugin list|install|enable|disable|info|run");
+    println!("(manifest plugin.rdza, Python/Rust/native, uprawnienia i sandbox).");
     println!("  zlom mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux kill <nazwa>");
     println!("                        multiplekser: sesje/panele, Ctrl-B %/\" podział, Ctrl-B d detach");
     println!("Edytor: inteligentne podpowiedzi (historia, subkomendy, flagi,");

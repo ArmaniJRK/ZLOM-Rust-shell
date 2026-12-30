@@ -1,0 +1,17 @@
+plugin {
+    name = "witaj-native"
+    version = "0.1.0"
+    api = "2.0"
+    kind = "native"
+    entry = "libwitaj_native.so"
+    description = "Przykładowy plugin native .so (wymaga jawnego zaufania)"
+    commands = []
+    sandbox = "off"
+    native_trust = true
+    permissions {
+        fs_read = []
+        network = false
+        exec = false
+        env = []
+    }
+}

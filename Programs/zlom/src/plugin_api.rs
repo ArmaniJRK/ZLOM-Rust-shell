@@ -1,0 +1,1899 @@
+//! Plugin API 2.0: dynamiczne rozszerzenia ZLOM-a.
+//!
+//! Dwa rodzaje wtyczek współistnieją:
+//! - legacy `~/.zlom/plugins/*.zlom` (plugins.rs) — skrypty powłoki
+//!   wykonywane przy starcie, pełne prawa użytkownika,
+//! - pluginy API 2.0: katalog `~/.zlom/plugins/<nazwa>/` z manifestem
+//!   `plugin.rdza`, ładowane dynamicznie na żądanie (`plugin run`
+//!   albo komenda zadeklarowana w manifeście), bez restartu powłoki.
+//!
+//! Protokół (kind = python | rust | process): JSON-RPC 2.0 po stdio,
+//! jedna wiadomość = jedna linia JSON. Host wysyła `plugin.run`
+//! z argumentami; plugin może w trakcie wołać metody hosta
+//! (`host.log`, `host.env`, `host.fs.read`, `host.fs.write`,
+//! `host.exec`) i na końcu odpowiada wynikiem `{status, output}`.
+//! Plugin Rust to zwykła binarka mówiąca tym protokołem; plugin
+//! Python dostaje shim `zlom_plugin` (PYTHONPATH ustawiany przez hosta).
+//!
+//! kind = native: biblioteka .so ładowana dlopen w proces powłoki
+//! (symbole `zlom_plugin_api`, `zlom_plugin_run`). To kod w procesie
+//! hosta: NIE ma izolacji ani egzekwowania uprawnień, dlatego wymaga
+//! jawnego zaufania (`native_trust = true` w manifeście ORAZ flaga
+//! `--trust-native` przy uruchomieniu) i `sandbox = "off"`.
+//!
+//! Uprawnienia z manifestu (permissions): fs_read/fs_write (prefiksy
+//! ścieżek dla host.fs.*), network, exec (host.exec), env (dodatkowe
+//! zmienne środowiska poza białą listą PATH/HOME/TERM/LANG).
+//! Egzekwowanie: host API sprawdza każde wywołanie; środowisko
+//! procesu jest czyszczone do białej listy + zadeklarowanych env.
+//! Uczciwy limit: w trybie sandbox=limits/off plugin jako osobny
+//! proces tego samego użytkownika może sam sięgnąć po pliki/sieć
+//! poza host API — pełną izolację daje dopiero sandbox=full
+//! (bubblewrap: tylko katalog pluginu read-only, /tmp, sieć tylko
+//! przy network=true; brak bwrap = jasny błąd, bez obniżania trybu).
+//! W Termuxie/Androidzie bwrap zwykle niedostępny — wtedy świadomie
+//! limits. Timeout pluginu zabija całą grupę procesów.
+
+use crate::format::{parse as parse_rdza, Block, Value as RdzaValue};
+use crate::sandbox::SandboxMode;
+use crate::shell::Shell;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+pub const PLUGIN_API_VERSION: &str = "2.0";
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+pub const MAX_PLUGIN_FILES: usize = 512;
+pub const MAX_PLUGIN_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+// ---------------------------------------------------------------------------
+// Minimalny JSON (zero zależności): parser + serializacja.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Num(n) => Some(*n as i64),
+            _ => None,
+        }
+    }
+    pub fn to_string_compact(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+    fn write(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 9e15 {
+                    out.push_str(&format!("{}", *n as i64));
+                } else {
+                    out.push_str(&format!("{n}"));
+                }
+            }
+            Json::Str(s) => write_json_string(s, out),
+            Json::Arr(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write(out);
+                }
+                out.push(']');
+            }
+            Json::Obj(pairs) => {
+                out.push('{');
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_string(k, out);
+                    out.push(':');
+                    v.write(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub fn parse_json(input: &str) -> Result<Json, String> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let value = parse_json_value(bytes, &mut pos, 0)?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err(format!("JSON: śmieci po wartości na pozycji {pos}"));
+    }
+    Ok(value)
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+        *pos += 1;
+    }
+}
+
+fn parse_json_value(bytes: &[u8], pos: &mut usize, depth: usize) -> Result<Json, String> {
+    if depth > 64 {
+        return Err("JSON: za głębokie zagnieżdżenie".to_string());
+    }
+    skip_ws(bytes, pos);
+    match bytes.get(*pos) {
+        Some(b'{') => {
+            *pos += 1;
+            let mut pairs = Vec::new();
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Ok(Json::Obj(pairs));
+            }
+            loop {
+                skip_ws(bytes, pos);
+                let key = match parse_json_value(bytes, pos, depth + 1)? {
+                    Json::Str(s) => s,
+                    _ => return Err("JSON: klucz obiektu musi być stringiem".to_string()),
+                };
+                skip_ws(bytes, pos);
+                if bytes.get(*pos) != Some(&b':') {
+                    return Err("JSON: oczekiwano ':'".to_string());
+                }
+                *pos += 1;
+                let value = parse_json_value(bytes, pos, depth + 1)?;
+                pairs.push((key, value));
+                skip_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b'}') => {
+                        *pos += 1;
+                        return Ok(Json::Obj(pairs));
+                    }
+                    _ => return Err("JSON: oczekiwano ',' albo '}'".to_string()),
+                }
+            }
+        }
+        Some(b'[') => {
+            *pos += 1;
+            let mut items = Vec::new();
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Ok(Json::Arr(items));
+            }
+            loop {
+                items.push(parse_json_value(bytes, pos, depth + 1)?);
+                skip_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b']') => {
+                        *pos += 1;
+                        return Ok(Json::Arr(items));
+                    }
+                    _ => return Err("JSON: oczekiwano ',' albo ']'".to_string()),
+                }
+            }
+        }
+        Some(b'"') => Ok(Json::Str(parse_json_string(bytes, pos)?)),
+        Some(b't') => parse_json_lit(bytes, pos, "true", Json::Bool(true)),
+        Some(b'f') => parse_json_lit(bytes, pos, "false", Json::Bool(false)),
+        Some(b'n') => parse_json_lit(bytes, pos, "null", Json::Null),
+        Some(c) if *c == b'-' || c.is_ascii_digit() => {
+            let start = *pos;
+            while *pos < bytes.len()
+                && matches!(bytes[*pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+            {
+                *pos += 1;
+            }
+            std::str::from_utf8(&bytes[start..*pos])
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(Json::Num)
+                .ok_or_else(|| "JSON: zła liczba".to_string())
+        }
+        _ => Err(format!("JSON: nieoczekiwany znak na pozycji {}", *pos)),
+    }
+}
+
+fn parse_json_lit(bytes: &[u8], pos: &mut usize, lit: &str, value: Json) -> Result<Json, String> {
+    if bytes[*pos..].starts_with(lit.as_bytes()) {
+        *pos += lit.len();
+        Ok(value)
+    } else {
+        Err(format!("JSON: oczekiwano {lit}"))
+    }
+}
+
+fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    // bytes[*pos] == '"'
+    *pos += 1;
+    let mut out = String::new();
+    loop {
+        let byte = *bytes.get(*pos).ok_or("JSON: niedomknięty string")?;
+        match byte {
+            b'"' => {
+                *pos += 1;
+                return Ok(out);
+            }
+            b'\\' => {
+                *pos += 1;
+                let esc = *bytes.get(*pos).ok_or("JSON: urwany escape")?;
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'u' => {
+                        let hex = bytes
+                            .get(*pos..*pos + 4)
+                            .ok_or("JSON: urwany \\u")?;
+                        let code = std::str::from_utf8(hex)
+                            .ok()
+                            .and_then(|s| u32::from_str_radix(s, 16).ok())
+                            .ok_or("JSON: zły \\u")?;
+                        *pos += 4;
+                        // Pary surogatów: łączymy, samotny surogat = U+FFFD.
+                        if (0xD800..0xDC00).contains(&code)
+                            && bytes.get(*pos..*pos + 2) == Some(b"\\u")
+                        {
+                            if let Some(low) = bytes
+                                .get(*pos + 2..*pos + 6)
+                                .and_then(|h| std::str::from_utf8(h).ok())
+                                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                            {
+                                if (0xDC00..0xE000).contains(&low) {
+                                    *pos += 6;
+                                    let c = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                    out.push(char::from_u32(c).unwrap_or('\u{fffd}'));
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
+                    _ => return Err("JSON: nieznany escape".to_string()),
+                }
+            }
+            _ => {
+                // Kopiujemy cały znak UTF-8.
+                let rest = &bytes[*pos..];
+                let s = std::str::from_utf8(rest).map_err(|_| "JSON: nie-UTF-8")?;
+                let c = s.chars().next().ok_or("JSON: niedomknięty string")?;
+                if (c as u32) < 0x20 {
+                    return Err("JSON: znak sterujący w stringu".to_string());
+                }
+                out.push(c);
+                *pos += c.len_utf8();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest plugin.rdza
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginKind {
+    Python,
+    Rust,
+    Process,
+    Native,
+}
+
+impl PluginKind {
+    pub fn parse(value: &str) -> Option<PluginKind> {
+        match value {
+            "python" => Some(PluginKind::Python),
+            "rust" => Some(PluginKind::Rust),
+            "process" => Some(PluginKind::Process),
+            "native" => Some(PluginKind::Native),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            PluginKind::Python => "python",
+            PluginKind::Rust => "rust",
+            PluginKind::Process => "process",
+            PluginKind::Native => "native",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Permissions {
+    pub fs_read: Vec<String>,
+    pub fs_write: Vec<String>,
+    pub network: bool,
+    pub exec: bool,
+    pub env: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Manifest {
+    pub name: String,
+    pub version: String,
+    pub api: String,
+    pub kind: PluginKind,
+    pub entry: String,
+    pub description: String,
+    pub commands: Vec<String>,
+    pub permissions: Permissions,
+    pub sandbox: SandboxMode,
+    pub timeout_secs: u64,
+    pub native_trust: bool,
+    pub dir: PathBuf,
+}
+
+/// Czy wersja API pluginu jest zgodna z hostem: ten sam major (2.x).
+pub fn api_compatible(api: &str) -> bool {
+    let mut parts = api.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u64>().ok());
+    let minor_ok = parts
+        .next()
+        .map(|p| p.parse::<u64>().is_ok())
+        .unwrap_or(true);
+    major == Some(2) && minor_ok && parts.next().is_none()
+}
+
+pub fn valid_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !name.starts_with('-')
+}
+
+fn block_str(block: &Block, key: &str) -> Option<String> {
+    block.get_str(key).map(str::to_string)
+}
+
+fn block_list(block: &Block, key: &str) -> Vec<String> {
+    block.get_string_list(key).unwrap_or_default()
+}
+
+/// Parsuje i waliduje manifest z treści plugin.rdza.
+pub fn parse_manifest(content: &str, dir: &Path) -> Result<Manifest, String> {
+    let document = parse_rdza(content).map_err(|e| format!("plugin.rdza: {e}"))?;
+    let block = document
+        .block("plugin")
+        .ok_or("plugin.rdza: brak bloku plugin { ... }")?;
+    let name = block_str(block, "name").ok_or("plugin.rdza: brak name")?;
+    if !valid_plugin_name(&name) {
+        return Err(format!("plugin.rdza: nieprawidłowa nazwa pluginu: {name}"));
+    }
+    let api = block_str(block, "api").unwrap_or_else(|| PLUGIN_API_VERSION.to_string());
+    if !api_compatible(&api) {
+        return Err(format!(
+            "plugin {name}: API {api} niezgodne z hostem {PLUGIN_API_VERSION} \
+             (wymagane 2.x)"
+        ));
+    }
+    let kind_raw = block_str(block, "kind").ok_or("plugin.rdza: brak kind")?;
+    let kind = PluginKind::parse(&kind_raw)
+        .ok_or_else(|| format!("plugin.rdza: nieznany kind: {kind_raw} (python|rust|process|native)"))?;
+    let entry = block_str(block, "entry").ok_or("plugin.rdza: brak entry")?;
+    validate_entry(&entry)?;
+    let sandbox_raw = block_str(block, "sandbox").unwrap_or_else(|| "limits".to_string());
+    let sandbox = SandboxMode::parse(&sandbox_raw)
+        .ok_or_else(|| format!("plugin.rdza: nieznany sandbox: {sandbox_raw} (full|limits|off)"))?;
+    let timeout_secs = match block.get("timeout") {
+        Some(RdzaValue::Number(n)) => {
+            let secs: u64 = n
+                .parse()
+                .map_err(|_| "plugin.rdza: timeout musi być liczbą sekund".to_string())?;
+            if secs == 0 || secs > 3600 {
+                return Err("plugin.rdza: timeout poza zakresem 1..3600".to_string());
+            }
+            secs
+        }
+        _ => DEFAULT_TIMEOUT_SECS,
+    };
+    let mut permissions = Permissions::default();
+    if let Some(perms) = block.child("permissions") {
+        permissions.fs_read = block_list(perms, "fs_read");
+        permissions.fs_write = block_list(perms, "fs_write");
+        permissions.network = perms.get_bool("network").unwrap_or(false);
+        permissions.exec = perms.get_bool("exec").unwrap_or(false);
+        permissions.env = block_list(perms, "env");
+    }
+    let native_trust = block.get_bool("native_trust").unwrap_or(false);
+    if kind == PluginKind::Native && sandbox != SandboxMode::Off {
+        return Err(
+            "plugin native działa w procesie powłoki: sandbox musi być jawnie \"off\" \
+             (izolacja native nie istnieje)"
+                .to_string(),
+        );
+    }
+    Ok(Manifest {
+        name,
+        version: block_str(block, "version").unwrap_or_else(|| "0.1.0".to_string()),
+        api,
+        kind,
+        entry,
+        description: block_str(block, "description").unwrap_or_default(),
+        commands: block_list(block, "commands"),
+        permissions,
+        sandbox,
+        timeout_secs,
+        native_trust,
+        dir: dir.to_path_buf(),
+    })
+}
+
+/// Entry musi być ścieżką względną wewnątrz katalogu pluginu.
+fn validate_entry(entry: &str) -> Result<(), String> {
+    let path = Path::new(entry);
+    if entry.is_empty() || path.is_absolute() {
+        return Err(format!("plugin.rdza: entry musi być względne: {entry}"));
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => {}
+            _ => return Err(format!("plugin.rdza: entry wychodzi poza katalog pluginu: {entry}")),
+        }
+    }
+    Ok(())
+}
+
+fn load_manifest(dir: &Path) -> Result<Manifest, String> {
+    let path = dir.join("plugin.rdza");
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(format!("{}: manifest za duży", path.display()));
+    }
+    // Manifest jak plik startowy: zaufany właściciel/uprawnienia.
+    let content = crate::plugins::read_trusted_file(&path).ok_or_else(|| {
+        format!(
+            "{}: niezaufany manifest (chmod 600 plugin.rdza; katalogi 700)",
+            path.display()
+        )
+    })?;
+    parse_manifest(&content, dir)
+}
+
+/// Katalog pluginów API 2.0 (ten sam co legacy *.zlom).
+pub fn plugins_root(home: &str) -> PathBuf {
+    crate::plugins::plugins_dir(home)
+}
+
+fn disabled_marker(dir: &Path) -> PathBuf {
+    dir.join(".disabled")
+}
+
+pub fn is_enabled(manifest: &Manifest) -> bool {
+    !disabled_marker(&manifest.dir).exists()
+}
+
+/// Odkrywanie dynamiczne: skan katalogów z plugin.rdza przy każdym
+/// wywołaniu, więc install/enable/disable działa bez restartu.
+pub fn discover(home: &str) -> Vec<Result<Manifest, String>> {
+    let root = plugins_root(home);
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return out;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && p.join("plugin.rdza").is_file())
+        .collect();
+    dirs.sort();
+    dirs.truncate(crate::plugins::MAX_PLUGINS);
+    for dir in dirs {
+        out.push(load_manifest(&dir));
+    }
+    out
+}
+
+pub fn find(home: &str, name: &str) -> Result<Manifest, String> {
+    for item in discover(home) {
+        match item {
+            Ok(manifest) if manifest.name == name => return Ok(manifest),
+            Ok(_) => {}
+            Err(e) => {
+                // Błąd innego pluginu nie blokuje szukania, chyba że
+                // katalog nazywa się jak szukany plugin.
+                if e.contains(&format!("/{name}/")) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Err(format!("plugin {name}: nie znaleziono (plugin list)"))
+}
+
+/// Plugin zadeklarowany jako dostawca komendy powłoki.
+pub fn find_command(home: &str, command: &str) -> Option<Manifest> {
+    discover(home).into_iter().filter_map(|m| m.ok()).find(|m| {
+        is_enabled(m) && m.commands.iter().any(|c| c == command)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Uprawnienia: ścieżki host.fs.*
+// ---------------------------------------------------------------------------
+
+fn expand_home(path: &str, home: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        Path::new(home).join(rest)
+    } else if path == "~" {
+        PathBuf::from(home)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+/// Kanoniczna ścieżka do sprawdzenia prefiksu: dla istniejącego pliku
+/// canonicalize, dla nowego pliku kanoniczny rodzic + nazwa.
+fn canonical_for_check(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    std::fs::canonicalize(parent).ok().map(|p| p.join(name))
+}
+
+/// Czy ścieżka mieści się w zadeklarowanych prefiksach uprawnień.
+/// Prefiks też kanonizujemy, więc symlink nie wyprowadzi poza zakres.
+pub fn path_allowed(path: &str, prefixes: &[String], home: &str) -> bool {
+    let target = expand_home(path, home);
+    let Some(target) = canonical_for_check(&target) else {
+        return false;
+    };
+    prefixes.iter().any(|prefix| {
+        let prefix_path = expand_home(prefix, home);
+        match std::fs::canonicalize(&prefix_path) {
+            Ok(real) => target == real || target.starts_with(&real),
+            Err(_) => false,
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shim Pythona (host pisze go do ~/.zlom/plugin-api/)
+// ---------------------------------------------------------------------------
+
+pub const PYTHON_SHIM: &str = r#"# Shim Plugin API 2.0 dla ZLOM-a: import zlom_plugin
+import json
+import sys
+
+_next_id = [1000]
+_handler = [None]
+
+
+def command(func):
+    """Dekorator: funkcja(args, host) -> (status, output) albo string."""
+    _handler[0] = func
+    return func
+
+
+class Host:
+    def _call(self, method, params):
+        _next_id[0] += 1
+        request = {"jsonrpc": "2.0", "id": _next_id[0], "method": method, "params": params}
+        sys.stdout.write(json.dumps(request) + "\n")
+        sys.stdout.flush()
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                raise RuntimeError("host zamknal polaczenie")
+            message = json.loads(line)
+            if message.get("id") == _next_id[0]:
+                if "error" in message:
+                    raise PermissionError(message["error"].get("message", "blad hosta"))
+                return message.get("result")
+
+    def log(self, message):
+        self._call("host.log", {"message": str(message)})
+
+    def env(self, name):
+        return self._call("host.env", {"name": name})
+
+    def fs_read(self, path):
+        return self._call("host.fs.read", {"path": path})
+
+    def fs_write(self, path, content):
+        return self._call("host.fs.write", {"path": path, "content": content})
+
+    def exec(self, argv):
+        return self._call("host.exec", {"argv": list(argv)})
+
+
+def main():
+    host = Host()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        message = json.loads(line)
+        if message.get("method") == "plugin.run":
+            params = message.get("params", {})
+            try:
+                result = _handler[0](params.get("args", []), host)
+                if isinstance(result, tuple):
+                    status, output = result
+                elif result is None:
+                    status, output = 0, ""
+                else:
+                    status, output = 0, str(result)
+                reply = {"jsonrpc": "2.0", "id": message["id"],
+                         "result": {"status": status, "output": output}}
+            except Exception as exc:  # blad pluginu != blad hosta
+                reply = {"jsonrpc": "2.0", "id": message["id"],
+                         "error": {"code": -32000, "message": str(exc)}}
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
+            return
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+fn ensure_python_shim(home: &str) -> Result<PathBuf, String> {
+    let dir = Path::new(home).join(".zlom").join("plugin-api");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("plugin-api: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join("zlom_plugin.py");
+    // Zapis tylko gdy treść inna; plik 0600.
+    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    if current != PYTHON_SHIM {
+        std::fs::write(&path, PYTHON_SHIM).map_err(|e| format!("plugin-api: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(dir)
+}
+
+// ---------------------------------------------------------------------------
+// Uruchamianie pluginu procesowego (JSON-RPC stdio)
+// ---------------------------------------------------------------------------
+
+struct RunContext<'a> {
+    shell: &'a Shell,
+    home: String,
+    manifest: &'a Manifest,
+    deadline: Instant,
+}
+
+fn plugin_env(ctx: &RunContext) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    let path = ctx
+        .shell
+        .get_var("PATH")
+        .map(|p| crate::sandbox::sanitize_path(p))
+        .unwrap_or_else(|| "/usr/bin:/bin".to_string());
+    env.push(("PATH".to_string(), path));
+    env.push(("HOME".to_string(), ctx.home.clone()));
+    for name in ["TERM", "LANG"] {
+        if let Some(value) = ctx.shell.get_var(name) {
+            let value: String = value.chars().filter(|c| !c.is_control()).take(256).collect();
+            env.push((name.to_string(), value));
+        }
+    }
+    // Tylko zadeklarowane zmienne z uprawnień env.
+    for name in &ctx.manifest.permissions.env {
+        if let Some(value) = ctx.shell.get_var(name) {
+            env.push((name.clone(), value.to_string()));
+        }
+    }
+    env.push(("ZLOM_PLUGIN_API".to_string(), PLUGIN_API_VERSION.to_string()));
+    env.push(("ZLOM_PLUGIN_NAME".to_string(), ctx.manifest.name.clone()));
+    env
+}
+
+fn build_command(ctx: &RunContext) -> Result<Command, String> {
+    let manifest = ctx.manifest;
+    let entry_path = manifest.dir.join(&manifest.entry);
+    let mut argv: Vec<String> = Vec::new();
+    match manifest.kind {
+        PluginKind::Python => {
+            argv.push("python3".to_string());
+            argv.push(entry_path.to_string_lossy().to_string());
+        }
+        PluginKind::Rust | PluginKind::Process => {
+            if !entry_path.is_file() {
+                return Err(format!(
+                    "plugin {}: brak binarki {} (zbuduj plugin)",
+                    manifest.name,
+                    entry_path.display()
+                ));
+            }
+            argv.push(entry_path.to_string_lossy().to_string());
+        }
+        PluginKind::Native => return Err("plugin native nie idzie przez proces".to_string()),
+    }
+    let env = plugin_env(ctx);
+    let mut command = match manifest.sandbox {
+        SandboxMode::Full => build_bwrap_command(ctx, &argv, &env)?,
+        SandboxMode::Limits | SandboxMode::Off => {
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
+            cmd.current_dir(&manifest.dir);
+            cmd.env_clear();
+            for (key, value) in &env {
+                cmd.env(key, value);
+            }
+            if manifest.kind == PluginKind::Python {
+                let shim_dir = ensure_python_shim(&ctx.home)?;
+                cmd.env("PYTHONPATH", shim_dir);
+            }
+            cmd
+        }
+    };
+    command.stdin(Stdio::piped());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    Ok(command)
+}
+
+/// sandbox=full przez bubblewrap: katalog pluginu read-only pod
+/// /plugin, system read-only, tmpfs /tmp, sieć tylko przy
+/// permissions.network. Brak bwrap albo probe fail = błąd 126,
+/// nigdy ciche obniżenie do limits.
+fn build_bwrap_command(
+    ctx: &RunContext,
+    _argv: &[String],
+    env: &[(String, String)],
+) -> Result<Command, String> {
+    let manifest = ctx.manifest;
+    let bwrap = find_in_path(ctx.shell.get_var("PATH"), "bwrap").ok_or_else(|| {
+        "sandbox=full: brak bubblewrap (bwrap) w PATH; plugin NIE został \
+         uruchomiony (nie obniżam do limits)"
+            .to_string()
+    })?;
+    let mut cmd = Command::new(bwrap);
+    cmd.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        // Pusty /proc (tmpfs): świeży proc bywa blokowany przez
+        // maskowanie /proc w kontenerach, a pusty nie osłabia izolacji.
+        "--tmpfs",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]);
+    if manifest.permissions.network {
+        cmd.arg("--share-net");
+    }
+    for dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc"] {
+        if Path::new(dir).exists() {
+            cmd.args(["--ro-bind", dir, dir]);
+        }
+    }
+    // Deklarowane fs_read/fs_write montujemy pod tymi samymi ścieżkami.
+    for prefix in manifest
+        .permissions
+        .fs_read
+        .iter()
+        .chain(manifest.permissions.fs_write.iter())
+    {
+        let path = expand_home(prefix, &ctx.home);
+        if path.exists() {
+            let s = path.to_string_lossy().to_string();
+            let write = manifest.permissions.fs_write.contains(prefix);
+            cmd.args([if write { "--bind" } else { "--ro-bind" }, &s, &s]);
+        }
+    }
+    cmd.args([
+        "--ro-bind",
+        &manifest.dir.to_string_lossy(),
+        "/plugin",
+        "--chdir",
+        "/plugin",
+        "--clearenv",
+    ]);
+    for (key, value) in env {
+        cmd.args(["--setenv", key, value]);
+    }
+    if manifest.kind == PluginKind::Python {
+        let shim_dir = ensure_python_shim(&ctx.home)?;
+        cmd.args([
+            "--ro-bind",
+            &shim_dir.to_string_lossy(),
+            "/plugin-api",
+            "--setenv",
+            "PYTHONPATH",
+            "/plugin-api",
+        ]);
+        cmd.args(["--", "python3", &format!("/plugin/{}", manifest.entry)]);
+    } else {
+        cmd.args(["--", &format!("/plugin/{}", manifest.entry)]);
+    }
+    Ok(cmd)
+}
+
+fn find_in_path(path_var: Option<&str>, program: &str) -> Option<PathBuf> {
+    let path_var = path_var.unwrap_or("/usr/bin:/bin");
+    for dir in path_var.split(':') {
+        if dir.is_empty() || !dir.starts_with('/') {
+            continue;
+        }
+        let candidate = Path::new(dir).join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn rpc_error(id: &Json, code: i64, message: &str) -> Json {
+    Json::Obj(vec![
+        ("jsonrpc".into(), Json::Str("2.0".into())),
+        ("id".into(), id.clone()),
+        (
+            "error".into(),
+            Json::Obj(vec![
+                ("code".into(), Json::Num(code as f64)),
+                ("message".into(), Json::Str(message.to_string())),
+            ]),
+        ),
+    ])
+}
+
+fn rpc_result(id: &Json, result: Json) -> Json {
+    Json::Obj(vec![
+        ("jsonrpc".into(), Json::Str("2.0".into())),
+        ("id".into(), id.clone()),
+        ("result".into(), result),
+    ])
+}
+
+/// Obsługa wywołania host.* od pluginu; zwraca odpowiedź JSON-RPC.
+fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Json {
+    let id = message.get("id").cloned().unwrap_or(Json::Null);
+    let method = message.get("method").and_then(Json::as_str).unwrap_or("");
+    let params = message.get("params").cloned().unwrap_or(Json::Null);
+    let perms = &ctx.manifest.permissions;
+    match method {
+        "host.log" => {
+            let text = params.get("message").and_then(Json::as_str).unwrap_or("");
+            let _ = writeln!(err, "plugin {}: {text}", ctx.manifest.name);
+            rpc_result(&id, Json::Null)
+        }
+        "host.env" => {
+            let name = params.get("name").and_then(Json::as_str).unwrap_or("");
+            if !perms.env.iter().any(|n| n == name) {
+                return rpc_error(
+                    &id,
+                    -32001,
+                    &format!("brak uprawnienia env: {name} (permissions.env w plugin.rdza)"),
+                );
+            }
+            match ctx.shell.get_var(name) {
+                Some(value) => rpc_result(&id, Json::Str(value.to_string())),
+                None => rpc_result(&id, Json::Null),
+            }
+        }
+        "host.fs.read" => {
+            let path = params.get("path").and_then(Json::as_str).unwrap_or("");
+            if !path_allowed(path, &perms.fs_read, &ctx.home) {
+                return rpc_error(
+                    &id,
+                    -32001,
+                    &format!("brak uprawnienia fs_read: {path}"),
+                );
+            }
+            match std::fs::read_to_string(expand_home(path, &ctx.home)) {
+                Ok(content) => rpc_result(&id, Json::Str(content)),
+                Err(e) => rpc_error(&id, -32002, &format!("fs.read {path}: {e}")),
+            }
+        }
+        "host.fs.write" => {
+            let path = params.get("path").and_then(Json::as_str).unwrap_or("");
+            let content = params.get("content").and_then(Json::as_str).unwrap_or("");
+            if !path_allowed(path, &perms.fs_write, &ctx.home) {
+                return rpc_error(
+                    &id,
+                    -32001,
+                    &format!("brak uprawnienia fs_write: {path}"),
+                );
+            }
+            match std::fs::write(expand_home(path, &ctx.home), content) {
+                Ok(()) => rpc_result(&id, Json::Null),
+                Err(e) => rpc_error(&id, -32002, &format!("fs.write {path}: {e}")),
+            }
+        }
+        "host.exec" => {
+            if !perms.exec {
+                return rpc_error(
+                    &id,
+                    -32001,
+                    "brak uprawnienia exec (permissions.exec w plugin.rdza)",
+                );
+            }
+            let argv: Vec<String> = match params.get("argv") {
+                Some(Json::Arr(items)) => items
+                    .iter()
+                    .filter_map(|i| i.as_str().map(str::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if argv.is_empty() {
+                return rpc_error(&id, -32602, "host.exec: pusty argv");
+            }
+            let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+            match run_host_exec(&argv, remaining) {
+                Ok((status, output)) => rpc_result(
+                    &id,
+                    Json::Obj(vec![
+                        ("status".into(), Json::Num(status as f64)),
+                        ("output".into(), Json::Str(output)),
+                    ]),
+                ),
+                Err(e) => rpc_error(&id, -32002, &e),
+            }
+        }
+        _ => rpc_error(&id, -32601, &format!("nieznana metoda hosta: {method}")),
+    }
+}
+
+fn run_host_exec(argv: &[String], timeout: Duration) -> Result<(i32, String), String> {
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("host.exec {}: {e}", argv[0]))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut output = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout
+                        .by_ref()
+                        .take(256 * 1024)
+                        .read_to_string(&mut output);
+                }
+                return Ok((status.code().unwrap_or(127), output));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("host.exec: timeout pluginu".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("host.exec: {e}")),
+        }
+    }
+}
+
+fn kill_child_group(child: &Child) {
+    let pid = child.id() as i32;
+    if crate::sys::kill(-pid, crate::sys::SIGTERM).is_err() {
+        let _ = crate::sys::kill(pid, crate::sys::SIGTERM);
+    }
+}
+
+/// Uruchamia plugin procesowy i zwraca status wyjścia.
+fn run_process_plugin(
+    ctx: &RunContext,
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let manifest = ctx.manifest;
+    let mut command = match build_command(ctx) {
+        Ok(cmd) => cmd,
+        Err(message) => {
+            let _ = writeln!(err, "zlom: plugin {}: {message}", manifest.name);
+            return 126;
+        }
+    };
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        let mode = manifest.sandbox;
+        let timeout = manifest.timeout_secs;
+        command.pre_exec(move || {
+            crate::sys::reset_child_signals();
+            crate::sys::setpgid(0, 0);
+            if mode == SandboxMode::Limits
+                && !crate::sandbox::apply_limits(Some(timeout))
+            {
+                return Err(std::io::Error::from_raw_os_error(1));
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin {}: nie mogę uruchomić: {e}", manifest.name);
+            return 127;
+        }
+    };
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    let stdout = child.stdout.take().expect("stdout piped");
+    let stderr = child.stderr.take().expect("stderr piped");
+    // Czytelnik linii stdout pluginu z limitem rozmiaru linii.
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader
+                .by_ref()
+                .take((MAX_LINE_BYTES + 1) as u64)
+                .read_line(&mut line)
+            {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.len() > MAX_LINE_BYTES {
+                        let _ = tx.send(Err("linia JSON-RPC za długa".to_string()));
+                        break;
+                    }
+                    if tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = String::new();
+        let _ = reader.by_ref().take(64 * 1024).read_to_string(&mut buf);
+        let _ = err_tx.send(buf);
+    });
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let request = Json::Obj(vec![
+        ("jsonrpc".into(), Json::Str("2.0".into())),
+        ("id".into(), Json::Num(1.0)),
+        ("method".into(), Json::Str("plugin.run".into())),
+        (
+            "params".into(),
+            Json::Obj(vec![
+                ("api".into(), Json::Str(PLUGIN_API_VERSION.into())),
+                (
+                    "args".into(),
+                    Json::Arr(args.iter().map(|a| Json::Str(a.clone())).collect()),
+                ),
+                ("cwd".into(), Json::Str(cwd)),
+            ]),
+        ),
+    ]);
+    if writeln!(stdin, "{}", request.to_string_compact()).is_err() {
+        let _ = writeln!(err, "zlom: plugin {}: zamknięte stdin", manifest.name);
+        kill_child_group(&child);
+        let _ = child.wait();
+        return 126;
+    }
+    let _ = stdin.flush();
+    #[allow(unused_assignments)]
+    let mut status: Option<i32> = None;
+    loop {
+        let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = writeln!(
+                err,
+                "zlom: plugin {}: timeout {} s, zabijam",
+                manifest.name, manifest.timeout_secs
+            );
+            kill_child_group(&child);
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = child.kill();
+            let _ = child.wait();
+            status = Some(124);
+            break;
+        }
+        match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(Ok(line)) => {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let message = match parse_json(line) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = writeln!(err, "zlom: plugin {}: zły JSON: {e}", manifest.name);
+                        kill_child_group(&child);
+                        let _ = child.wait();
+                        status = Some(126);
+                        break;
+                    }
+                };
+                if message.get("method").is_some() {
+                    // Wywołanie host.* od pluginu.
+                    let reply = handle_host_call(ctx, &message, err);
+                    if writeln!(stdin, "{}", reply.to_string_compact()).is_err() {
+                        kill_child_group(&child);
+                        let _ = child.wait();
+                        status = Some(126);
+                        break;
+                    }
+                    let _ = stdin.flush();
+                } else if message.get("id").and_then(Json::as_i64) == Some(1) {
+                    if let Some(error) = message.get("error") {
+                        let text = error
+                            .get("message")
+                            .and_then(Json::as_str)
+                            .unwrap_or("błąd pluginu");
+                        let _ = writeln!(err, "zlom: plugin {}: {text}", manifest.name);
+                        status = Some(1);
+                    } else {
+                        let result = message.get("result").cloned().unwrap_or(Json::Null);
+                        if let Some(output) = result.get("output").and_then(Json::as_str) {
+                            let _ = write!(out, "{output}");
+                            if !output.is_empty() && !output.ends_with('\n') {
+                                let _ = writeln!(out);
+                            }
+                        }
+                        status = Some(
+                            result
+                                .get("status")
+                                .and_then(Json::as_i64)
+                                .unwrap_or(0) as i32,
+                        );
+                    }
+                    break;
+                }
+            }
+            Ok(Err(e)) => {
+                let _ = writeln!(err, "zlom: plugin {}: {e}", manifest.name);
+                kill_child_group(&child);
+                let _ = child.wait();
+                status = Some(126);
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(exit)) = child.try_wait() {
+                    // Plugin skończył bez odpowiedzi JSON-RPC.
+                    let _ = writeln!(
+                        err,
+                        "zlom: plugin {}: zakończył się bez odpowiedzi (kod {:?})",
+                        manifest.name,
+                        exit.code()
+                    );
+                    status = Some(exit.code().unwrap_or(126));
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let exit = child.wait().ok();
+                let _ = writeln!(
+                    err,
+                    "zlom: plugin {}: zakończył się bez odpowiedzi (kod {:?})",
+                    manifest.name,
+                    exit.and_then(|s| s.code())
+                );
+                status = Some(126);
+                break;
+            }
+        }
+    }
+    drop(stdin);
+    // Plugin mógł zostać w tle po odpowiedzi: grupa dostaje SIGTERM.
+    if let Ok(None) = child.try_wait() {
+        kill_child_group(&child);
+        let grace = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < grace {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Ok(text) = err_rx.recv_timeout(Duration::from_millis(200)) {
+        if !text.trim().is_empty() {
+            let _ = write!(err, "{text}");
+            if !text.ends_with('\n') {
+                let _ = writeln!(err);
+            }
+        }
+    }
+    status.unwrap_or(126)
+}
+
+// ---------------------------------------------------------------------------
+// Plugin native (.so, dlopen, jawne zaufanie)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod native {
+    use std::ffi::{c_char, c_int, c_void, CString};
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlerror() -> *mut c_char;
+    }
+
+    const RTLD_NOW: c_int = 2;
+    const RTLD_LOCAL: c_int = 0;
+
+    type ApiFn = unsafe extern "C" fn() -> *const c_char;
+    type RunFn = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> c_int;
+
+    pub fn run(path: &std::path::Path, request_json: &str) -> Result<(i32, String), String> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "ścieżka ze znakiem NUL".to_string())?;
+        unsafe {
+            let handle = dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+            if handle.is_null() {
+                return Err(format!("dlopen {}: {}", path.display(), dl_error()));
+            }
+            let api_sym = dlsym(handle, b"zlom_plugin_api\0".as_ptr() as *const c_char);
+            let run_sym = dlsym(handle, b"zlom_plugin_run\0".as_ptr() as *const c_char);
+            if api_sym.is_null() || run_sym.is_null() {
+                return Err(
+                    "brak symboli zlom_plugin_api / zlom_plugin_run".to_string()
+                );
+            }
+            let api_fn: ApiFn = std::mem::transmute(api_sym);
+            let api_ptr = api_fn();
+            if api_ptr.is_null() {
+                return Err("zlom_plugin_api zwróciło NULL".to_string());
+            }
+            let api = std::ffi::CStr::from_ptr(api_ptr).to_string_lossy().to_string();
+            if !super::api_compatible(&api) {
+                return Err(format!(
+                    "API native {api} niezgodne z hostem {}",
+                    super::PLUGIN_API_VERSION
+                ));
+            }
+            let run_fn: RunFn = std::mem::transmute(run_sym);
+            let request = CString::new(request_json).map_err(|_| "request z NUL".to_string())?;
+            let mut buffer = vec![0u8; 64 * 1024];
+            let status = run_fn(
+                request.as_ptr(),
+                buffer.as_mut_ptr() as *mut c_char,
+                buffer.len(),
+            );
+            let end = buffer.iter().position(|b| *b == 0).unwrap_or(buffer.len());
+            let output = String::from_utf8_lossy(&buffer[..end]).to_string();
+            // Celowo bez dlclose: kod mógł zostawić wątki/atexit.
+            Ok((status, output))
+        }
+    }
+
+    unsafe fn dl_error() -> String {
+        let ptr = dlerror();
+        if ptr.is_null() {
+            "nieznany błąd".to_string()
+        } else {
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().to_string()
+        }
+    }
+}
+
+fn run_native_plugin(
+    manifest: &Manifest,
+    args: &[String],
+    trust_native: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if !manifest.native_trust || !trust_native {
+        let _ = writeln!(
+            err,
+            "zlom: plugin {}: native wymaga native_trust = true w manifeście \
+             ORAZ flagi --trust-native (kod w procesie powłoki, bez izolacji)",
+            manifest.name
+        );
+        return 126;
+    }
+    let _ = writeln!(
+        err,
+        "zlom: plugin {}: UWAGA native w procesie powłoki, uprawnienia i sandbox nie obowiązują",
+        manifest.name
+    );
+    let request = Json::Obj(vec![
+        ("api".into(), Json::Str(PLUGIN_API_VERSION.into())),
+        (
+            "args".into(),
+            Json::Arr(args.iter().map(|a| Json::Str(a.clone())).collect()),
+        ),
+    ])
+    .to_string_compact();
+    #[cfg(unix)]
+    {
+        match native::run(&manifest.dir.join(&manifest.entry), &request) {
+            Ok((status, output)) => {
+                let _ = write!(out, "{output}");
+                if !output.is_empty() && !output.ends_with('\n') {
+                    let _ = writeln!(out);
+                }
+                status
+            }
+            Err(e) => {
+                let _ = writeln!(err, "zlom: plugin {}: {e}", manifest.name);
+                126
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        let _ = writeln!(err, "zlom: plugin {}: native tylko na Unix", manifest.name);
+        126
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instalacja / enable / disable
+// ---------------------------------------------------------------------------
+
+fn copy_plugin_tree(source: &Path, target: &Path) -> Result<(), String> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    copy_tree_inner(source, target, &mut files, &mut bytes)
+}
+
+fn copy_tree_inner(
+    source: &Path,
+    target: &Path,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> Result<(), String> {
+    std::fs::create_dir_all(target).map_err(|e| format!("install: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o700));
+    }
+    for entry in std::fs::read_dir(source).map_err(|e| format!("install: {e}"))? {
+        let entry = entry.map_err(|e| format!("install: {e}"))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("install: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "install: symlink w paczce pluginu odrzucony: {}",
+                path.display()
+            ));
+        }
+        let dest = target.join(entry.file_name());
+        if meta.is_dir() {
+            copy_tree_inner(&path, &dest, files, bytes)?;
+        } else if meta.is_file() {
+            *files += 1;
+            *bytes += meta.len();
+            if *files > MAX_PLUGIN_FILES || *bytes > MAX_PLUGIN_BYTES {
+                return Err("install: paczka pluginu za duża".to_string());
+            }
+            std::fs::copy(&path, &dest).map_err(|e| format!("install: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                // Zachowaj bit wykonywalności binarki, reszta 0600.
+                let mode = if meta.mode() & 0o111 != 0 { 0o700 } else { 0o600 };
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn install_plugin(home: &str, source: &Path, force: bool) -> Result<Manifest, String> {
+    let source = if source.is_file()
+        && source.file_name().map(|n| n == "plugin.rdza").unwrap_or(false)
+    {
+        source.parent().ok_or("install: zła ścieżka")?.to_path_buf()
+    } else {
+        source.to_path_buf()
+    };
+    if !source.join("plugin.rdza").is_file() {
+        return Err(format!(
+            "install: {} nie zawiera plugin.rdza",
+            source.display()
+        ));
+    }
+    // Walidacja manifestu przed kopiowaniem (bez wymogu zaufanych
+    // uprawnień źródła; kopia dostaje 0700/0600).
+    let content = std::fs::read_to_string(source.join("plugin.rdza"))
+        .map_err(|e| format!("install: {e}"))?;
+    if content.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("install: manifest za duży".to_string());
+    }
+    let manifest = parse_manifest(&content, &source)?;
+    let root = plugins_root(home);
+    std::fs::create_dir_all(&root).map_err(|e| format!("install: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [Path::new(home).join(".zlom"), root.clone()] {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let target = root.join(&manifest.name);
+    if target.exists() {
+        if !force {
+            return Err(format!(
+                "install: plugin {} już istnieje (--force nadpisuje)",
+                manifest.name
+            ));
+        }
+        std::fs::remove_dir_all(&target).map_err(|e| format!("install: {e}"))?;
+    }
+    if let Err(e) = copy_plugin_tree(&source, &target) {
+        let _ = std::fs::remove_dir_all(&target);
+        return Err(e);
+    }
+    load_manifest(&target)
+}
+
+// ---------------------------------------------------------------------------
+// Builtin `plugin`
+// ---------------------------------------------------------------------------
+
+const USAGE: &str = "użycie: plugin list | info <nazwa> | install <katalog> [--force] | \
+enable <nazwa> | disable <nazwa> | run <nazwa> [--trust-native] [argumenty...]";
+
+pub fn cmd_plugin(
+    shell: &mut Shell,
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let home = match shell.get_var("HOME") {
+        Some(home) => home.to_string(),
+        None => {
+            let _ = writeln!(err, "zlom: plugin: HOME nieustawione");
+            return 1;
+        }
+    };
+    if !crate::plugins::plugins_enabled(shell.get_var("ZLOM_NO_PLUGINS")) {
+        let _ = writeln!(err, "zlom: plugin: wyłączone przez ZLOM_NO_PLUGINS=1");
+        return 1;
+    }
+    match args.first().map(|s| s.as_str()) {
+        None | Some("list") => {
+            let mut any = false;
+            for item in discover(&home) {
+                any = true;
+                match item {
+                    Ok(m) => {
+                        let _ = writeln!(
+                            out,
+                            "{} {} [{}] api={} sandbox={} {}{}",
+                            m.name,
+                            m.version,
+                            m.kind.name(),
+                            m.api,
+                            m.sandbox.name(),
+                            if is_enabled(&m) { "enabled" } else { "disabled" },
+                            if m.description.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" — {}", m.description)
+                            }
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "zlom: plugin: {e}");
+                    }
+                }
+            }
+            if !any {
+                let _ = writeln!(
+                    out,
+                    "brak pluginów API {PLUGIN_API_VERSION} w {}",
+                    plugins_root(&home).display()
+                );
+            }
+            0
+        }
+        Some("info") => {
+            let Some(name) = args.get(1) else {
+                let _ = writeln!(err, "zlom: {USAGE}");
+                return 2;
+            };
+            match find(&home, name) {
+                Ok(m) => {
+                    let _ = writeln!(out, "nazwa: {}", m.name);
+                    let _ = writeln!(out, "wersja: {}", m.version);
+                    let _ = writeln!(out, "api: {} (host {PLUGIN_API_VERSION})", m.api);
+                    let _ = writeln!(out, "kind: {}", m.kind.name());
+                    let _ = writeln!(out, "entry: {}", m.entry);
+                    let _ = writeln!(out, "katalog: {}", m.dir.display());
+                    let _ = writeln!(out, "stan: {}", if is_enabled(&m) { "enabled" } else { "disabled" });
+                    let _ = writeln!(out, "sandbox: {} timeout: {} s", m.sandbox.name(), m.timeout_secs);
+                    if !m.commands.is_empty() {
+                        let _ = writeln!(out, "komendy: {}", m.commands.join(", "));
+                    }
+                    let p = &m.permissions;
+                    let _ = writeln!(
+                        out,
+                        "uprawnienia: fs_read={:?} fs_write={:?} network={} exec={} env={:?}",
+                        p.fs_read, p.fs_write, p.network, p.exec, p.env
+                    );
+                    if m.kind == PluginKind::Native {
+                        let _ = writeln!(out, "native_trust: {}", m.native_trust);
+                    }
+                    if !m.description.is_empty() {
+                        let _ = writeln!(out, "opis: {}", m.description);
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: {e}");
+                    1
+                }
+            }
+        }
+        Some("install") => {
+            let force = args.iter().any(|a| a == "--force");
+            let Some(source) = args.get(1).filter(|a| !a.starts_with("--")) else {
+                let _ = writeln!(err, "zlom: {USAGE}");
+                return 2;
+            };
+            let source = expand_home(source, &home);
+            match install_plugin(&home, &source, force) {
+                Ok(m) => {
+                    let _ = writeln!(
+                        out,
+                        "zainstalowano plugin {} {} [{}] do {}",
+                        m.name,
+                        m.version,
+                        m.kind.name(),
+                        m.dir.display()
+                    );
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: plugin {e}");
+                    1
+                }
+            }
+        }
+        Some("enable") | Some("disable") => {
+            let enable = args[0] == "enable";
+            let Some(name) = args.get(1) else {
+                let _ = writeln!(err, "zlom: {USAGE}");
+                return 2;
+            };
+            match find(&home, name) {
+                Ok(m) => {
+                    let marker = disabled_marker(&m.dir);
+                    let result = if enable {
+                        match std::fs::remove_file(&marker) {
+                            Ok(()) => Ok(()),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        std::fs::write(&marker, b"disabled\n")
+                    };
+                    match result {
+                        Ok(()) => {
+                            let _ = writeln!(
+                                out,
+                                "plugin {} {}",
+                                m.name,
+                                if enable { "enabled" } else { "disabled" }
+                            );
+                            0
+                        }
+                        Err(e) => {
+                            let _ = writeln!(err, "zlom: plugin {}: {e}", m.name);
+                            1
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: {e}");
+                    1
+                }
+            }
+        }
+        Some("run") => {
+            let Some(name) = args.get(1) else {
+                let _ = writeln!(err, "zlom: {USAGE}");
+                return 2;
+            };
+            let rest = &args[2..];
+            let trust_native = rest.iter().any(|a| a == "--trust-native");
+            let plugin_args: Vec<String> = rest
+                .iter()
+                .filter(|a| a.as_str() != "--trust-native")
+                .cloned()
+                .collect();
+            match find(&home, name) {
+                Ok(m) => run_manifest(shell, &home, &m, &plugin_args, trust_native, out, err),
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: {e}");
+                    1
+                }
+            }
+        }
+        Some(other) => {
+            let _ = writeln!(err, "zlom: plugin: nieznana akcja {other}\n{USAGE}");
+            2
+        }
+    }
+}
+
+/// Uruchamia plugin z manifestu (plugin run i komendy zadeklarowane).
+pub fn run_manifest(
+    shell: &Shell,
+    home: &str,
+    manifest: &Manifest,
+    args: &[String],
+    trust_native: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if !crate::plugins::plugins_enabled(shell.get_var("ZLOM_NO_PLUGINS")) {
+        let _ = writeln!(err, "zlom: plugin: wyłączone przez ZLOM_NO_PLUGINS=1");
+        return 1;
+    }
+    if !is_enabled(manifest) {
+        let _ = writeln!(
+            err,
+            "zlom: plugin {} jest disabled (plugin enable {})",
+            manifest.name, manifest.name
+        );
+        return 1;
+    }
+    if manifest.kind == PluginKind::Native {
+        return run_native_plugin(manifest, args, trust_native, out, err);
+    }
+    let ctx = RunContext {
+        shell,
+        home: home.to_string(),
+        manifest,
+        deadline: Instant::now() + Duration::from_secs(manifest.timeout_secs),
+    };
+    run_process_plugin(&ctx, args, out, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_home(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zlom-plugin-api-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".zlom/plugins")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [&dir, &dir.join(".zlom"), &dir.join(".zlom/plugins")] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        dir
+    }
+
+    fn write600(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    const MANIFEST: &str = r#"plugin {
+    name = "witaj"
+    version = "0.1.0"
+    api = "2.0"
+    kind = "python"
+    entry = "witaj.py"
+    description = "test"
+    commands = ["witaj"]
+    sandbox = "limits"
+    timeout = 10
+    permissions {
+        fs_read = ["~/docs"]
+        network = false
+        exec = false
+        env = ["MOJ_TOKEN"]
+    }
+}
+"#;
+
+    #[test]
+    fn json_roundtrip() {
+        let value = parse_json(r#"{"a":[1,"x\ny",true,null],"b":{"c":2.5}}"#).unwrap();
+        assert_eq!(value.get("b").unwrap().get("c").unwrap().as_i64(), Some(2));
+        let text = value.to_string_compact();
+        assert_eq!(parse_json(&text).unwrap(), value);
+        assert!(parse_json("{zle").is_err());
+        assert!(parse_json("[1,]").is_err());
+    }
+
+    #[test]
+    fn manifest_and_api_compat() {
+        let m = parse_manifest(MANIFEST, Path::new("/tmp/x")).unwrap();
+        assert_eq!(m.name, "witaj");
+        assert_eq!(m.kind, PluginKind::Python);
+        assert_eq!(m.permissions.env, vec!["MOJ_TOKEN"]);
+        assert!(api_compatible("2.0"));
+        assert!(api_compatible("2.7"));
+        assert!(!api_compatible("1.0"));
+        assert!(!api_compatible("3.0"));
+        assert!(!api_compatible("2.x"));
+        let old = MANIFEST.replace("2.0", "1.0");
+        assert!(parse_manifest(&old, Path::new("/tmp/x")).is_err());
+        let traversal = MANIFEST.replace("witaj.py", "../witaj.py");
+        assert!(parse_manifest(&traversal, Path::new("/tmp/x")).is_err());
+        let native = MANIFEST
+            .replace("python", "native")
+            .replace("limits", "limits");
+        assert!(parse_manifest(&native, Path::new("/tmp/x")).is_err());
+    }
+
+    #[test]
+    fn path_permission_prefix() {
+        let home = temp_home("paths");
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        write600(&home.join("docs/a.txt"), "x");
+        let home_s = home.to_string_lossy().to_string();
+        let prefixes = vec!["~/docs".to_string()];
+        assert!(path_allowed("~/docs/a.txt", &prefixes, &home_s));
+        assert!(path_allowed("~/docs/nowy.txt", &prefixes, &home_s));
+        assert!(!path_allowed("~/docs/../sekret.txt", &prefixes, &home_s));
+        assert!(!path_allowed("/etc/passwd", &prefixes, &home_s));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn install_run_python_plugin() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let home = temp_home("py");
+        let home_s = home.to_string_lossy().to_string();
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        write600(&home.join("docs/a.txt"), "z pliku");
+        let source = home.join("src-witaj");
+        std::fs::create_dir_all(&source).unwrap();
+        write600(&source.join("plugin.rdza"), MANIFEST);
+        write600(
+            &source.join("witaj.py"),
+            "import zlom_plugin\n\n@zlom_plugin.command\ndef run(args, host):\n    token = host.env('MOJ_TOKEN')\n    tresc = host.fs_read('~/docs/a.txt')\n    try:\n        host.env('SEKRET')\n        odmowa = 'BRAK'\n    except PermissionError:\n        odmowa = 'odmowa'\n    return (0, f\"witaj {' '.join(args)} token={token} plik={tresc} {odmowa}\")\n\nzlom_plugin.main()\n",
+        );
+        let manifest = install_plugin(&home_s, &source, false).unwrap();
+        assert!(install_plugin(&home_s, &source, false).is_err());
+        let mut shell = Shell::new(false);
+        shell.set_var("HOME", &home_s, true);
+        shell.set_var("MOJ_TOKEN", "abc", true);
+        shell.set_var("SEKRET", "nie-wolno", true);
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let code = run_manifest(
+            &shell,
+            &home_s,
+            &manifest,
+            &["Armani".to_string()],
+            false,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            String::from_utf8_lossy(&out).trim(),
+            "witaj Armani token=abc plik=z pliku odmowa"
+        );
+        // Disable blokuje uruchomienie.
+        write600(&disabled_marker(&manifest.dir), "disabled\n");
+        let code = run_manifest(&shell, &home_s, &manifest, &[], false, &mut out, &mut err);
+        assert_eq!(code, 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn native_requires_trust() {
+        let content = MANIFEST
+            .replace("python", "native")
+            .replace("limits", "off")
+            .replace("witaj.py", "libwitaj.so");
+        let manifest = parse_manifest(&content, Path::new("/tmp/x")).unwrap();
+        let shell = Shell::new(false);
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let code = run_native_plugin(&manifest, &[], true, &mut out, &mut err);
+        assert_eq!(code, 126);
+        assert!(String::from_utf8_lossy(&err).contains("native_trust"));
+    }
+
+    #[test]
+    fn timeout_kills_plugin() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let home = temp_home("timeout");
+        let home_s = home.to_string_lossy().to_string();
+        let dir = home.join(".zlom/plugins/spij");
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        write600(
+            &dir.join("plugin.rdza"),
+            &MANIFEST
+                .replace("witaj", "spij")
+                .replace("timeout = 10", "timeout = 1"),
+        );
+        write600(&dir.join("spij.py"), "import time\ntime.sleep(30)\n");
+        let manifest = load_manifest(&dir).unwrap();
+        let shell = Shell::new(false);
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let start = Instant::now();
+        let code = run_manifest(&shell, &home_s, &manifest, &[], false, &mut out, &mut err);
+        assert_eq!(code, 124);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

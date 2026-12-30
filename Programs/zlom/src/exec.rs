@@ -2686,7 +2686,13 @@ fn run_simple_expanded(
         }
     }
 
-    if builtins::is_builtin(&name) {
+    // Builtiny oraz dynamiczne komendy pluginów API 2.0.
+    let is_plugin_command = !builtins::is_builtin(&name)
+        && shell
+            .get_var("HOME")
+            .map(|home| crate::plugin_api::find_command(home, &name).is_some())
+            .unwrap_or(false);
+    if builtins::is_builtin(&name) || is_plugin_command {
         let snapshot = if in_pipeline {
             Some(shell.snapshot())
         } else {

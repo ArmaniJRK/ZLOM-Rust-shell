@@ -1,0 +1,17 @@
+plugin {
+    name = "witaj"
+    version = "0.1.0"
+    api = "2.0"
+    kind = "python"
+    entry = "witaj.py"
+    description = "Przykładowy plugin Python (Plugin API 2.0)"
+    commands = ["witaj"]
+    sandbox = "limits"
+    timeout = 10
+    permissions {
+        fs_read = ["~/docs"]
+        network = false
+        exec = false
+        env = []
+    }
+}

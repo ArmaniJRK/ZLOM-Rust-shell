@@ -40,6 +40,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("mux", "mux new <nazwa> [katalog] [-d] | attach <nazwa> | list | detach | kill <nazwa> — multiplekser: sesje i panele (Ctrl-B %/\" podział, Ctrl-B d detach)"),
     ("mapfile", "mapfile [-t] [tablica] — wczytaj linie stdin do tablicy (też readarray)"),
     ("popd", "popd — wróć do katalogu ze stosu"),
+    ("plugin", "plugin list|info <nazwa>|install <katalog> [--force]|enable|disable <nazwa>|run <nazwa> [--trust-native] [args] — pluginy API 2.0 (manifest plugin.rdza, Python/Rust/native, uprawnienia, sandbox)"),
     ("printf", "printf [-v zmienna] format [argumenty] — formatowane wyjście %s %d %x %f %c %%; -v zapisuje do zmiennej"),
     ("pushd", "pushd [katalog] — odłóż katalog na stos i przejdź"),
     ("pwd", "pwd [-L|-P] — bieżący katalog"),
@@ -199,7 +200,14 @@ pub fn run(
         "mux" => crate::mux::run_cli(args),
         "swapsrv" => cmd_swapsrv(shell, args, err),
         "trap" => cmd_trap(shell, args, out, err),
-        _ => return None,
+        "plugin" => crate::plugin_api::cmd_plugin(shell, args, out, err),
+        _ => {
+            // Dynamiczne komendy pluginów API 2.0 (commands w
+            // plugin.rdza): ładowane na żądanie, bez restartu.
+            let home = shell.get_var("HOME")?.to_string();
+            let manifest = crate::plugin_api::find_command(&home, name)?;
+            crate::plugin_api::run_manifest(shell, &home, &manifest, args, false, out, err)
+        }
     };
     Some(status)
 }

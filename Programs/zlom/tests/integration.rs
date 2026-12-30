@@ -1393,3 +1393,41 @@ fn malformed_input_does_not_panic() {
     let out = zlom("echo {1..9223372036854775807..-9223372036854775808} | head -c 20");
     assert_ne!(out.status.code(), Some(101));
 }
+
+#[test]
+fn plugin_api_install_run_and_command() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        return;
+    }
+    let home = std::env::temp_dir().join(format!("zlom-it-plugin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".zlom/plugins")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for d in [&home, &home.join(".zlom"), &home.join(".zlom/plugins")] {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/plugins/witaj-python");
+    let run = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_zlom"))
+            .arg("-c")
+            .arg(command)
+            .env("HOME", &home)
+            .output()
+            .unwrap()
+    };
+    let out = run(&format!("plugin install {example}"));
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run("plugin list");
+    assert!(stdout(&out).contains("witaj 0.1.0 [python]"), "{}", stdout(&out));
+    let out = run("plugin run witaj Armani");
+    assert_eq!(stdout(&out), "witaj, Armani!\n");
+    // Komenda zadeklarowana przez plugin, ładowana dynamicznie.
+    let out = run("witaj swiecie");
+    assert_eq!(stdout(&out), "witaj, swiecie!\n");
+    let out = run("plugin disable witaj; plugin run witaj");
+    assert_ne!(out.status.code(), Some(0));
+    std::fs::remove_dir_all(&home).ok();
+}

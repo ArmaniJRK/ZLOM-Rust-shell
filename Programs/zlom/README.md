@@ -38,6 +38,15 @@ o następny panel, c nowy, x zamknij, d detach. Limity wobec
 tmux: minimalny emulator terminala (bez kolorów SGR i ekranu
 alternatywnego), jeden klient na sesję, brak okien i scrollbacku.
 
+Pluginy API 2.0: `plugin list|install|enable|disable|info|run`,
+manifest `plugin.rdza`, dynamiczne ładowanie bez restartu, pluginy
+Python (shim `zlom_plugin`), Rust/proces (JSON-RPC po stdio) i native
+.so (dlopen, jawne zaufanie `--trust-native`, bez izolacji).
+Uprawnienia w manifeście: fs_read/fs_write, network, exec, env;
+izolacja per plugin `sandbox = "full|limits|off"` (full = bubblewrap
+albo jasny błąd). Szczegóły: [docs/plugins.md](docs/plugins.md),
+przykłady w `examples/plugins/`.
+
 Budowanie i testy:
 
     cargo test
