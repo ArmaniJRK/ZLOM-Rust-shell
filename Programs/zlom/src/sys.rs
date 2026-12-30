@@ -1,0 +1,406 @@
+//! Warstwa systemowa: własne FFI do libc przez `extern "C"`.
+//!
+//! Decyzja: zero zależności zewnętrznych (jedyny wyjątek to własny
+//! crate `translations` z tego repozytorium), więc zamiast crate'a
+//! `libc` deklarujemy tu tylko te funkcje, których naprawdę używamy:
+//! sygnały, grupy procesów, terminal (termios/tcsetpgrp), waitpid.
+//! Działa na Linuxie i w Termuxie (Android/bionic) — numery sygnałów
+//! i flagi termios są zgodne; różni się tylko offset `c_cc` w
+//! strukturze termios (patrz [`TermiosGuard`]).
+
+#![allow(dead_code)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// Numery sygnałów (Linux x86_64/ARM64, Android tak samo).
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
+pub const SIGKILL: i32 = 9;
+pub const SIGTERM: i32 = 15;
+pub const SIGCHLD: i32 = 17;
+pub const SIGCONT: i32 = 18;
+pub const SIGSTOP: i32 = 19;
+pub const SIGTSTP: i32 = 20;
+pub const SIGTTIN: i32 = 21;
+pub const SIGTTOU: i32 = 22;
+
+/// Sygnały, które interaktywna powłoka ignoruje (job control),
+/// a dzieci dostają z powrotem domyślne zachowanie.
+pub const JOB_SIGNALS: [i32; 4] = [SIGINT, SIGTSTP, SIGTTIN, SIGTTOU];
+
+#[cfg(unix)]
+mod ffi {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn signal(signum: c_int, handler: usize) -> usize;
+        pub fn kill(pid: c_int, sig: c_int) -> c_int;
+        pub fn getpid() -> c_int;
+        pub fn getpgrp() -> c_int;
+        pub fn setpgid(pid: c_int, pgid: c_int) -> c_int;
+        pub fn tcgetpgrp(fd: c_int) -> c_int;
+        pub fn tcsetpgrp(fd: c_int, pgrp: c_int) -> c_int;
+        pub fn isatty(fd: c_int) -> c_int;
+        pub fn tcgetattr(fd: c_int, termios: *mut u8) -> c_int;
+        pub fn tcsetattr(fd: c_int, action: c_int, termios: *const u8) -> c_int;
+        pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        pub fn getuid() -> u32;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn __errno_location() -> *mut c_int;
+    }
+    pub fn errno() -> i32 {
+        unsafe { *__errno_location() }
+    }
+}
+
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+
+/// Ustawia ignorowanie sygnału (SIG_IGN).
+pub fn ignore_signal(sig: i32) {
+    #[cfg(unix)]
+    unsafe {
+        ffi::signal(sig, SIG_IGN);
+    }
+    #[cfg(not(unix))]
+    let _ = sig;
+}
+
+/// Przywraca domyślne zachowanie sygnału (SIG_DFL) — dla dzieci.
+pub fn default_signal(sig: i32) {
+    #[cfg(unix)]
+    unsafe {
+        ffi::signal(sig, SIG_DFL);
+    }
+    #[cfg(not(unix))]
+    let _ = sig;
+}
+
+/// Interaktywna powłoka: ignoruj SIGINT/SIGTSTP/SIGTTIN/SIGTTOU,
+/// żeby Ctrl-C/Ctrl-Z działały na zadanie pierwszoplanowe, nie na nią.
+pub fn ignore_job_signals() {
+    for sig in JOB_SIGNALS {
+        ignore_signal(sig);
+    }
+}
+
+/// Dziecko (po fork / w pre_exec): domyślne zachowanie sygnałów
+/// job-control i SIGQUIT/SIGCHLD, niezależnie od tego, co ignoruje
+/// powłoka rodzicielska. Ignorowane dyspozycje przeżywają exec,
+/// więc bez tego `sleep` w tle nie reagowałby na Ctrl-C.
+pub fn reset_child_signals() {
+    for sig in JOB_SIGNALS {
+        default_signal(sig);
+    }
+    default_signal(SIGQUIT);
+    default_signal(SIGCHLD);
+}
+
+pub fn kill(pid: i32, sig: i32) -> Result<(), i32> {
+    #[cfg(unix)]
+    {
+        if unsafe { ffi::kill(pid, sig) } == 0 {
+            Ok(())
+        } else {
+            Err(ffi::errno())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, sig);
+        Err(1)
+    }
+}
+
+pub fn getpid() -> i32 {
+    #[cfg(unix)]
+    {
+        unsafe { ffi::getpid() }
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::id() as i32
+    }
+}
+
+pub fn getpgrp() -> i32 {
+    #[cfg(unix)]
+    {
+        unsafe { ffi::getpgrp() }
+    }
+    #[cfg(not(unix))]
+    {
+        getpid()
+    }
+}
+
+/// setpgid(2); błędy ignorujemy celowo (wyścig rodzic/dziecko:
+/// obie strony próbują, jedna wygrywa, druga dostaje EACCES/EINVAL).
+pub fn setpgid(pid: i32, pgid: i32) {
+    #[cfg(unix)]
+    unsafe {
+        ffi::setpgid(pid, pgid);
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, pgid);
+}
+
+pub fn tcgetpgrp(fd: i32) -> i32 {
+    #[cfg(unix)]
+    {
+        unsafe { ffi::tcgetpgrp(fd) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        -1
+    }
+}
+
+/// Oddaje terminal grupie procesów `pgrp`. Powłoka ignoruje SIGTTOU,
+/// więc samo tcsetpgrp z tła nie zatrzyma powłoki.
+pub fn tcsetpgrp(fd: i32, pgrp: i32) {
+    #[cfg(unix)]
+    unsafe {
+        ffi::tcsetpgrp(fd, pgrp);
+    }
+    #[cfg(not(unix))]
+    let _ = (fd, pgrp);
+}
+
+pub fn isatty(fd: i32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { ffi::isatty(fd) == 1 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        false
+    }
+}
+
+pub fn getuid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { ffi::getuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Czyta porcję bajtów z fd (bez buforowania std). 0 = EOF/błąd.
+pub fn read_chunk(fd: i32, buf: &mut [u8]) -> usize {
+    #[cfg(unix)]
+    {
+        let n = unsafe {
+            ffi::read(
+                fd,
+                buf.as_mut_ptr() as *mut std::os::raw::c_void,
+                buf.len(),
+            )
+        };
+        if n > 0 {
+            n as usize
+        } else {
+            0
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fd, buf);
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// waitpid ze statusami stopped/continued (job control)
+// ---------------------------------------------------------------------------
+
+pub const WNOHANG: i32 = 1;
+pub const WUNTRACED: i32 = 2;
+pub const WCONTINUED: i32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WaitEvent {
+    /// Proces zakończył się; kod jak w powłoce (kod albo 128+sygnał).
+    Exited(i32),
+    /// Proces zatrzymany sygnałem (SIGTSTP/SIGSTOP/SIGTTIN/SIGTTOU).
+    Stopped(i32),
+    /// Proces wznowiony po zatrzymaniu (SIGCONT).
+    Continued,
+}
+
+/// Dekoduje status waitpid(2) na zdarzenie. Czysta funkcja (testowalna).
+pub fn decode_wait_event(status: i32) -> WaitEvent {
+    let low = status & 0x7f;
+    if status == 0xffff {
+        WaitEvent::Continued
+    } else if low == 0 {
+        WaitEvent::Exited((status >> 8) & 0xff)
+    } else if low == 0x7f {
+        // WIFSTOPPED: sygnał zatrzymujący w starszym bajcie.
+        WaitEvent::Stopped((status >> 8) & 0xff)
+    } else {
+        WaitEvent::Exited(128 + low)
+    }
+}
+
+/// waitpid(pid, options). `None` = brak zdarzenia (WNOHANG)
+/// albo nie ma takiego dziecka (ECHILD).
+pub fn waitpid_event(pid: u32, options: i32) -> Option<WaitEvent> {
+    #[cfg(unix)]
+    {
+        let mut status = 0i32;
+        loop {
+            let result = unsafe { ffi::waitpid(pid as i32, &mut status, options) };
+            if result == pid as i32 {
+                return Some(decode_wait_event(status));
+            }
+            if result < 0 && ffi::errno() == 4 {
+                // EINTR: ponów, chyba że WNOHANG — wtedy po prostu brak.
+                if options & WNOHANG != 0 {
+                    return None;
+                }
+                continue;
+            }
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, options);
+        Some(WaitEvent::Exited(127))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// trap INT: handler ustawia tylko flagę (async-signal-safe)
+// ---------------------------------------------------------------------------
+
+static SIGINT_SEEN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigint(_sig: i32) {
+    SIGINT_SEEN.store(true, Ordering::SeqCst);
+}
+
+/// Instaluje handler SIGINT dla `trap '...' INT`. Wykonawca sprawdza
+/// flagę między komendami i uruchamia treść trapa w normalnym kontekście.
+pub fn install_sigint_trap() {
+    #[cfg(unix)]
+    unsafe {
+        ffi::signal(SIGINT, on_sigint as usize);
+    }
+}
+
+pub fn take_sigint() -> bool {
+    SIGINT_SEEN.swap(false, Ordering::SeqCst)
+}
+
+// ---------------------------------------------------------------------------
+// termios: tryb raw edytora linii
+// ---------------------------------------------------------------------------
+
+// Flagi termios (Linux/Android zgodne).
+const ICRNL: u32 = 0x0100;
+const IXON: u32 = 0x0400;
+const ISIG: u32 = 0x0001;
+const ICANON: u32 = 0x0002;
+const ECHO: u32 = 0x0008;
+const IEXTEN: u32 = 0x8000;
+const TCSANOW: i32 = 0;
+
+/// Offset pola `c_cc` w struct termios: glibc ma dodatkowy bajt
+/// `c_line` po flagach (cc od 17), bionic (Termux) nie (cc od 16).
+#[cfg(target_os = "android")]
+const CC_OFFSET: usize = 16;
+#[cfg(not(target_os = "android"))]
+const CC_OFFSET: usize = 17;
+const VTIME: usize = 5;
+const VMIN: usize = 6;
+
+/// Strażnik trybu raw: zapisuje oryginalne termios, przełącza fd
+/// w tryb raw (bez echo/kanonicznego/ISIG — Ctrl-C i Ctrl-Z przychodzą
+/// jako bajty do edytora), przy Drop przywraca oryginał.
+/// Bufor 128 B mieści termios glibc (60 B) i bionic (52 B) z zapasem;
+/// modyfikujemy tylko flagi na znanych offsetach i VMIN/VTIME.
+pub struct TermiosGuard {
+    fd: i32,
+    original: [u8; 128],
+    active: bool,
+}
+
+impl TermiosGuard {
+    pub fn raw(fd: i32) -> Option<TermiosGuard> {
+        #[cfg(unix)]
+        {
+            let mut original = [0u8; 128];
+            if unsafe { ffi::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let mut raw = original;
+            let read_flag = |buf: &[u8; 128], offset: usize| -> u32 {
+                u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+            };
+            let write_flag = |buf: &mut [u8; 128], offset: usize, value: u32| {
+                buf[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+            };
+            // c_iflag @0: bez IXON (Ctrl-S/Q) i ICRNL (CR zostaje CR).
+            let iflag = read_flag(&raw, 0) & !(IXON | ICRNL);
+            write_flag(&mut raw, 0, iflag);
+            // c_lflag @12: bez ISIG/ICANON/ECHO/IEXTEN.
+            let lflag = read_flag(&raw, 12) & !(ISIG | ICANON | ECHO | IEXTEN);
+            write_flag(&mut raw, 12, lflag);
+            // VMIN=1, VTIME=0: read czeka na co najmniej 1 bajt.
+            raw[CC_OFFSET + VMIN] = 1;
+            raw[CC_OFFSET + VTIME] = 0;
+            if unsafe { ffi::tcsetattr(fd, TCSANOW, raw.as_ptr()) } != 0 {
+                return None;
+            }
+            Some(TermiosGuard {
+                fd,
+                original,
+                active: true,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            None
+        }
+    }
+}
+
+impl Drop for TermiosGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.active {
+            unsafe {
+                ffi::tcsetattr(self.fd, TCSANOW, self.original.as_ptr());
+            }
+            self.active = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_status_decoding() {
+        // exit(3): status = 3 << 8
+        assert_eq!(decode_wait_event(3 << 8), WaitEvent::Exited(3));
+        assert_eq!(decode_wait_event(0), WaitEvent::Exited(0));
+        // zabity SIGTERM (15): status = 15
+        assert_eq!(decode_wait_event(15), WaitEvent::Exited(143));
+        assert_eq!(decode_wait_event(9), WaitEvent::Exited(137));
+        // zatrzymany SIGTSTP (20): status = (20 << 8) | 0x7f
+        assert_eq!(decode_wait_event((20 << 8) | 0x7f), WaitEvent::Stopped(20));
+        assert_eq!(decode_wait_event((19 << 8) | 0x7f), WaitEvent::Stopped(19));
+        // wznowiony: 0xffff
+        assert_eq!(decode_wait_event(0xffff), WaitEvent::Continued);
+    }
+}

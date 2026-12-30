@@ -1,20 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- `Translations/`: 42 language-to-language programs (`py2rust`,
-  `rust2py`, `kotlin2rust`, `node2rust`, `c2rust`, `ruby2rust` and
-  every other pair of the 7 languages, every direction), shared CLI
-  in `src/cli.rs`, `--run` for rust/python/node/ruby/c/cpp targets
-  (kotlin: clear error), installer `Translations/scripts/install.sh`,
-  `translations` crate 0.2.0.
-- ZLOM: auto-translation on language conflict — `./script.py`,
-  `script.py`, `zlom script.py` and `source script.py` automatically
-  invoke the `py2rust --run` equivalent (a shebang for its own
-  interpreter in PATH runs natively; disable with
-  `ZLOM_NO_AUTOTRANSLATE=1`; hint when a missing command matches a
-  foreign-language file).
-
 ## 0.2.0 — 2026-12-30
 
 Full shell language, job control, line editor, persistent history,
