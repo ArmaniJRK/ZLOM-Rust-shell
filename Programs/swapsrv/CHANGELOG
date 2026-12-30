@@ -16,6 +16,8 @@
 
 ## Unreleased
 
+- Gotowe artefakty Rust: rlib/dylib/staticlib/object/binary/rdza-package obok źródeł, metadata kind/platform/arch/rustc/abi/executable, filtry list/get, walidacja magic bytes, bezpieczny bit wykonywalności; integracja COLA (gotowy .rlib), RDZA (install swapsrv:), ZLOM (plugin/session publish|fetch).
+
 - nikto-audyt i burp proxy-audyt własnego serwera, nagłówki
   bezpieczeństwa; hardening audytu: token constant-time, limity
   połączeń/body, traversal/symlink, podpis HMAC weryfikowany,

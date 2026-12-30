@@ -130,6 +130,55 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Rodzaj artefaktu przechowywanego w SWAPSRV: nie tylko źródła
+/// i moduły, także gotowe biblioteki Rust i binarki.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind { Source, Rlib, Dylib, StaticLib, Object, Binary, RdzaPackage }
+impl ArtifactKind {
+    pub fn name(self) -> &'static str { match self {
+        ArtifactKind::Source => "source", ArtifactKind::Rlib => "rlib",
+        ArtifactKind::Dylib => "dylib", ArtifactKind::StaticLib => "staticlib",
+        ArtifactKind::Object => "object", ArtifactKind::Binary => "binary",
+        ArtifactKind::RdzaPackage => "rdza-package" } }
+    pub fn parse(s: &str) -> Option<ArtifactKind> { Some(match s.trim().to_ascii_lowercase().as_str() {
+        "source" | "src" | "module" => ArtifactKind::Source,
+        "rlib" => ArtifactKind::Rlib,
+        "dylib" | "so" | "cdylib" | "shared" => ArtifactKind::Dylib,
+        "staticlib" | "a" | "static" => ArtifactKind::StaticLib,
+        "object" | "o" | "obj" => ArtifactKind::Object,
+        "binary" | "bin" | "executable" => ArtifactKind::Binary,
+        "rdza-package" | "rdza" | "package" => ArtifactKind::RdzaPackage,
+        _ => return None }) }
+    /// Wnioskowanie z nazwy pliku i magic bytes.
+    pub fn infer(file: &str, body: &[u8]) -> ArtifactKind {
+        let lower = file.to_ascii_lowercase();
+        if lower.ends_with(".rlib") { return ArtifactKind::Rlib; }
+        if lower.ends_with(".so") || lower.contains(".so.") { return ArtifactKind::Dylib; }
+        if lower.ends_with(".a") { return ArtifactKind::StaticLib; }
+        if lower.ends_with(".o") { return ArtifactKind::Object; }
+        if lower.ends_with(".rdza") { return ArtifactKind::RdzaPackage; }
+        if body.starts_with(b"\x7fELF") && !file.contains('.') { return ArtifactKind::Binary; }
+        ArtifactKind::Source
+    }
+    /// Walidacja magic bytes; źródła bez wymogu.
+    pub fn validate(self, body: &[u8]) -> Result<(), String> {
+        let elf = body.starts_with(b"\x7fELF");
+        let ar = body.starts_with(b"!<arch>\n");
+        match self {
+            ArtifactKind::Rlib | ArtifactKind::StaticLib if !ar =>
+                Err(format!("{}: oczekiwano archiwum ar (!<arch>)", self.name())),
+            ArtifactKind::Dylib | ArtifactKind::Object | ArtifactKind::Binary if !elf =>
+                Err(format!("{}: oczekiwano pliku ELF", self.name())),
+            ArtifactKind::RdzaPackage => {
+                let text = std::str::from_utf8(body).map_err(|_| "rdza-package: nie jest tekstem .rdza".to_string())?;
+                crate::format::parse(text).map(|_| ()).map_err(|e| format!("rdza-package: {e}"))
+            }
+            _ => Ok(()),
+        }
+    }
+    pub fn default_executable(self) -> bool { matches!(self, ArtifactKind::Binary | ArtifactKind::Dylib) }
+}
+
 #[derive(Debug, Clone)]
 pub struct VersionInfo {
     pub version: String,
@@ -140,63 +189,103 @@ pub struct VersionInfo {
     pub description: String,
     pub language: String,
     pub platform: String,
+    pub kind: String,
+    pub arch: String,
+    pub rustc: String,
+    pub abi: String,
+    pub executable: bool,
 }
 
-fn payload_file(dir: &Path) -> Option<PathBuf> {
+fn payload_files(dir: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
         .filter(|p| p.is_file() && !p.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(true))
         .filter(|p| p.file_name().map(|n| n != "module.rdza").unwrap_or(true))
         .collect();
     files.sort();
-    files.into_iter().next()
+    files
 }
 
-fn version_info(root: &Path, name: &str, version: &str) -> Option<VersionInfo> {
+fn artifact_info(root: &Path, name: &str, version: &str, file: &Path) -> Option<VersionInfo> {
     let dir = root.join(name).join(version);
-    if !inside_root(root, &dir) { return None; }
-    let file = payload_file(&dir)?;
-    if !inside_root(root, &file) { return None; }
-    let data = fs::read(&file).ok()?;
-    let mut signature = String::new();
-    let mut description = String::new();
-    let mut language = String::new();
-    let mut platform = String::new();
-    if let Ok(meta) = fs::read_to_string(dir.join("module.rdza")) {
-        if let Ok(doc) = format::parse(&meta) {
-            if let Some(m) = doc.block("module") {
-                signature = m.get_str("signature").unwrap_or("").to_string();
-                description = m.get_str("description").unwrap_or("").to_string();
-                language = m.get_str("language").unwrap_or("").to_string();
-                platform = m.get_str("platform").unwrap_or("").to_string();
-                if let Some(p) = crate::platform::Platform::parse(&platform) { platform = p.name().to_string(); }
+    if !inside_root(root, &dir) || !inside_root(root, file) { return None; }
+    let data = fs::read(file).ok()?;
+    let fname = file.file_name()?.to_string_lossy().into_owned();
+    let (mut signature, mut description, mut language, mut platform) =
+        (String::new(), String::new(), String::new(), String::new());
+    let (mut kind, mut arch, mut rustc, mut abi, mut executable) =
+        (String::new(), String::new(), String::new(), String::new(), false);
+    // Metadata per artefakt: meta/<plik>.rdza, fallback module.rdza (zgodność).
+    for meta_path in [dir.join("meta").join(format!("{fname}.rdza")), dir.join("module.rdza")] {
+        if let Ok(meta) = fs::read_to_string(&meta_path) {
+            if let Ok(doc) = format::parse(&meta) {
+                if let Some(m) = doc.block("module") {
+                    let get = |k: &str, cur: &str| if cur.is_empty() { m.get_str(k).unwrap_or("").to_string() } else { cur.to_string() };
+                    signature = get("signature", &signature);
+                    description = get("description", &description);
+                    language = get("language", &language);
+                    platform = get("platform", &platform);
+                    kind = get("kind", &kind);
+                    arch = get("arch", &arch);
+                    rustc = get("rustc", &rustc);
+                    abi = get("abi", &abi);
+                    if let Some(v) = m.get_bool("executable") { executable = v; }
+                }
             }
         }
+        if !kind.is_empty() { break; }
+    }
+    if let Some(p) = crate::platform::Platform::parse(&platform) { platform = p.name().to_string(); }
+    if kind.is_empty() { kind = ArtifactKind::infer(&fname, &data).name().to_string(); }
+    if arch.is_empty() {
+        arch = match platform.as_str() {
+            "android-arm64" | "termux-aarch64" => "aarch64",
+            "android-arm" | "termux-arm" => "arm",
+            "linux-x86_64" => "x86_64", "linux-i386" => "i386", _ => "",
+        }.to_string();
     }
     if language.is_empty() {
         language = match file.extension().and_then(|e| e.to_str()) {
-            Some("py") => "python",
-            Some("rb") => "ruby",
-            Some("js") | Some("mjs") => "node",
-            Some("kt") | Some("kts") => "kotlin",
-            Some("c") | Some("h") => "c",
-            Some("cpp") | Some("cc") | Some("cxx") => "cpp",
-            Some("rs") => "rust",
-            _ => "",
-        }
-        .to_string();
+            Some("py") => "python", Some("rb") => "ruby",
+            Some("js") | Some("mjs") => "node", Some("kt") | Some("kts") => "kotlin",
+            Some("c") | Some("h") => "c", Some("cpp") | Some("cc") | Some("cxx") => "cpp",
+            Some("rs") | Some("rlib") => "rust", _ => "",
+        }.to_string();
     }
     Some(VersionInfo {
-        version: version.to_string(),
-        file: file.file_name()?.to_string_lossy().into_owned(),
-        size: data.len() as u64,
-        sha256: sha256::sha256_hex(&data),
-        signature,
-        description,
-        language,
-        platform,
+        version: version.to_string(), file: fname, size: data.len() as u64,
+        sha256: sha256::sha256_hex(&data), signature, description, language,
+        platform, kind, arch, rustc, abi, executable,
     })
+}
+
+/// Wszystkie artefakty danej wersji (źródła, .rlib, .so, .a, .o,
+/// binarki, paczki .rdza mogą współistnieć pod jedną wersją).
+pub fn artifacts(root: &Path, name: &str, version: &str) -> Vec<VersionInfo> {
+    let dir = root.join(name).join(version);
+    payload_files(&dir).iter().filter_map(|f| artifact_info(root, name, version, f)).collect()
+}
+
+fn version_info(root: &Path, name: &str, version: &str) -> Option<VersionInfo> {
+    artifacts(root, name, version).into_iter().next()
+}
+
+/// Wybór artefaktu po kind/platform (puste = dowolny; bez filtra
+/// preferowane źródło, potem pierwszy posortowany).
+pub fn select_artifact(root: &Path, name: &str, version: &str,
+                       kind: Option<&str>, platform: Option<&str>) -> Option<VersionInfo> {
+    let all = artifacts(root, name, version);
+    let plat = platform.and_then(|p| crate::platform::Platform::parse(p)).map(|p| p.name().to_string());
+    let mut cand: Vec<VersionInfo> = all.into_iter().filter(|v|
+        kind.map(|k| ArtifactKind::parse(k).map(|kk| kk.name()) == Some(v.kind.as_str())).unwrap_or(true)
+        && plat.as_deref().map(|p| v.platform == p
+            || crate::platform::Platform::parse(&v.platform)
+                .map(|vp| crate::platform::Platform::parse(p).map(|hp| vp.runs_on(hp)).unwrap_or(false))
+                .unwrap_or(false)).unwrap_or(true)).collect();
+    cand.sort_by_key(|v| if v.kind == "source" { 0 } else { 1 });
+    cand.into_iter().next()
 }
 
 pub fn list_modules(root: &Path) -> Vec<(String, Vec<VersionInfo>)> {
@@ -220,9 +309,7 @@ pub fn list_modules(root: &Path) -> Vec<(String, Vec<VersionInfo>)> {
                     .collect();
                 vs.sort();
                 for v in vs {
-                    if let Some(info) = version_info(root, &name, &v) {
-                        versions.push(info);
-                    }
+                    versions.extend(artifacts(root, &name, &v));
                 }
             }
             if !versions.is_empty() {
@@ -247,7 +334,7 @@ fn module_json(name: &str, versions: &[VersionInfo]) -> String {
         .iter()
         .map(|v| {
             format!(
-                "{{\"version\":\"{}\",\"file\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"signature\":\"{}\",\"description\":\"{}\",\"language\":\"{}\",\"platform\":\"{}\"}}",
+                "{{\"version\":\"{}\",\"file\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"signature\":\"{}\",\"description\":\"{}\",\"language\":\"{}\",\"platform\":\"{}\",\"kind\":\"{}\",\"arch\":\"{}\",\"rustc\":\"{}\",\"abi\":\"{}\",\"executable\":{}}}",
                 json_escape(&v.version),
                 json_escape(&v.file),
                 v.size,
@@ -255,7 +342,12 @@ fn module_json(name: &str, versions: &[VersionInfo]) -> String {
                 json_escape(&v.signature),
                 json_escape(&v.description),
                 json_escape(&v.language),
-                json_escape(&v.platform)
+                json_escape(&v.platform),
+                json_escape(&v.kind),
+                json_escape(&v.arch),
+                json_escape(&v.rustc),
+                json_escape(&v.abi),
+                v.executable
             )
         })
         .collect();
@@ -274,6 +366,12 @@ struct Request {
     signature: Option<String>,
     force: bool,
     keep_extension: bool,
+    kind: Option<String>,
+    platform: Option<String>,
+    arch: Option<String>,
+    rustc: Option<String>,
+    abi: Option<String>,
+    executable: bool,
     body: Vec<u8>,
 }
 
@@ -327,6 +425,8 @@ fn read_request(stream: &mut TcpStream, cfg: &Config) -> Option<Request> {
     let mut signature = None;
     let mut force = false;
     let mut keep_extension = false;
+    let (mut kind, mut platform, mut arch, mut rustc, mut abi) = (None, None, None, None, None);
+    let mut executable = false;
     let mut content_length = 0usize;
     let mut seen_cl = false;
     let mut header_count = 0usize;
@@ -344,6 +444,12 @@ fn read_request(stream: &mut TcpStream, cfg: &Config) -> Option<Request> {
                 "x-signature" => signature = Some(v.to_string()),
                 "x-force" => force = v == "1" || v.eq_ignore_ascii_case("true"),
                 "x-keep-extension" => keep_extension = v == "1" || v.eq_ignore_ascii_case("true"),
+                "x-artifact-kind" => kind = Some(v.to_string()),
+                "x-artifact-platform" => platform = Some(v.to_string()),
+                "x-artifact-arch" => arch = Some(v.to_string()),
+                "x-artifact-rustc" => rustc = Some(v.to_string()),
+                "x-artifact-abi" => abi = Some(v.to_string()),
+                "x-executable" => executable = v == "1" || v.eq_ignore_ascii_case("true"),
                 "content-length" => { if seen_cl { return None; } seen_cl = true; content_length = v.parse().ok()?; }
                 "transfer-encoding" => return None,
                 _ => {}
@@ -372,6 +478,7 @@ fn read_request(stream: &mut TcpStream, cfg: &Config) -> Option<Request> {
         signature,
         force,
         keep_extension,
+        kind, platform, arch, rustc, abi, executable,
         body,
     })
 }
@@ -406,6 +513,10 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
         return;
     };
     let path = req.path.split('?').next().unwrap_or("/").to_string();
+    let query = req.path.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+    let qparam = |key: &str| query.split('&').filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key).and_then(|(_, v)| percent_decode(v));
+    let (q_kind, q_platform) = (qparam("kind"), qparam("platform"));
     let seg_owned: Vec<String> = match path.trim_matches('/').split('/').filter(|s| !s.is_empty()).map(percent_decode).collect::<Option<Vec<_>>>() {
         Some(v) => v,
         None => { respond(stream, "400 Bad Request", "text/plain", b"bad encoding\n", &[]); return; }
@@ -419,7 +530,14 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
             respond(stream, "401 Unauthorized", "text/plain", b"token required\n", &[]);
             return;
         }
-        let mods = list_modules(&cfg.root);
+        let mut mods = list_modules(&cfg.root);
+        if q_kind.is_some() || q_platform.is_some() {
+            for (_, vs) in mods.iter_mut() {
+                vs.retain(|v| q_kind.as_deref().map(|k| ArtifactKind::parse(k).map(|kk| kk.name()) == Some(v.kind.as_str())).unwrap_or(true)
+                    && q_platform.as_deref().map(|p| v.platform == p).unwrap_or(true));
+            }
+            mods.retain(|(_, vs)| !vs.is_empty());
+        }
         let items: Vec<String> = mods
             .iter()
             .map(|(n, vs)| module_json(n, vs))
@@ -445,7 +563,10 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
             ("GET", 2) => {
                 let mods = list_modules(&cfg.root);
                 if let Some((_, vs)) = mods.iter().find(|(n, _)| n == name) {
-                    let body = module_json(name, vs);
+                    let filtered: Vec<VersionInfo> = vs.iter().filter(|v|
+                        q_kind.as_deref().map(|k| ArtifactKind::parse(k).map(|kk| kk.name()) == Some(v.kind.as_str())).unwrap_or(true)
+                        && q_platform.as_deref().map(|p| v.platform == p).unwrap_or(true)).cloned().collect();
+                    let body = module_json(name, &filtered);
                     respond(stream, "200 OK", "application/json", body.as_bytes(), &[]);
                 } else {
                     respond(stream, "404 Not Found", "text/plain", b"no such module\n", &[]);
@@ -458,7 +579,7 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
                     respond(stream, "400 Bad Request", "text/plain", b"bad version\n", &[]);
                     return;
                 }
-                match version_info(&cfg.root, name, version) {
+                match select_artifact(&cfg.root, name, version, q_kind.as_deref(), q_platform.as_deref()) {
                     Some(info) => {
                         audit(cfg, &format!("download {name}/{version}"));
                         let data = fs::read(cfg.root.join(name).join(version).join(&info.file))
@@ -471,6 +592,12 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
                             &[
                                 ("X-Sha256", info.sha256.clone()),
                                 ("X-Signature", info.signature.clone()),
+                                ("X-Artifact-Kind", info.kind.clone()),
+                                ("X-Artifact-Platform", info.platform.clone()),
+                                ("X-Artifact-Arch", info.arch.clone()),
+                                ("X-Artifact-Rustc", info.rustc.clone()),
+                                ("X-Artifact-Abi", info.abi.clone()),
+                                ("X-Executable", if info.executable { "1".into() } else { "0".into() }),
                                 (
                                     "Content-Disposition",
                                     format!("attachment; filename=\"{}\"", info.file),
@@ -531,7 +658,30 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
                 // SWAPSRV domyślnie dostają rozszerzenie .rdza (oryginalna
                 // nazwa w metadata), opt-out X-Keep-Extension / --keep-extension.
                 // Nie dotyczy plików wykonywalnych bez rozszerzenia.
+                // Rodzaj artefaktu: jawny nagłówek albo wnioskowanie.
+                let kind = match &req.kind {
+                    Some(k) => match ArtifactKind::parse(k) {
+                        Some(kk) => kk,
+                        None => { respond(stream, "400 Bad Request", "text/plain", b"bad artifact kind\n", &[]); return; }
+                    },
+                    None => ArtifactKind::infer(file, &req.body),
+                };
+                if let Err(e) = kind.validate(&req.body) {
+                    audit(cfg, &format!("publish-reject-kind {name}/{version} {e}"));
+                    respond(stream, "400 Bad Request", "text/plain", format!("{e}\n").as_bytes(), &[]);
+                    return;
+                }
+                let platform = req.platform.as_deref()
+                    .and_then(|p| crate::platform::Platform::parse(p))
+                    .map(|p| p.name().to_string()).unwrap_or_default();
+                if req.platform.is_some() && platform.is_empty() {
+                    respond(stream, "400 Bad Request", "text/plain", b"bad platform\n", &[]);
+                    return;
+                }
+                // Gotowe artefakty (.rlib/.so/.a/.o/binarka/.rdza) zachowują
+                // nazwę; tylko źródła dostają domyślnie .rdza.
                 let stored_file = if req.keep_extension
+                    || kind != ArtifactKind::Source
                     || file.ends_with(".rdza")
                     || !file.contains('.')
                 {
@@ -588,20 +738,35 @@ fn handle(cfg: &Config, stream: &mut TcpStream) {
                 }
                 {
                     let esc = |x: &str| x.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', " ").replace('\r', " ");
+                    let executable = req.executable || kind.default_executable();
                     let meta = format!(
-                        "module {{\n    name = \"{name}\"\n    version = \"{version}\"\n    signature = \"{}\"\n    signature_verified = {sig_verified}\n    sha256 = \"{actual}\"\n    original_name = \"{}\"\n}}\n",
+                        "module {{\n    name = \"{name}\"\n    version = \"{version}\"\n    kind = \"{}\"\n    platform = \"{platform}\"\n    arch = \"{}\"\n    rustc = \"{}\"\n    abi = \"{}\"\n    executable = {executable}\n    signature = \"{}\"\n    signature_verified = {sig_verified}\n    sha256 = \"{actual}\"\n    original_name = \"{}\"\n}}\n",
+                        kind.name(),
+                        esc(req.arch.as_deref().unwrap_or("")),
+                        esc(req.rustc.as_deref().unwrap_or("")),
+                        esc(req.abi.as_deref().unwrap_or("")),
                         esc(req.signature.as_deref().unwrap_or_else(|| {
                             // force bez podpisu nie kasuje poprzedniego
                             Box::leak(version_info(&cfg.root, name, version).map(|i| i.signature).unwrap_or_default().into_boxed_str())
                         })),
                         esc(seg[3])
                     );
-                    let _ = fs::write(dir.join("module.rdza"), meta);
+                    let _ = fs::create_dir_all(dir.join("meta"));
+                    let _ = fs::write(dir.join("meta").join(format!("{file}.rdza")), &meta);
+                    // module.rdza = metadata pierwszego/źródłowego artefaktu (zgodność).
+                    if kind == ArtifactKind::Source || !dir.join("module.rdza").exists() {
+                        let _ = fs::write(dir.join("module.rdza"), &meta);
+                    }
+                    // Serwer nigdy nie trzyma artefaktu jako wykonywalnego;
+                    // bit ustawia klient przy pobraniu na życzenie użytkownika.
+                    #[cfg(unix)]
+                    { use std::os::unix::fs::PermissionsExt;
+                      let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o644)); }
                 }
                 audit(cfg, &format!("publish {name}/{version}/{file} sha256={actual}"));
                 let body = format!(
-                    "{{\"stored\":\"{}/{}/{}\",\"sha256\":\"{actual}\"}}",
-                    name, version, file
+                    "{{\"stored\":\"{}/{}/{}\",\"sha256\":\"{actual}\",\"kind\":\"{}\",\"platform\":\"{platform}\"}}",
+                    name, version, file, kind.name()
                 );
                 respond(stream, "201 Created", "application/json", body.as_bytes(), &[]);
             }

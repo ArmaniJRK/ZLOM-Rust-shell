@@ -486,3 +486,10 @@ listing, hash duplicates. Details: [docs/autopsy.md](docs/autopsy.md).
 ELF/PE/APK metadata analysis: `rdza meth analyze <file> [--json]`,
 sections with entropy, strings, imports. Details:
 [docs/meth.md](docs/meth.md).
+
+## Module Registry and Universal FFI
+
+`rdza module search|install|update|publish|sign|verify|list|info` —
+libraries and artifacts (.rlib/.so/.a/.o/binary/.rdza) via SWAPSRV,
+HMAC/Ed25519 signatures. `rdza ffi info|call|gen` — call .so from a
+.rdza descriptor. Details: [docs/module-registry.en.md](docs/module-registry.en.md).

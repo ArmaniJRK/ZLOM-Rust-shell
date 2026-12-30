@@ -100,3 +100,29 @@ wersji, niebezpieczne ścieżki i traversal, upload bez tokenu oraz TLS,
 z rekomendacjami; kod wyjścia 2 przy FAIL. `burp` to proxy-audyt
 własnego ruchu: przekazuje zapytania do SWAPSRV/rejestru, loguje
 metodę, ścieżkę, status i czas, tokeny redaguje.
+
+## Gotowe artefakty Rust
+
+SWAPSRV przechowuje nie tylko źródła i moduły, także gotowe
+biblioteki i binarki. Rodzaje (`kind`): `source`, `rlib` (.rlib),
+`dylib` (.so), `staticlib` (.a), `object` (.o), `binary`,
+`rdza-package` (paczka .rdza). Kilka rodzajów może współistnieć
+pod jedną nazwą i wersją; metadata per artefakt w
+`modules/<nazwa>/<wersja>/meta/<plik>.rdza`: kind, platform, arch,
+rustc, abi, executable, sha256, signature. Serwer waliduje magic
+bytes (ar dla .rlib/.a, ELF dla .so/.o/binarki, tekst .rdza dla
+paczki) i trzyma pliki 0644 — bit wykonywalności ustawia klient
+tylko na życzenie (`--executable`).
+
+    swapsrv put libwitaj.rlib --name witaj --version 1.0.0 \
+        --platform linux-x86_64 --arch x86_64 --abi gnu
+    swapsrv list --kind rlib --platform linux-x86_64
+    swapsrv get witaj 1.0.0 --kind rlib --platform linux-x86_64
+    swapsrv get witaj 1.0.0 --kind binary --executable
+
+Uwaga: ABI .rlib zależy od wersji rustc (metadata `rustc`,
+klient dopisuje ją automatycznie przy put .rlib); COLA używa
+gotowego .rlib wprost jako `--extern`, RDZA instaluje binarkę
+przez `rdza install swapsrv:nazwa@wersja`, ZLOM publikuje/pobiera
+native .so pluginów (`plugin publish|fetch`) i artefakty sesji
+(`session publish|fetch`, rdza-package).

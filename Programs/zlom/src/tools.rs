@@ -858,7 +858,7 @@ pub fn cmd_session(shell: Option<&mut Shell>, args: &[String], out: &mut dyn Wri
     let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
     match sub {
         "--help" | "-h" | "help" => {
-            let _ = writeln!(out, "session list|save <nazwa> [--mux]|restore <nazwa>|show <nazwa>|delete <nazwa>|mux <nazwa>\n  zapisane sesje: cwd/env/aliasy/historia w ~/.zlom/sessions/<nazwa>.rdza; mux = sesja multipleksera");
+            let _ = writeln!(out, "session list|save <nazwa> [--mux]|restore <nazwa>|show <nazwa>|delete <nazwa>|mux <nazwa>|publish <nazwa> [wersja]|fetch <nazwa> [wersja]\n  zapisane sesje: cwd/env/aliasy/historia w ~/.zlom/sessions/<nazwa>.rdza; mux = sesja multipleksera; publish/fetch = artefakt rdza-package w SWAPSRV");
             0
         }
         "list" => {
@@ -955,6 +955,36 @@ pub fn cmd_session(shell: Option<&mut Shell>, args: &[String], out: &mut dyn Wri
                     let _ = writeln!(err, "zlom: session: {e}");
                     1
                 }
+            }
+        }
+        "publish" | "fetch" => {
+            // Artefakt sesji/narzędzia w SWAPSRV jako rdza-package.
+            let Some(name) = args.get(1) else {
+                let _ = writeln!(err, "zlom: session {sub}: podaj nazwę");
+                return 2;
+            };
+            if !crate::mux::valid_session_name(name) {
+                let _ = writeln!(err, "zlom: session: nieprawidłowa nazwa {name}");
+                return 2;
+            }
+            let version = args.get(2).cloned().unwrap_or_else(|| "0.1.0".into());
+            let path = dir.join(format!("{name}.rdza"));
+            let a: Vec<String> = if sub == "publish" {
+                vec!["put".into(), path.to_string_lossy().into_owned(),
+                     "--name".into(), format!("session-{name}"),
+                     "--version".into(), version, "--kind".into(), "rdza-package".into()]
+            } else {
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    let _ = writeln!(err, "zlom: session: {e}");
+                    return 1;
+                }
+                vec!["get".into(), format!("session-{name}"), version,
+                     "--kind".into(), "rdza-package".into(),
+                     "-o".into(), path.to_string_lossy().into_owned()]
+            };
+            match std::process::Command::new("swapsrv").args(&a).status() {
+                Ok(st) => st.code().unwrap_or(1),
+                Err(e) => { let _ = writeln!(err, "zlom: session: swapsrv: {e}"); 1 }
             }
         }
         "show" | "restore" => {

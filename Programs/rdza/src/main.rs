@@ -4,7 +4,7 @@ mod backend_template;
 mod build;
 mod crypto;
 mod i18n;
-pub use rdza::{autopsy, auto_translate, cola, descriptor, format, meth, repositories, sandbox};
+pub use rdza::{autopsy, auto_translate, cola, descriptor, ffi, format, meth, module_registry, repositories, sandbox};
 mod polish;
 mod translation_ir;
 mod translations;
@@ -1626,7 +1626,8 @@ fn cached_index() -> Option<RegistryIndex> {
                         continue;
                     }
                     release.repository = name.clone();
-                    release.priority = repo.priority;
+                    release.priority = configured_repositories().iter()
+                        .find(|r| r.name == name).map(|r| r.priority).unwrap_or(0);
                     merged
                         .entry((release.name.clone(), release.version.clone(), name.clone()))
                         .or_insert(release);
@@ -3754,6 +3755,45 @@ fn apt_upgrade(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Instalacja gotowej binarki ze SWAPSRV (kind=binary): metadata
+/// z checksumem, weryfikacja SHA-256, zapis do ~/.rdza/bin 0755
+/// dopiero po potwierdzeniu użytkownika (confirm w apt_install).
+fn install_swapsrv_binary(name: &str, version: &str) -> Result<(), String> {
+    let base = env::var("SWAPSRV_URL").unwrap_or_else(|_| "http://127.0.0.1:7421".into());
+    let base = base.trim_end_matches('/');
+    let meta = download(&format!("{base}/module/{name}?kind=binary"))?;
+    let meta = String::from_utf8_lossy(&meta).into_owned();
+    // Wpis wybranej wersji (albo ostatni) i jego sha256.
+    let entry = meta.split("{\"version\"").filter(|e| version == "latest"
+        || e.starts_with(&format!(":\"{version}\""))).last()
+        .ok_or_else(|| format!("swapsrv: no binary {name} {version}"))?;
+    let expected = entry.split("\"sha256\":\"").nth(1)
+        .and_then(|x| x.split('"').next()).unwrap_or("").to_string();
+    let ver = if version == "latest" {
+        entry.split('"').nth(1).unwrap_or(version).to_string()
+    } else { version.to_string() };
+    let bytes = download(&format!("{base}/module/{name}/{ver}?kind=binary"))?;
+    if expected.is_empty() || sha256(&bytes) != expected {
+        return Err(format!("swapsrv: SHA-256 mismatch for {name} {ver}"));
+    }
+    if !bytes.starts_with(b"\x7fELF") {
+        return Err(format!("swapsrv: {name} {ver} is not an ELF binary"));
+    }
+    let dir = root().join("bin");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(name);
+    let tmp = dir.join(format!(".{name}.tmp"));
+    fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    println!("installed {name} {ver} (swapsrv binary) -> {}", dest.display());
+    Ok(())
+}
+
 fn apt_install(args: &[String]) -> Result<(), String> {
     let (opts, sources) = parse_opts(args)?;
     if sources.is_empty() {
@@ -3788,6 +3828,21 @@ fn apt_install(args: &[String]) -> Result<(), String> {
             check_conflicts(&manifest.package.name, &manifest.conflicts, &[])?;
             install_transaction(|| install_local(path, &mut BTreeSet::new(), idx.as_ref()))?;
             sync_status(&[manifest.package.name.clone()], &[])?;
+        } else if let Some(rest) = source.strip_prefix("swapsrv:") {
+            // Gotowa binarka ze SWAPSRV: rdza install swapsrv:nazwa@wersja
+            let (name, version) = rest.split_once('@').unwrap_or((rest, "latest"));
+            if !valid_name(name) || !valid_name(version) {
+                return Err(format!("invalid swapsrv package: {source}"));
+            }
+            if opts.simulate {
+                println!("  + {name} {version} (swapsrv binary, simulation)");
+                continue;
+            }
+            if !confirm(&opts, &format!("Install binary {name} {version} from SWAPSRV?")) {
+                println!("Aborted.");
+                continue;
+            }
+            install_swapsrv_binary(name, version)?;
         } else if source.starts_with("https://")
             || source.starts_with("ssh://")
             || source.starts_with("git@")
@@ -4606,6 +4661,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// zapisem, CRC-32 jest weryfikowane. Zastępuje unzip/bsdtar, które
 /// tworzyły symlinki w trakcie ekstrakcji (zip-slip przez symlink).
 fn extract_zip_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let u16le = |offset: usize| -> Option<u16> {
         bytes
             .get(offset..offset + 2)
@@ -5566,10 +5622,50 @@ fn pack_command(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     if i18n::language() == "pl" {
-        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove|enable|disable\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
+        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove|enable|disable\n  rdza module search|install|update|publish|sign|verify|list|info  # Module Registry (SWAPSRV)\n  rdza ffi info|call|gen <deskryptor.rdza> [funkcja] [argumenty...]  # Universal FFI\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
     } else {
         println!("RDZA 0.7.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <FILE|DIR> [--json] | timeline <DIR> | hash <FILE>\n  rdza translate [--from LANG] [--to LANG] [FILE] [-o OUT]\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAME]|list|restore <NAME> [-y]|delete <NAME>\n  rdza why <PACKAGE>\n  rdza size [PACKAGE]\n  rdza bundle export <FILE.tar.gz> [PACKAGES...] | bundle import <FILE> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PACKAGE] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFILE.rdza> [-y]\n  rdza verify [PACKAGE]\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir DIR]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n  cola apk <build|check|install|run> [--dir DIR]\n  cola chimera [--dir DIR]\n  cola maltego export [-o FILE]\n  rdza backend list|new <NAME> [DIR]|detect|run <build|test|install|clean> [--system BACKEND] [--dir DIR]\n\nCOLA reads Cola.rdza (legacy OdRdza.rdza for configuration compatibility). The package manifest is rdza.rdza.\nMaintainer-script/build sandbox: --sandbox=full|limits|off (default limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full never silently downgrades.");
     }
+}
+
+fn ffi_command(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("info");
+    let rest = &args[args.len().min(1)..];
+    let desc_path = rest.iter().find(|a| !a.starts_with("--")).cloned()
+        .ok_or("usage: rdza ffi info|call|gen <deskryptor.rdza> [funkcja] [argumenty...]")?;
+    let text = std::fs::read_to_string(&desc_path).map_err(|e| e.to_string())?;
+    let desc = ffi::parse_descriptor(&text)?;
+    match sub {
+        "info" => {
+            println!("library: {}", desc.library);
+            for f in &desc.functions {
+                println!("{}({}) -> {}", f.name,
+                    f.args.iter().map(|t| t.name()).collect::<Vec<_>>().join(", "), f.returns.name());
+            }
+        }
+        "gen" => {
+            let lang = rest.windows(2).find(|w| w[0] == "--lang").map(|w| w[1].as_str()).unwrap_or("rust");
+            print!("{}", if lang == "python" { ffi::gen_python_wrapper(&desc) } else { ffi::gen_rust_wrapper(&desc) });
+        }
+        "call" => {
+            let fname = rest.get(1).ok_or("usage: rdza ffi call <deskryptor.rdza> <funkcja> [argumenty...]")?;
+            let func = desc.functions.iter().find(|f| &f.name == fname)
+                .ok_or_else(|| format!("brak funkcji {fname} w deskryptorze"))?;
+            let parent = std::path::Path::new(&desc_path).parent()
+                .filter(|d| !d.as_os_str().is_empty());
+            let lib_path = parent.map(|d| d.join(&desc.library))
+                .unwrap_or_else(|| std::path::PathBuf::from(".").join(&desc.library));
+            let lib = ffi::Library::open(&lib_path)?;
+            let mut values = Vec::new();
+            for (ty, raw) in func.args.iter().zip(rest.iter().skip(2)) {
+                values.push(ffi::Value::parse(*ty, raw)?);
+            }
+            let out = unsafe { lib.call(func, &values)? };
+            println!("{}", out.display());
+        }
+        other => return Err(format!("nieznana podkomenda ffi: {other}")),
+    }
+    Ok(())
 }
 fn main() {
     // Globalne flagi transportu przed komendą:
@@ -5701,6 +5797,8 @@ fn main() {
         "autoclean" => apt_clean(&rest, true).unwrap_or_else(|e| fail(e)),
         "registry" => println!("{}", i18n::tr("registry", &registry_url())),
         "repo" => repository_command(&rest).unwrap_or_else(|e| fail(e)),
+        "module" => module_registry::module_command(&rest).unwrap_or_else(|e| fail(e)),
+        "ffi" => ffi_command(&rest).unwrap_or_else(|e| fail(e)),
         "key" => polish::key_command_polish(&rest).unwrap_or_else(|e| fail(e)),
         "snapshot" => polish::snapshot_command(&rest).unwrap_or_else(|e| fail(e)),
         "why" => polish::why_command(&rest).unwrap_or_else(|e| fail(e)),
@@ -5768,6 +5866,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::Verifier;
     #[test]
     fn package_entrypoint_rejects_parent_traversal() {
         let dir = tempfile::tempdir().unwrap();

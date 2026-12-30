@@ -13,3 +13,10 @@ fetch {
         args = ["get", "module", "0.1.0", "--translate"]
     }
 }
+
+# Gotowa biblioteka .rlib (COLA użyje jej wprost jako --extern):
+#   swapsrv put target/cola/release/libmodule.rlib --name module \
+#       --version 0.1.0 --platform linux-x86_64 --abi gnu
+# Gotowa binarka (RDZA: rdza install swapsrv:module@0.1.0):
+#   swapsrv put target/cola/release/module --name module \
+#       --version 0.1.0 --kind binary --platform linux-x86_64

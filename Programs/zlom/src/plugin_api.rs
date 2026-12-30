@@ -1772,7 +1772,16 @@ fn install_plugin(home: &str, source: &Path, force: bool) -> Result<Manifest, St
 // ---------------------------------------------------------------------------
 
 const USAGE: &str = "użycie: plugin list | info <nazwa> | install <katalog> [--force] | \
-enable <nazwa> | disable <nazwa> | run <nazwa> [--trust-native] [argumenty...]";
+enable <nazwa> | disable <nazwa> | run <nazwa> [--trust-native] [argumenty...] | \
+publish <nazwa> [--platform P] | fetch <nazwa> [wersja] [--platform P]  (SWAPSRV, native .so)";
+
+/// Delegacja do binarki swapsrv (PATH); SWAPSRV_URL/TOKEN ze środowiska.
+fn run_swapsrv(args: &[String], err: &mut dyn Write) -> i32 {
+    match std::process::Command::new("swapsrv").args(args).status() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => { let _ = writeln!(err, "zlom: plugin: swapsrv: {e} (zbuduj Programs/swapsrv)"); 1 }
+    }
+}
 
 pub fn cmd_plugin(
     shell: &mut Shell,
@@ -1950,6 +1959,47 @@ pub fn cmd_plugin(
                     1
                 }
             }
+        }
+        Some("publish") => {
+            // Native .so pluginu do SWAPSRV jako artefakt dylib.
+            let Some(name) = args.get(1) else { let _ = writeln!(err, "zlom: {USAGE}"); return 2; };
+            match find(&home, name) {
+                Ok(m) => {
+                    let entry = m.dir.join(&m.entry);
+                    let mut a = vec!["put".into(), entry.to_string_lossy().into_owned(),
+                        "--name".into(), m.name.clone(), "--version".into(), m.version.clone(),
+                        "--kind".into(), "dylib".into()];
+                    if let Some(i) = args.iter().position(|x| x == "--platform") {
+                        if let Some(p) = args.get(i + 1) { a.push("--platform".into()); a.push(p.clone()); }
+                    }
+                    run_swapsrv(&a, err)
+                }
+                Err(e) => { let _ = writeln!(err, "zlom: {e}"); 1 }
+            }
+        }
+        Some("fetch") => {
+            // Pobierz native .so ze SWAPSRV; zaufanie nadal jawne
+            // (native_trust + --trust-native przy run), fetch nie ufa.
+            let Some(name) = args.get(1) else { let _ = writeln!(err, "zlom: {USAGE}"); return 2; };
+            let version = args.get(2).filter(|v| !v.starts_with("--")).cloned().unwrap_or_else(|| "0.1.0".into());
+            let dir = std::path::PathBuf::from(&home).join(".zlom/plugins").join(name);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                let _ = writeln!(err, "zlom: plugin fetch: {e}"); return 1;
+            }
+            let so = dir.join(format!("lib{}.so", name.replace('-', "_")));
+            let mut a = vec!["get".into(), name.clone(), version, "--kind".into(), "dylib".into(),
+                "-o".into(), so.to_string_lossy().into_owned()];
+            if let Some(i) = args.iter().position(|x| x == "--platform") {
+                if let Some(p) = args.get(i + 1) { a.push("--platform".into()); a.push(p.clone()); }
+            }
+            let code = run_swapsrv(&a, err);
+            if code == 0 && !dir.join("plugin.rdza").exists() {
+                let manifest = format!("plugin {{\n    name = \"{name}\"\n    version = \"0.1.0\"\n    api = \"2.0\"\n    kind = \"native\"\n    entry = \"{}\"\n    native_trust = false\n}}\n",
+                    so.file_name().unwrap_or_default().to_string_lossy());
+                let _ = std::fs::write(dir.join("plugin.rdza"), manifest);
+                let _ = writeln!(out, "plugin {name}: pobrano .so; ustaw native_trust = true świadomie, potem plugin run {name} --trust-native");
+            }
+            code
         }
         Some(other) => {
             let _ = writeln!(err, "zlom: plugin: nieznana akcja {other}\n{USAGE}");

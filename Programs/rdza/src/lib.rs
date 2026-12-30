@@ -7,6 +7,8 @@ pub mod autopsy;
 pub mod auto_translate;
 pub mod cola;
 pub mod descriptor;
+pub mod ffi;
+pub mod module_registry;
 pub mod format;
 pub mod meth;
 pub mod native;

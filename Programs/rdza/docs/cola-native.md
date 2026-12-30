@@ -45,3 +45,9 @@ zależnościami dalej buduje cargo albo --compat-cargo. Brak
 proc-macro z rejestru, workspace'ów cargo i build-dependencies.
 Natywny jest kod bez zewnętrznych crate'ów oraz zależności
 path/SWAPSRV w tym środowisku.
+
+Zależność `swapsrv:nazwa@wersja`: COLA najpierw próbuje gotowej
+biblioteki `.rlib` (`?kind=rlib`) i używa jej wprost jako
+`--extern`; dopiero bez niej pobiera źródło i kompiluje. ABI
+`.rlib` zależy od wersji rustc — metadata artefaktu w SWAPSRV
+niesie pole `rustc`.

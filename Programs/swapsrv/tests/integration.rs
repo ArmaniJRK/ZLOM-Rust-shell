@@ -263,3 +263,66 @@ fn burp_proxy_forwards_and_redacts() {
     assert!(!text.contains("sekret-burp"), "token wyciekł do logu: {text}");
     assert!(text.contains("[REDACTED]"));
 }
+
+#[test]
+fn artifact_kinds_publish_get_filter() {
+    let root = temp_root("kinds");
+    let server = start(Config {
+        root: root.clone(), token: Some("sekret-dlugi-token-123".into()),
+        upload: true, ..Config::default()
+    });
+    let tok = Some("sekret-dlugi-token-123");
+    let elf: &[u8] = b"\x7fELF\x02\x01\x01\x00fake-elf-body";
+    let ar: &[u8] = b"!<arch>\nlib.o/          0           0     0     100644  4         `\ncode";
+    let cases: &[(&str, &str, &[u8])] = &[
+        ("libwitaj.rlib", "rlib", ar),
+        ("libwitaj.so", "dylib", elf),
+        ("libwitaj.a", "staticlib", ar),
+        ("witaj.o", "object", elf),
+        ("witaj", "binary", elf),
+        ("witaj.rdza", "rdza-package", b"package {\n    name = \"witaj\"\n}\n"),
+        ("modul.rs", "source", b"pub fn witaj() {}\n"),
+    ];
+    for (file, kind, data) in cases {
+        let headers = vec![
+            ("X-Sha256", sha256::sha256_hex(data)),
+            ("X-Artifact-Kind", kind.to_string()),
+            ("X-Artifact-Platform", "linux-x86_64".to_string()),
+            ("X-Artifact-Arch", "x86_64".to_string()),
+            ("X-Artifact-Rustc", "rustc 1.85.0".to_string()),
+            ("X-Artifact-Abi", "gnu".to_string()),
+        ];
+        let r = request_ext(&server, "PUT", &format!("/module/witaj/1.0.0/{file}"),
+            tok, data, &headers).unwrap();
+        assert_eq!(r.status, 201, "{kind}: {}", String::from_utf8_lossy(&r.body));
+        // nazwa zachowana (nie .rdza) poza źródłem (modul.rs -> modul.rdza)
+        let stored = if *kind == "source" { "modul.rdza" } else { file };
+        assert!(String::from_utf8_lossy(&r.body).contains(stored), "{kind}");
+        // pobranie po rodzaju
+        let r = request(&server, "GET",
+            &format!("/module/witaj/1.0.0?kind={kind}&platform=linux-x86_64"), tok, &[]).unwrap();
+        assert_eq!(r.status, 200, "{kind}");
+        assert_eq!(&r.body, data, "{kind}");
+        assert_eq!(r.header("X-Artifact-Kind"), Some(*kind));
+        assert_eq!(r.header("X-Sha256").unwrap(), sha256::sha256_hex(data));
+    }
+    // lista filtrowana po rodzaju i platformie
+    let r = request(&server, "GET", "/?kind=rlib&platform=linux-x86_64", tok, &[]).unwrap();
+    let text = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(text.contains("\"kind\":\"rlib\"") && text.contains("rustc 1.85.0"), "{text}");
+    assert!(!text.contains("\"kind\":\"dylib\""), "{text}");
+    let r = request(&server, "GET", "/?kind=rlib&platform=termux-aarch64", tok, &[]).unwrap();
+    assert!(!String::from_utf8_lossy(&r.body).contains("witaj"));
+    // zły magic dla .rlib odrzucony
+    let r = request_ext(&server, "PUT", "/module/zly/1.0.0/libzly.rlib", tok, b"nie-archiwum",
+        &[("X-Sha256", sha256::sha256_hex(b"nie-archiwum"))]).unwrap();
+    assert_eq!(r.status, 400);
+    // serwer trzyma binarkę bez bitu wykonywalności
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(root.join("witaj/1.0.0/witaj")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o111, 0, "mode {mode:o}");
+    }
+    let _ = fs::remove_dir_all(root);
+}

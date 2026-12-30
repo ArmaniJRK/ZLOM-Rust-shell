@@ -498,3 +498,10 @@ ELF/PE, zawartość tar/zip/deb, duplikaty po hashu. Szczegóły:
 Analiza metadata ELF/PE/APK: `rdza meth analyze <plik> [--json]`,
 sekcje z entropią, stringi, importy. Szczegóły:
 [docs/meth.md](docs/meth.md).
+
+## Module Registry i Universal FFI
+
+`rdza module search|install|update|publish|sign|verify|list|info` —
+biblioteki i artefakty (.rlib/.so/.a/.o/binarka/.rdza) przez SWAPSRV,
+podpisy HMAC/Ed25519. `rdza ffi info|call|gen` — wywoływanie .so wg
+deskryptora .rdza. Szczegóły: [docs/module-registry.md](docs/module-registry.md).

@@ -81,3 +81,29 @@ dangerous paths and traversal, unauthenticated upload and TLS, with
 recommendations; exit code 2 on FAIL. `burp` is a proxy audit of your
 own traffic: forwards requests to SWAPSRV/registry, logs method, path,
 status and timing, redacts tokens.
+
+## Ready Rust artifacts
+
+SWAPSRV stores not only sources and modules but also ready
+libraries and binaries. Kinds: `source`, `rlib` (.rlib), `dylib`
+(.so), `staticlib` (.a), `object` (.o), `binary`, `rdza-package`.
+Several kinds may coexist under one name/version; per-artifact
+metadata in `modules/<name>/<version>/meta/<file>.rdza`: kind,
+platform, arch, rustc, abi, executable, sha256, signature. The
+server validates magic bytes (ar for .rlib/.a, ELF for
+.so/.o/binary, .rdza text for packages) and stores files 0644;
+the client sets the executable bit only on request
+(`--executable`).
+
+    swapsrv put libwitaj.rlib --name witaj --version 1.0.0 \
+        --platform linux-x86_64 --arch x86_64 --abi gnu
+    swapsrv list --kind rlib --platform linux-x86_64
+    swapsrv get witaj 1.0.0 --kind rlib --platform linux-x86_64
+    swapsrv get witaj 1.0.0 --kind binary --executable
+
+Note: .rlib ABI depends on the rustc version (metadata `rustc`,
+filled automatically on put); COLA uses a ready .rlib directly as
+`--extern`, RDZA installs binaries via
+`rdza install swapsrv:name@version`, ZLOM publishes/fetches native
+plugin .so files (`plugin publish|fetch`) and session artifacts
+(`session publish|fetch`, rdza-package).

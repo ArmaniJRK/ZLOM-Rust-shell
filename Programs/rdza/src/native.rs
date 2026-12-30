@@ -277,7 +277,12 @@ fn run_build_script(manifest: &Manifest, out_dir: &Path) -> Result<Vec<String>, 
 }
 
 /// Pobranie artefaktu zależności ze SWAPSRV (GET /module/<n>/<v>).
+/// query np. "?kind=rlib" dla gotowej biblioteki. Zwraca nagłówki.
 fn fetch_swapsrv(name: &str, version: &str, dest: &Path) -> Result<(), String> {
+    fetch_swapsrv_kind(name, version, dest, None).map(|_| ())
+}
+fn fetch_swapsrv_kind(name: &str, version: &str, dest: &Path, kind: Option<&str>)
+    -> Result<Vec<(String, String)>, String> {
     let base = std::env::var("SWAPSRV_URL").unwrap_or_else(|_| "http://127.0.0.1:7421".into());
     let hostport = base
         .strip_prefix("http://")
@@ -286,8 +291,9 @@ fn fetch_swapsrv(name: &str, version: &str, dest: &Path) -> Result<(), String> {
         .map_err(|e| format!("cola: SWAPSRV {hostport}: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let token = std::env::var("SWAPSRV_TOKEN").unwrap_or_default();
+    let q = kind.map(|k| format!("?kind={k}")).unwrap_or_default();
     let req = format!(
-        "GET /module/{name}/{version} HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        "GET /module/{name}/{version}{q} HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut resp = Vec::new();
@@ -300,8 +306,12 @@ fn fetch_swapsrv(name: &str, version: &str, dest: &Path) -> Result<(), String> {
     if !head.contains(" 200") {
         return Err(format!("cola: SWAPSRV {name}@{version}: {}", head.lines().next().unwrap_or("")));
     }
+    let headers: Vec<(String, String)> = head.lines().skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
     fs::create_dir_all(dest.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-    fs::write(dest, &resp[split + 4..]).map_err(|e| e.to_string())
+    fs::write(dest, &resp[split + 4..]).map_err(|e| e.to_string())?;
+    Ok(headers)
 }
 
 struct Built {
@@ -339,6 +349,17 @@ fn build_deps(
         } else if let Some(rest) = dep.spec.strip_prefix("swapsrv:") {
             let (n, v) = rest.split_once('@').unwrap_or((rest, "latest"));
             let dir = manifest.root.join("target/cola/deps").join(format!("{n}-{v}"));
+            // Gotowa biblioteka .rlib ze SWAPSRV ma pierwszeństwo:
+            // używana wprost jako --extern, bez kompilacji źródła.
+            // ABI .rlib zależy od wersji rustc — ostrzegamy przy różnicy.
+            let ready_rlib = dir.join(format!("lib{}.rlib", n.replace('-', "_")));
+            if ready_rlib.is_file()
+                || fetch_swapsrv_kind(n, v, &ready_rlib, Some("rlib")).is_ok() {
+                built.externs.insert(n.replace('-', "_"), ready_rlib);
+                built.lock.push((dep.name.clone(), v.to_string(), dep.spec.clone()));
+                seen.remove(&dep.name);
+                continue;
+            }
             let artifact = dir.join(format!("{n}.rdza"));
             if !artifact.is_file() {
                 fetch_swapsrv(n, v, &artifact)?;

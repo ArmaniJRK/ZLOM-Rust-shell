@@ -16,6 +16,8 @@
 
 ## Unreleased
 
+- Ready Rust artifacts: rlib/dylib/staticlib/object/binary/rdza-package beside sources, kind/platform/arch/rustc/abi/executable metadata, list/get filters, magic-byte validation, safe executable bit; COLA (ready .rlib), RDZA (install swapsrv:), ZLOM (plugin/session publish|fetch) integration.
+
 - nikto audit and burp proxy-audit of your own server, security
   headers; audit hardening: constant-time token, connection/body
   limits, traversal/symlinks, verified HMAC signatures, module

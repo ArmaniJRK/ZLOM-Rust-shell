@@ -242,3 +242,4 @@ and project phases.
 
 ## Unreleased
 - COLA native builder: .rdza manifest, rustc without cargo/TOML, path/SWAPSRV deps, cache, cola.lock.rdza, --compat-cargo legacy.
+- Module Registry: rdza module search|install|update|publish|sign|verify|list|info (SWAPSRV, .rlib/.so/.a/.o/bin/.rdza artifacts, HMAC/Ed25519) and Universal FFI (.rdza descriptors, .so calls, Rust/Python wrappers).

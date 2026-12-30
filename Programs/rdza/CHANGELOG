@@ -247,3 +247,4 @@ znaczenie na poziomie funkcji i etapów projektu.
 
 ## Unreleased
 - COLA native builder: manifest .rdza, rustc bez cargo/TOML, zależności path/SWAPSRV, cache, cola.lock.rdza, --compat-cargo legacy.
+- Module Registry: rdza module search|install|update|publish|sign|verify|list|info (SWAPSRV, artefakty .rlib/.so/.a/.o/bin/.rdza, HMAC/Ed25519) i Universal FFI (deskryptory .rdza, wywołania .so, wrappery Rust/Python).

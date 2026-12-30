@@ -17,13 +17,20 @@ SERWER:
   i flagi --allow-upload.
 
 KLIENT:
-  swapsrv list [--server http://127.0.0.1:7421]
-  swapsrv info <nazwa> [--server ADRES]
-  swapsrv get <nazwa> [wersja] [-o PLIK] [--translate] [--server ADRES]
+  swapsrv list [--kind RODZAJ] [--platform PLATFORMA] [--server ADRES]
+  swapsrv info <nazwa> [--kind RODZAJ] [--platform PLATFORMA]
+  swapsrv get <nazwa> [wersja] [-o PLIK] [--kind RODZAJ]
+              [--platform PLATFORMA] [--executable] [--translate]
+  Rodzaje artefaktów: source, rlib, dylib (.so), staticlib (.a),
+  object (.o), binary, rdza-package. Gotowe biblioteki i binarki
+  zachowują nazwę; --executable ustawia bit wykonywalności po
+  pobraniu (serwer trzyma 0644).
   --translate: obcy moduł (py/rb/js/kt/c/cpp) tłumaczy na Rust (Translations).
   Adres: SWAPSRV_URL, ~/.swapsrv/config.rdza, domyślnie http://127.0.0.1:7421.
   Token: SWAPSRV_TOKEN.
-  swapsrv put <plik> --name NAZWA --version WERSJA [--force] [--keep-extension]
+  swapsrv put <plik> --name NAZWA --version WERSJA [--force]
+              [--kind RODZAJ] [--platform PLATFORMA] [--arch ARCH]
+              [--rustc WERSJA] [--abi ABI] [--executable] [--keep-extension]
   Pliki po wyjściu z rdza/cola domyślnie dostają rozszerzenie .rdza
   (oryginalna nazwa w metadata); opt-out --keep-extension albo
   RDZA_KEEP_EXTENSION=1. Plików wykonywalnych/źródłowych nie ruszamy.
@@ -68,6 +75,12 @@ struct Args {
     keep_extension: bool,
     own_server: bool,
     log: Option<String>,
+    kind: Option<String>,
+    platform: Option<String>,
+    arch: Option<String>,
+    rustc: Option<String>,
+    abi: Option<String>,
+    executable: bool,
 }
 
 fn parse_args(argv: &[String]) -> Args {
@@ -90,6 +103,8 @@ fn parse_args(argv: &[String]) -> Args {
         keep_extension: std::env::var("RDZA_KEEP_EXTENSION").map(|v| v == "1").unwrap_or(false),
         own_server: false,
         log: None,
+        kind: None, platform: None, arch: None, rustc: None, abi: None,
+        executable: false,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -126,6 +141,12 @@ fn parse_args(argv: &[String]) -> Args {
             "--i-own-this-server" => a.own_server = true,
             "--log" => { i += 1; a.log = argv.get(i).cloned(); }
             "--force" => a.force = true,
+            "--kind" => { i += 1; a.kind = argv.get(i).cloned(); }
+            "--platform" => { i += 1; a.platform = argv.get(i).cloned(); }
+            "--arch" => { i += 1; a.arch = argv.get(i).cloned(); }
+            "--rustc" => { i += 1; a.rustc = argv.get(i).cloned(); }
+            "--abi" => { i += 1; a.abi = argv.get(i).cloned(); }
+            "--executable" => a.executable = true,
             "--name" => { i += 1; a.name = argv.get(i).cloned(); }
             "--version" => { i += 1; a.version = argv.get(i).cloned(); }
             "--signature" => { i += 1; a.signature = argv.get(i).cloned(); }
@@ -236,10 +257,16 @@ fn main() {
                 fail(e);
             }
         }
-        "list" => match request(&args.server, "GET", "/", None, &[]) {
-            Ok(r) => println!("{}", String::from_utf8_lossy(&r.body)),
+        "list" => {
+            let mut q = String::new();
+            if let Some(k) = &args.kind { q.push_str(&format!("{}kind={k}", if q.is_empty() { "?" } else { "&" })); }
+            if let Some(p) = &args.platform { q.push_str(&format!("{}platform={p}", if q.is_empty() { "?" } else { "&" })); }
+            match request(&args.server, "GET", &format!("/{q}"), args.token.as_deref(), &[]) {
+            Ok(r) if r.status == 200 => println!("{}", String::from_utf8_lossy(&r.body)),
+            Ok(r) => fail(format!("HTTP {}: {}", r.status, String::from_utf8_lossy(&r.body))),
             Err(e) => fail(e),
-        },
+            }
+        }
         "info" => {
             let Some(name) = args.pos.first() else {
                 fail("usage: swapsrv info <nazwa>".into())
@@ -283,10 +310,13 @@ fn main() {
                         .unwrap_or_else(|| fail("brak wersji w metadata".into()))
                 }
             };
+            let mut q = String::new();
+            if let Some(k) = &args.kind { q.push_str(&format!("{}kind={k}", if q.is_empty() { "?" } else { "&" })); }
+            if let Some(p) = &args.platform { q.push_str(&format!("{}platform={p}", if q.is_empty() { "?" } else { "&" })); }
             match request(
                 &args.server,
                 "GET",
-                &format!("/module/{name}/{version}"),
+                &format!("/module/{name}/{version}{q}"),
                 args.token.as_deref(),
                 &[],
             ) {
@@ -307,6 +337,12 @@ fn main() {
                             .to_string()
                     });
                     fs::write(&out, &r.body).unwrap_or_else(|e| fail(e.to_string()));
+                    // Bit wykonywalności tylko na jawne życzenie użytkownika.
+                    #[cfg(unix)]
+                    if args.executable {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
+                    }
                     println!("{name} {version} -> {out} ({} B, sha256 {sha})", r.body.len());
                     if args.translate {
                         translate_downloaded(&out, &r.body);
@@ -345,6 +381,19 @@ fn main() {
             if args.keep_extension {
                 headers.push(("X-Keep-Extension", "1".to_string()));
             }
+            if let Some(k) = &args.kind { headers.push(("X-Artifact-Kind", k.clone())); }
+            if let Some(p) = &args.platform { headers.push(("X-Artifact-Platform", p.clone())); }
+            if let Some(v) = &args.arch { headers.push(("X-Artifact-Arch", v.clone())); }
+            // Dla .rlib wersja rustc jest krytyczna (ABI niestabilne).
+            let rustc_v = args.rustc.clone().or_else(|| {
+                if base.ends_with(".rlib") {
+                    std::process::Command::new("rustc").arg("--version").output().ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                } else { None }
+            });
+            if let Some(v) = rustc_v { headers.push(("X-Artifact-Rustc", v)); }
+            if let Some(v) = &args.abi { headers.push(("X-Artifact-Abi", v.clone())); }
+            if args.executable { headers.push(("X-Executable", "1".to_string())); }
             if let Ok(key) = std::env::var("SWAPSRV_SIGN_KEY") {
                 if !key.is_empty() {
                     headers.push(("X-Signature", format!("hmac-sha256:{}", swapsrv::hmac_sha256_hex(&key, &data))));

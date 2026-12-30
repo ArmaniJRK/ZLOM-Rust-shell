@@ -1,0 +1,8 @@
+ffi {
+    library = "libwitaj.so"
+    function dodaj {
+        args = ["i64", "i64"]
+        returns = "i64"
+    }
+    function powitaj { args = ["string"] returns = "string" }
+}
