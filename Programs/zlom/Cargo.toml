@@ -14,3 +14,4 @@ path = "src/main.rs"
 # Własny crate z tego repozytorium (builtin `translate`).
 # Budowanie zlom wymaga katalogu Translations/ w repo.
 translations = { path = "../../Translations" }
+mould = { path = "../mould" }
