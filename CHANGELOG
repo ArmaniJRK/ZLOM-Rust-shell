@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (gałąź translations)
+
+- Nowy katalog `Translations/`: dwukierunkowe tłumacze kodu między
+  Rustem, Pythonem, Kotlinem, JavaScriptem (Node.js), C, C++ i Ruby,
+  w całości w Rust, zero zależności. Wspólna reprezentacja pośrednia
+  (IR), frontendy i backendy per język, API biblioteki
+  (`translate(source, from, to)`) i CLI `translate`.
+- Obsługiwany podzbiór: zmienne, wyrażenia, printy, interpolacja
+  stringów, if/else, while, pętle zakresowe, funkcje, komentarze.
+  Nieobsługiwane konstrukcje dają jasny błąd z numerem linii.
+- 7 testów jednostkowych, 4 integracyjne i 1 doc-test.
+
 ## 0.1.0 — 2026-12-30
 
 Pierwszy działający ZLOM: powłoka w stylu bash/sh w całości w Rust,

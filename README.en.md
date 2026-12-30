@@ -86,6 +86,14 @@ alias ll='ls -la'
 - `Programs/zlom/src/shell.rs` — shell state.
 - `Programs/zlom/tests/integration.rs` — end-to-end binary tests.
 
+## Translations
+
+The `Translations/` directory holds bidirectional code translators
+between Rust, Python, Kotlin, JavaScript (Node.js), C, C++ and
+Ruby — a Rust library plus the `translate` CLI that programs can
+use to automatically translate scripts to Rust and back.
+Details: `Translations/README.en.md`.
+
 ## License
 
 MIT, see `LICENSE`.

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (translations branch)
+
+- New `Translations/` directory: bidirectional code translators
+  between Rust, Python, Kotlin, JavaScript (Node.js), C, C++ and
+  Ruby, entirely in Rust, zero dependencies. Shared intermediate
+  representation (IR), per-language frontends and backends, library
+  API (`translate(source, from, to)`) and the `translate` CLI.
+- Supported subset: variables, expressions, prints, string
+  interpolation, if/else, while, range loops, functions, comments.
+  Unsupported constructs produce a clear error with a line number.
+- 7 unit tests, 4 integration tests and 1 doc-test.
+
 ## 0.1.0 — 2026-12-30
 
 First working ZLOM: a bash/sh-like shell written entirely in Rust,
