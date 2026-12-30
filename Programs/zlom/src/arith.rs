@@ -117,6 +117,16 @@ impl<'a> ArithParser<'a> {
         self.skip_ws();
         if self.peek() == Some('[') {
             self.pos += 1;
+            if self.shell.is_assoc(&name) {
+                // ((map[klucz]++)): klucz tekstowy, nie wyrażenie.
+                return match self.read_assoc_key() {
+                    Some(key) => Some(LValue::AssocElem(name, key)),
+                    None => {
+                        self.pos = save;
+                        None
+                    }
+                };
+            }
             let index = match self.parse_assign() {
                 Ok(v) => v,
                 Err(_) => {
@@ -146,6 +156,33 @@ impl<'a> ArithParser<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Klucz tablicy asocjacyjnej w arytmetyce: tekst do `]`, cytowanie
+    /// zdejmowane, `$nazwa` rozwija się do wartości zmiennej.
+    fn read_assoc_key(&mut self) -> Option<String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.chars.len() && self.chars[self.pos] != ']' {
+            self.pos += 1;
+        }
+        if self.pos >= self.chars.len() {
+            return None;
+        }
+        let raw: String = self.chars[start..self.pos].iter().collect();
+        self.pos += 1; // ]
+        let raw = raw.trim();
+        let unquoted = raw
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')))
+            .unwrap_or(raw);
+        if let Some(var) = unquoted.strip_prefix('$') {
+            if crate::lexer::is_valid_name(var) {
+                return Some(self.shell.get_var(var).unwrap_or("").to_string());
+            }
+        }
+        Some(unquoted.to_string())
     }
 
     fn parse_assign(&mut self) -> Result<i64, String> {
@@ -644,6 +681,12 @@ impl<'a> ArithParser<'a> {
                 self.skip_ws();
                 if self.peek() == Some('[') {
                     self.pos += 1;
+                    if self.shell.is_assoc(&name) {
+                        let key = self
+                            .read_assoc_key()
+                            .ok_or("brak ] w arytmetyce")?;
+                        return self.get_lvalue(&LValue::AssocElem(name, key));
+                    }
                     let index = self.parse_assign()?;
                     self.expect(']')?;
                     return self.get_lvalue(&LValue::Elem(name, index));
@@ -707,6 +750,15 @@ impl<'a> ArithParser<'a> {
     fn get_lvalue(&mut self, lvalue: &LValue) -> Result<i64, String> {
         let text = match lvalue {
             LValue::Var(name) => self.shell.get_var(name).unwrap_or("").to_string(),
+            LValue::AssocElem(name, key) => {
+                let resolved = self.shell.resolve_name(name);
+                self.shell
+                    .assoc
+                    .get(&resolved)
+                    .and_then(|m| m.get(key))
+                    .cloned()
+                    .unwrap_or_default()
+            }
             LValue::Elem(name, index) => {
                 let index = resolve_index(self.shell, name, *index);
                 match index {
@@ -735,6 +787,9 @@ impl<'a> ArithParser<'a> {
                     self.shell.set_array_elem(name, idx, &value.to_string());
                 }
             }
+            LValue::AssocElem(name, key) => {
+                self.shell.set_assoc_elem(name, key, &value.to_string());
+            }
         }
     }
 
@@ -761,6 +816,7 @@ enum SkipMode {
 enum LValue {
     Var(String),
     Elem(String, i64),
+    AssocElem(String, String),
 }
 
 /// Indeks ujemny liczy od końca tablicy; poza zakresem daje None

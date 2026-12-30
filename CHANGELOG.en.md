@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.4.0 — 2026-12-30
+
+Modules from RDZA/COLA compiled into the shell: .rdza format, TUI, i18n.
+
+- Configuration ~/.zlom/config.rdza (.rdza format from RDZA/COLA):
+  theme, PS1 prompt, history size, suggestions, highlighting,
+  aliases, env, plugins; ownership check like .zlomrc,
+  environment overrides the file. config / config init /
+  config edit / config path builtin.
+- PL/EN i18n from RDZA/COLA: ZLOM_LANG, then LANG, Polish by
+  default; command errors, guard, jobs, help, CLI, config/TUI.
+- tui: full-screen history/files/jobs browser (COLA TUI adapted
+  without crossterm, ANSI + own FFI).
+
+## 0.3.0 — 2026-12-30
+
+All improvements at once: interactivity, language, integrations,
+security and reliability.
+
+- Fish-style history suggestions, syntax highlighting, prompt
+  themes with right prompt (time, git branch), Ctrl-R search.
+- Associative arrays, nameref, extglob, coproc, read -s/-t,
+  alias after operators, BASH_REMATCH groups (own regex engine),
+  cola builtin, foreign shebang without extension.
+- Plugins from ~/.zlom/plugins with ownership checks.
+- Script sandbox: resource limits, timeout, clean environment.
+- Opt-in ZLOM_AUDIT log, parser fuzz tests, benchmarks.
+
+## Unreleased
+
+- `Translations/`: 42 language-to-language programs (`py2rust`,
+  `rust2py`, `kotlin2rust`, `node2rust`, `c2rust`, `ruby2rust` and
+  every other pair of the 7 languages, every direction), shared CLI
+  in `src/cli.rs`, `--run` for rust/python/node/ruby/c/cpp targets
+  (kotlin: clear error), installer `Translations/scripts/install.sh`,
+  `translations` crate 0.2.0.
+- ZLOM: auto-translation on language conflict — `./script.py`,
+  `script.py`, `zlom script.py` and `source script.py` automatically
+  invoke the `py2rust --run` equivalent (a shebang for its own
+  interpreter in PATH runs natively; disable with
+  `ZLOM_NO_AUTOTRANSLATE=1`; hint when a missing command matches a
+  foreign-language file).
+
 ## 0.2.0 — 2026-12-30
 
 Full shell language, job control, line editor, persistent history,

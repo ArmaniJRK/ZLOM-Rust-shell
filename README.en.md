@@ -41,7 +41,7 @@ Tests:
 cd Programs/zlom
 cargo test
 
-## What works in v0.2.0
+## What works in v0.4.0
 
 - Language: functions (local, return, recursion), `for`/`while`/
   `until`/`select`, `if`/`case`, command substitution `$(...)` and
@@ -77,6 +77,64 @@ cargo test
   `translate --help`, `Translations/README.en.md`.
 - External commands via PATH; not found = 127, permission
   denied = 126.
+- Interactive: fish-style history autosuggestions (grey ghost
+  text, Right arrow accepts, `ZLOM_NO_SUGGEST=1` disables), live
+  syntax highlighting (existing command green,
+  `ZLOM_NO_COLOR`/`NO_COLOR` disables), prompt themes
+  `ZLOM_THEME=plain|color|minimal`, right prompt with time and
+  git branch (`ZLOM_NO_RPROMPT=1` disables), Ctrl-R incremental
+  history search.
+- Language 0.3.0: associative arrays `declare -A`, nameref
+  `declare -n`, extglob in glob/case/`[[ == ]]`, `coproc`,
+  `read -s/-p/-t`, alias after `&&`/`||`/`|` in the same line,
+  `BASH_REMATCH` capture groups from an own regex engine,
+  `printf -v` into maps/elements, `cola` builtin passthrough.
+- Plugins: `~/.zlom/plugins/*.zlom` sourced at interactive
+  startup in sorted order with the same ownership check as
+  `.zlomrc`; `ZLOM_NO_PLUGINS=1` disables.
+- Script sandbox: `zlom --sandbox [--timeout N] [--clean-env]
+  script` — resource limits, timeout killing the process group,
+  optional clean environment. Limits, not namespace isolation.
+- Opt-in audit: `ZLOM_AUDIT=1` or a path, timestamped commands
+  in a 0600 file. Benchmarks: `cargo run --release --example
+  bench`; parser fuzz tests in `tests/fuzz.rs`.
+
+- Modules from RDZA/COLA compiled into the shell (0.4.0): the
+  `.rdza` format, TUI and i18n. Configuration
+  `~/.zlom/config.rdza` in the .rdza format, loaded at REPL
+  startup with the same ownership/permission check as `.zlomrc`;
+  environment variables override the file, a malformed file
+  warns and the shell still starts. The `config` builtin shows
+  the effective configuration, `config init` writes an example
+  (0600), `config edit` opens `$EDITOR`, `config path` prints
+  the path:
+
+shell {
+    theme = "color"
+    prompt = "MINE:\\w$ "
+    history_size = 2000
+    suggest = true
+    highlight = true
+}
+alias {
+    ll = "ls -la"
+}
+env {
+    EDITOR = "nano"
+}
+plugins {
+    enabled = true
+}
+
+- i18n: shell messages in Polish or English, `ZLOM_LANG=pl|en`,
+  then `LANG`, Polish by default (unlike COLA, where English
+  was the default). Coverage: command errors, the guard, job
+  notifications, the help heading, CLI options, config/TUI;
+  builtin descriptions in `help` stay Polish.
+- `tui`: full-screen browser from COLA (no crossterm, ANSI +
+  own FFI): History / Files / Jobs tabs (Tab, 1/2/3), `/`
+  searches history, Enter runs the command or cds into a
+  directory, `q`/Esc exits. Requires a terminal.
 
 Examples:
 
@@ -85,6 +143,32 @@ for i in 1 2 3; do echo $i; done
 x=$(echo substitution); echo $((6*7))
 sleep 5 & jobs; fg
 translate --run program.py
+
+## Auto-translation on language conflict
+
+The language-to-language commands (`py2rust`, `rust2py`, ... —
+42 programs from `Translations/`, every direction) run
+automatically when a language conflict occurs, i.e. when you
+directly execute a foreign-language file:
+
+./script.py
+script.py
+zlom script.py
+source script.py
+
+The shell invokes the `py2rust --run` equivalent itself:
+translates to Rust, compiles with rustc in a private temp
+directory and runs it, with arguments and exit code.
+Extensions: `.py .rb .js .kt .kts .c .cpp .cc .cxx` (also `.rs`).
+Exception: a file with a shebang for its own interpreter present
+in PATH (e.g. `#!/usr/bin/env python3`) runs natively with that
+interpreter. Disable with `ZLOM_NO_AUTOTRANSLATE=1` — then a clear
+error names the manual command. `source` of a foreign file runs
+it in a subprocess (shell variables unchanged). When a command is
+not found but a file with that name and a foreign extension exists
+in the current directory or PATH, the shell hints the exact
+command but does not auto-run — auto-run is only for an explicitly
+named file. No auto-translation in the background (`&`).
 
 ## Security
 
@@ -111,25 +195,20 @@ expansion — not the insides of scripts or other programs.
 - `set -u` (error on unset variable) and `set -e` (exit on error)
   work; scripts should enable both.
 
-## Honest limits of v0.2.0
+## Honest limits of v0.4.0
 
-- No associative arrays (`declare -A`), coprocesses, extglob
-  (`@(...)` etc.); `BASH_REMATCH` holds only the whole match,
-  no capture groups.
-- `trap` only EXIT and INT; the INT trap runs between commands
-  (it does not interrupt a builtin/function mid-run), and in the
-  line editor Ctrl-C cancels the line without running the trap.
-- `read -s` is accepted but terminal echo is not disabled;
-  `read -t` is accepted, the timeout is not enforced.
-- Aliases expand at the start of a segment (after `;` and newline),
-  not after `&&`/`||`/`|` on the same line.
-- Job control: a compound construct/builtin in the foreground runs
-  in the shell process — Ctrl-Z will not stop it (external commands
-  and forked jobs do stop). Completion counts character width as 1
-  (wide characters may misalign the cursor).
-- `translate` covers a language subset (variables, expressions,
-  prints, if/else, while, range loops, functions); the rest gives
-  a clear error with a line number. `--run` needs rustc ($RUSTC/PATH).
+- `[[ =~ ]]` regex: own subset engine, POSIX longest match, no
+  backreferences or lookaheads; pathological patterns step-limited.
+- `trap` EXIT and INT only; an alias shadowing an existing command
+  defined inside a compound construct won't apply there.
+- Coproc: one per name, CLOEXEC fds.
+- Sandbox is resource limits and timeout, not isolation: no
+  namespaces, same user/cwd/network. RLIMIT_AS may be rejected on
+  some Androids; other limits still apply.
+- Editor: lines longer than the terminal can misplace the cursor;
+  highlighting is lexical, not a full parse.
+- `translate` covers a language subset; `--run` needs rustc.
+- Not tested on a real Termux/Android device for this version.
 
 ## Layout
 
@@ -147,14 +226,6 @@ expansion — not the insides of scripts or other programs.
 - `Programs/zlom/src/shell.rs` — shell and job state.
 - `Programs/zlom/tests/integration.rs` — end-to-end binary tests.
 - `Translations/` — code translators (library + `translate` CLI).
-
-## Translations
-
-The `Translations/` directory holds bidirectional code translators
-between Rust, Python, Kotlin, JavaScript (Node.js), C, C++ and
-Ruby — a Rust library plus the `translate` CLI that programs can
-use to automatically translate scripts to Rust and back.
-Details: `Translations/README.en.md`.
 
 ## License
 

@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.4.0 — 2026-12-30
+
+Moduły z RDZA/COLA wkompilowane w powłokę: format .rdza, TUI, i18n.
+
+- Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA/COLA):
+  motyw, prompt PS1, rozmiar historii, podpowiedzi, podświetlanie,
+  aliasy, env, wtyczki; kontrola właściciela jak .zlomrc,
+  środowisko wygrywa z plikiem. Builtin config / config init /
+  config edit / config path.
+- i18n PL/EN z RDZA/COLA: ZLOM_LANG, potem LANG, domyślnie polski;
+  błędy komend, strażnik, zadania, help, CLI, config/TUI.
+- tui: pełnoekranowy przeglądacz historii/plików/zadań
+  (adaptacja TUI COLA bez crossterma, ANSI + własne FFI).
+
+## 0.3.0 — 2026-12-30
+
+Wszystkie ulepszenia naraz: interaktywność, język, integracje,
+bezpieczeństwo i niezawodność.
+
+- Podpowiedzi z historii jak w fish, podświetlanie składni,
+  motywy promptu z prawym promptem (godzina, gałąź gita), Ctrl-R.
+- Tablice asocjacyjne, nameref, extglob, coproc, read -s/-t,
+  alias po operatorach, BASH_REMATCH z grupami (własny regex),
+  builtin cola, obcy shebang bez rozszerzenia.
+- Wtyczki ~/.zlom/plugins z kontrolą właściciela.
+- Sandbox skryptów: limity zasobów, timeout, czyste środowisko.
+- Audyt opt-in ZLOM_AUDIT, testy fuzz parsera, benchmarki.
+
+## Unreleased
+
+- `Translations/`: 42 programy język2język (`py2rust`, `rust2py`,
+  `kotlin2rust`, `node2rust`, `c2rust`, `ruby2rust` i wszystkie
+  pozostałe pary 7 języków, każdą stronę), wspólny CLI w
+  `src/cli.rs`, `--run` dla celów rust/python/node/ruby/c/cpp
+  (kotlin: jasny błąd), instalator `Translations/scripts/install.sh`,
+  crate `translations` 0.2.0.
+- ZLOM: auto-tłumaczenie przy konflikcie języka — `./skrypt.py`,
+  `skrypt.py`, `zlom skrypt.py` i `source skrypt.py` automatycznie
+  wołają odpowiednik `py2rust --run` (shebang własnego interpretera
+  w PATH uruchamia natywnie; wyłączenie `ZLOM_NO_AUTOTRANSLATE=1`;
+  podpowiedź przy nieznalezionej komendzie z plikiem obcego języka).
+
 ## 0.2.0 — 2026-12-30
 
 Pełny język powłoki, job control, edytor linii, trwała historia,

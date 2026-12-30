@@ -8,9 +8,20 @@
 //!
 //! Klawisze: strzałki, Home/End/Delete, Backspace, Ctrl-A/E/K/U/W/L,
 //! historia góra/dół, Tab = dopełnianie (drugi Tab = lista kandydatów),
-//! Ctrl-C anuluje linię (nie powłokę), Ctrl-D na pustej linii = EOF.
+//! Ctrl-C anuluje linię (nie powłokę), Ctrl-D na pustej linii = EOF,
+//! Ctrl-R = przeszukiwanie historii wstecz (reverse-i-search jak w bashu:
+//! pisanie filtruje, Ctrl-R = starsze dopasowanie, Enter wykonuje,
+//! Esc/Ctrl-G anuluje i wraca do oryginalnej linii, strzałki przyjmują
+//! dopasowanie do edycji).
+//!
+//! Podpowiedzi jak w fishu: szary „duch” z historii za kursorem,
+//! przyjmowany strzałką w prawo / End na końcu linii
+//! (`ZLOM_NO_SUGGEST=1` wyłącza). Podświetlanie składni przy rysowaniu:
+//! komenda zielona (istnieje) albo czerwona, napisy żółte, `$zmienne`
+//! cyjan, operatory magenta (`ZLOM_NO_COLOR` albo `NO_COLOR` wyłącza).
 //! Szerokość znaków liczymy jako 1 na znak (znaki szerokie/łączące
-//! mogą rozjechać kursor — uczciwy limit).
+//! mogą rozjechać kursor — uczciwy limit); sekwencje ANSI nie liczą się
+//! do szerokości (patrz [`visible_width`]).
 
 use crate::shell::Shell;
 use crate::sys;
@@ -41,6 +52,12 @@ pub enum Key {
     CtrlL,
     CtrlU,
     CtrlW,
+    /// Ctrl-R: reverse-i-search historii.
+    CtrlR,
+    /// Ctrl-G: anuluj reverse-i-search.
+    CtrlG,
+    /// Goły ESC (bez sekwencji): anuluj reverse-i-search.
+    Escape,
     Unknown,
 }
 
@@ -109,6 +126,34 @@ pub fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
     }
 }
 
+/// Stan trybu Ctrl-R (reverse-i-search).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReverseSearch {
+    /// Wpisywane zapytanie (szukamy podłańcucha w historii).
+    pub query: String,
+    /// Indeks bieżącego dopasowania w historii (None = brak).
+    pub match_index: Option<usize>,
+    /// Linia sprzed Ctrl-R (Esc/Ctrl-G ją przywraca).
+    pub original: String,
+}
+
+impl ReverseSearch {
+    /// Prompt trybu wyszukiwania, jak w bashu:
+    /// `(reverse-i-search)`zapytanie': dopasowanie`.
+    pub fn prompt(&self, history: &[String]) -> String {
+        let matched = self
+            .match_index
+            .and_then(|index| history.get(index))
+            .map(|entry| entry.as_str())
+            .unwrap_or("");
+        if self.match_index.is_none() && !self.query.is_empty() {
+            format!("(failed reverse-i-search)`{}': ", self.query)
+        } else {
+            format!("(reverse-i-search)`{}': {matched}", self.query)
+        }
+    }
+}
+
 pub struct Editor {
     pub buf: Vec<char>,
     pub pos: usize,
@@ -116,6 +161,10 @@ pub struct Editor {
     saved_line: String,
     /// Ostatni klawisz to Tab bez postępu (drugi Tab listuje).
     pub tab_pending: bool,
+    /// Podpowiedzi z historii (fish-style ghost); ZLOM_NO_SUGGEST=1 wyłącza.
+    pub suggest_enabled: bool,
+    /// Aktywny tryb Ctrl-R, jeśli trwa.
+    pub reverse: Option<ReverseSearch>,
 }
 
 impl Editor {
@@ -126,6 +175,30 @@ impl Editor {
             history_index: None,
             saved_line: String::new(),
             tab_pending: false,
+            suggest_enabled: true,
+            reverse: None,
+        }
+    }
+
+    /// Duch podpowiedzi: brakująca końcówka najnowszego wpisu historii
+    /// zaczynającego się od bieżącej linii. Tylko na końcu linii,
+    /// poza trybem Ctrl-R i gdy podpowiedzi włączone.
+    pub fn suggestion(&self, history: &[String]) -> Option<String> {
+        if !self.suggest_enabled || self.reverse.is_some() || self.pos != self.buf.len() {
+            return None;
+        }
+        compute_suggestion(&self.line(), history)
+    }
+
+    /// Przyjmuje podpowiedź (cała linia z historii). True, gdy była.
+    pub fn accept_suggestion(&mut self, history: &[String]) -> bool {
+        match self.suggestion(history) {
+            Some(ghost) => {
+                let line = format!("{}{ghost}", self.line());
+                self.set_line(&line);
+                true
+            }
+            None => false,
         }
     }
 
@@ -138,10 +211,22 @@ impl Editor {
         self.pos = self.buf.len();
     }
 
-    /// Obsługuje klawisz. `history` = historia sesji (do góra/dół).
+    /// Obsługuje klawisz. `history` = historia sesji (do góra/dół,
+    /// podpowiedzi i Ctrl-R).
     pub fn handle(&mut self, key: Key, history: &[String]) -> Action {
         if key != Key::Tab {
             self.tab_pending = false;
+        }
+        if self.reverse.is_some() {
+            return self.handle_reverse(key, history);
+        }
+        if key == Key::CtrlR {
+            self.reverse = Some(ReverseSearch {
+                query: String::new(),
+                match_index: None,
+                original: self.line(),
+            });
+            return Action::None;
         }
         match key {
             Key::Char(c) => {
@@ -170,6 +255,9 @@ impl Editor {
             Key::Right => {
                 if self.pos < self.buf.len() {
                     self.pos += 1;
+                } else {
+                    // Na końcu linii strzałka w prawo przyjmuje ducha.
+                    self.accept_suggestion(history);
                 }
                 Action::None
             }
@@ -178,7 +266,12 @@ impl Editor {
                 Action::None
             }
             Key::End | Key::CtrlE => {
-                self.pos = self.buf.len();
+                if self.pos == self.buf.len() {
+                    // End na końcu linii przyjmuje ducha (jak fish).
+                    self.accept_suggestion(history);
+                } else {
+                    self.pos = self.buf.len();
+                }
                 Action::None
             }
             Key::CtrlK => {
@@ -250,9 +343,129 @@ impl Editor {
                 }
                 Action::None
             }
-            Key::Unknown => Action::None,
+            // CtrlR obsłużony wyżej; CtrlG/Escape poza wyszukiwaniem nic nie robią.
+            Key::CtrlR | Key::CtrlG | Key::Escape | Key::Unknown => Action::None,
         }
     }
+
+    /// Klawisze w trybie Ctrl-R. Enter wykonuje dopasowanie (jak bash),
+    /// Esc/Ctrl-G/Ctrl-C anulują z przywróceniem oryginalnej linii,
+    /// strzałki/Home/End przyjmują dopasowanie do edycji.
+    fn handle_reverse(&mut self, key: Key, history: &[String]) -> Action {
+        match key {
+            Key::Char(c) => {
+                if let Some(search) = &mut self.reverse {
+                    search.query.push(c);
+                }
+                self.reverse_research(history, None);
+                Action::None
+            }
+            Key::Backspace => {
+                if let Some(search) = &mut self.reverse {
+                    search.query.pop();
+                }
+                self.reverse_research(history, None);
+                Action::None
+            }
+            Key::CtrlR => {
+                // Starsze dopasowanie niż bieżące (bez zawijania, jak bash).
+                let before = self
+                    .reverse
+                    .as_ref()
+                    .and_then(|search| search.match_index);
+                self.reverse_research(history, before);
+                Action::None
+            }
+            Key::Enter => {
+                let matched = self
+                    .reverse
+                    .as_ref()
+                    .and_then(|search| search.match_index)
+                    .and_then(|index| history.get(index).cloned());
+                match matched {
+                    Some(line) => {
+                        self.reverse = None;
+                        self.set_line(&line);
+                        Action::Submit
+                    }
+                    // Brak dopasowania: zostajemy w wyszukiwaniu.
+                    None => Action::None,
+                }
+            }
+            Key::Escape | Key::CtrlG | Key::CtrlC => {
+                if let Some(search) = self.reverse.take() {
+                    self.set_line(&search.original);
+                }
+                Action::None
+            }
+            Key::Left | Key::Right | Key::Home | Key::End | Key::CtrlA | Key::CtrlE
+            | Key::Up | Key::Down | Key::Tab => {
+                // Przyjmij dopasowanie do edycji (albo oryginał, gdy brak).
+                if let Some(search) = self.reverse.take() {
+                    let line = search
+                        .match_index
+                        .and_then(|index| history.get(index).cloned())
+                        .unwrap_or(search.original);
+                    self.set_line(&line);
+                }
+                match key {
+                    Key::Left | Key::Right | Key::Home | Key::End | Key::CtrlA
+                    | Key::CtrlE => self.handle(key, history),
+                    _ => Action::None,
+                }
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Szuka dopasowania zapytania w historii, od najnowszego;
+    /// `before` ogranicza do indeksów mniejszych (kolejny Ctrl-R).
+    /// Puste zapytanie nie ma dopasowania.
+    fn reverse_research(&mut self, history: &[String], before: Option<usize>) {
+        let Some(search) = &mut self.reverse else {
+            return;
+        };
+        if search.query.is_empty() {
+            search.match_index = None;
+            return;
+        }
+        let query = search.query.clone();
+        let end = before.unwrap_or(history.len()).min(history.len());
+        search.match_index = (0..end)
+            .rev()
+            .find(|&index| history[index].contains(&query));
+        // Ctrl-R bez starszego dopasowania zostawia bieżące (jak bash:
+        // dzwonek i bez zmian), o ile zapytanie się nie zmieniło.
+        if search.match_index.is_none() {
+            if let Some(previous) = before {
+                if history
+                    .get(previous)
+                    .map(|entry| entry.contains(&query))
+                    .unwrap_or(false)
+                {
+                    search.match_index = Some(previous);
+                }
+            }
+        }
+    }
+}
+
+/// Duch podpowiedzi dla linii: końcówka najnowszego wpisu historii,
+/// który zaczyna się od `line` i jest od niej dłuższy.
+/// Wpisy wielolinijkowe pomijamy (duch jest jednolinijkowy).
+pub fn compute_suggestion(line: &str, history: &[String]) -> Option<String> {
+    if line.is_empty() {
+        return None;
+    }
+    history
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.len() > line.len()
+                && entry.starts_with(line)
+                && !entry.contains('\n')
+        })
+        .map(|entry| entry[line.len()..].to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +714,288 @@ fn replace_word(editor: &mut Editor, start: usize, replacement: &str) {
 }
 
 // ---------------------------------------------------------------------------
+// Podświetlanie składni (czysta funkcja; rysowanie w read_line_raw)
+// ---------------------------------------------------------------------------
+
+const ANSI_RESET: &str = "\x1b[0m";
+const ANSI_GREEN: &str = "\x1b[32m";
+const ANSI_RED: &str = "\x1b[31m";
+const ANSI_YELLOW: &str = "\x1b[33m";
+const ANSI_CYAN: &str = "\x1b[36m";
+const ANSI_MAGENTA: &str = "\x1b[35m";
+const ANSI_DIM: &str = "\x1b[2;90m";
+
+/// Czy podświetlanie włączone: `ZLOM_NO_COLOR` albo `NO_COLOR`
+/// (sama obecność zmiennej, zgodnie z konwencją NO_COLOR) wyłącza.
+pub fn colors_enabled(zlom_no_color: Option<&str>, no_color: Option<&str>) -> bool {
+    zlom_no_color.is_none() && no_color.is_none()
+}
+
+/// Usuwa sekwencje ANSI (CSI ... litera) z tekstu.
+pub fn strip_ansi(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // CSI: ESC [ parametry... bajt końcowy 0x40-0x7e.
+            let mut peek = chars.clone();
+            if peek.next() == Some('[') {
+                chars = peek;
+                for next in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&next) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Widoczna szerokość tekstu (znaki bez sekwencji ANSI; 1 znak = 1
+/// kolumna, ten sam uczciwy limit co reszta edytora).
+pub fn visible_width(text: &str) -> usize {
+    strip_ansi(text).chars().count()
+}
+
+fn command_exists(name: &str, ctx: &CompletionContext) -> bool {
+    if ctx.commands.iter().any(|command| command == name) {
+        return true;
+    }
+    if name.contains('/') {
+        return is_executable_file(std::path::Path::new(name));
+    }
+    ctx.path_dirs.iter().any(|dir| {
+        is_executable_file(&std::path::Path::new(dir).join(name))
+    })
+}
+
+/// Czy słowo to przypisanie `NAZWA=...` (w pozycji komendy nie kończy
+/// oczekiwania na komendę).
+fn is_assignment(word: &str) -> bool {
+    let Some(eq) = word.find('=') else {
+        return false;
+    };
+    let name = &word[..eq];
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Podświetla linię sekwencjami ANSI:
+/// - pierwsze słowo segmentu: zielone, gdy to builtin/funkcja/alias/
+///   słowo kluczowe albo wykonywalny plik z PATH (lub ścieżka z `/`),
+///   inaczej czerwone,
+/// - napisy w cudzysłowach/apostrofach: żółte (`$zmienne` w środku
+///   podwójnego cudzysłowu nadal cyjan),
+/// - `$zmienne`, `${...}`, `$?` itd.: cyjan,
+/// - operatory (`|`, `&&`, `;`, `>`, ...): magenta,
+/// - komentarz `#...`: przygaszony.
+/// Funkcja jest czysta poza sprawdzaniem plików wykonywalnych w PATH
+/// (jak dopełnianie). `strip_ansi(highlight(line)) == line` zawsze.
+pub fn highlight(line: &str, ctx: &CompletionContext) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut expect_command = true;
+    let mut at_word_start = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            out.push(c);
+            i += 1;
+            at_word_start = true;
+            continue;
+        }
+        // Komentarz do końca linii.
+        if c == '#' && at_word_start {
+            out.push_str(ANSI_DIM);
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+            }
+            out.push_str(ANSI_RESET);
+            break;
+        }
+        // Napisy.
+        if c == '\'' || c == '"' {
+            let quote = c;
+            out.push_str(ANSI_YELLOW);
+            out.push(c);
+            i += 1;
+            while i < chars.len() && chars[i] != quote {
+                if quote == '"' && chars[i] == '$' {
+                    // $zmienna w napisie: cyjan, potem z powrotem żółty.
+                    let (var, consumed) = scan_variable(&chars, i);
+                    if consumed > 1 {
+                        out.push_str(ANSI_CYAN);
+                        out.push_str(&var);
+                        out.push_str(ANSI_YELLOW);
+                        i += consumed;
+                        continue;
+                    }
+                }
+                if quote == '"' && chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i]);
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() {
+                out.push(chars[i]); // zamykający cudzysłów
+                i += 1;
+            }
+            out.push_str(ANSI_RESET);
+            at_word_start = false;
+            expect_command = false;
+            continue;
+        }
+        // Zmienne.
+        if c == '$' {
+            let (var, consumed) = scan_variable(&chars, i);
+            if consumed > 1 {
+                out.push_str(ANSI_CYAN);
+                out.push_str(&var);
+                out.push_str(ANSI_RESET);
+                i += consumed;
+                at_word_start = false;
+                continue;
+            }
+        }
+        // Operatory (też z poprzedzającą cyfrą fd: 2>, 2>>).
+        if matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')') {
+            let mut op = String::new();
+            while i < chars.len() && matches!(chars[i], '|' | '&' | ';' | '<' | '>') {
+                op.push(chars[i]);
+                i += 1;
+            }
+            if op.is_empty() {
+                op.push(c);
+                i += 1;
+            }
+            out.push_str(ANSI_MAGENTA);
+            out.push_str(&op);
+            out.push_str(ANSI_RESET);
+            expect_command = op != ")";
+            at_word_start = true;
+            continue;
+        }
+        // Zwykłe słowo: do białego znaku / operatora / cudzysłowu / $.
+        let start = i;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_whitespace()
+                || matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '\'' | '"' | '$')
+            {
+                break;
+            }
+            i += 1;
+        }
+        if i == start {
+            // Pojedynczy znak specjalny (np. samotny $): bez koloru.
+            out.push(chars[i]);
+            i += 1;
+            at_word_start = false;
+            continue;
+        }
+        let word: String = chars[start..i].iter().collect();
+        // Cyfra fd przed przekierowaniem: 2>plik — magenta z operatorem.
+        if word.chars().all(|c| c.is_ascii_digit())
+            && i < chars.len()
+            && matches!(chars[i], '<' | '>')
+        {
+            out.push_str(ANSI_MAGENTA);
+            out.push_str(&word);
+            out.push_str(ANSI_RESET);
+            at_word_start = false;
+            continue;
+        }
+        if expect_command {
+            if is_assignment(&word) {
+                // NAZWA=wartość przed komendą: nazwa cyjan, dalej komenda.
+                let eq = word.find('=').unwrap();
+                out.push_str(ANSI_CYAN);
+                out.push_str(&word[..eq]);
+                out.push_str(ANSI_RESET);
+                out.push_str(&word[eq..]);
+            } else if matches!(
+                word.as_str(),
+                "then" | "do" | "else" | "elif" | "!" | "{" | "}"
+            ) {
+                out.push_str(ANSI_MAGENTA);
+                out.push_str(&word);
+                out.push_str(ANSI_RESET);
+                expect_command = word != "}";
+            } else {
+                let color = if command_exists(&word, ctx) {
+                    ANSI_GREEN
+                } else {
+                    ANSI_RED
+                };
+                out.push_str(color);
+                out.push_str(&word);
+                out.push_str(ANSI_RESET);
+                // time/command/builtin/exec/sudo: komenda jeszcze przed nami.
+                expect_command = matches!(
+                    word.as_str(),
+                    "time" | "command" | "builtin" | "exec" | "sudo" | "if" | "while"
+                        | "until"
+                );
+            }
+        } else {
+            out.push_str(&word);
+        }
+        at_word_start = false;
+    }
+    out
+}
+
+/// Skanuje `$zmienna` / `${...}` / `$(` / `$?` / `$1` od pozycji `start`
+/// (chars[start] == '$'). Zwraca tekst i liczbę znaków; 1 = samotny $.
+fn scan_variable(chars: &[char], start: usize) -> (String, usize) {
+    let mut i = start + 1;
+    if i >= chars.len() {
+        return ("$".to_string(), 1);
+    }
+    match chars[i] {
+        '{' => {
+            while i < chars.len() && chars[i] != '}' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+        }
+        '(' => {
+            // $( albo $(( — kolorujemy tylko otwarcie, wnętrze normalnie.
+            i += 1;
+            if i < chars.len() && chars[i] == '(' {
+                i += 1;
+            }
+        }
+        c if c.is_ascii_alphabetic() || c == '_' => {
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+        }
+        c if c.is_ascii_digit() || matches!(c, '?' | '#' | '@' | '*' | '$' | '!' | '-') => {
+            i += 1;
+        }
+        _ => return ("$".to_string(), 1),
+    }
+    (chars[start..i].iter().collect(), i - start)
+}
+
+// ---------------------------------------------------------------------------
 // IO: czytanie linii z terminala w trybie raw
 // ---------------------------------------------------------------------------
 
@@ -512,20 +1007,81 @@ pub enum ReadResult {
     Eof,
 }
 
-fn redraw(stdout: &mut dyn Write, prompt: &str, editor: &Editor) {
+/// Rysuje prompt + linię (z podświetleniem), ducha podpowiedzi
+/// (przygaszony, za końcem linii) i prawy prompt przy prawej krawędzi,
+/// po czym ustawia kursor na pozycji edycji. W trybie Ctrl-R rysuje
+/// prompt wyszukiwania zamiast normalnego.
+/// Uczciwy limit: linia dłuższa niż szerokość terminala zawija się
+/// i kursor może się rozjechać (jak przed 0.3.0).
+fn redraw(
+    stdout: &mut dyn Write,
+    prompt: &str,
+    rprompt: Option<&str>,
+    editor: &Editor,
+    shell: &Shell,
+    ctx: &CompletionContext,
+    color: bool,
+) {
+    if let Some(search) = &editor.reverse {
+        let _ = write!(stdout, "\r\x1b[K{}", search.prompt(&shell.history));
+        let _ = stdout.flush();
+        return;
+    }
     let line = editor.line();
-    let _ = write!(stdout, "\r\x1b[K{prompt}{line}");
-    let back = editor.buf.len() - editor.pos;
-    if back > 0 {
-        let _ = write!(stdout, "\x1b[{back}D");
+    let rendered = if color {
+        highlight(&line, ctx)
+    } else {
+        line.clone()
+    };
+    let ghost = editor.suggestion(&shell.history).unwrap_or_default();
+    let _ = write!(stdout, "\r\x1b[K{prompt}{rendered}");
+    if !ghost.is_empty() {
+        let _ = write!(stdout, "{ANSI_DIM}{ghost}{ANSI_RESET}");
+    }
+    let prompt_width = visible_width(prompt);
+    let line_width = editor.buf.len();
+    let ghost_width = ghost.chars().count();
+    // Prawy prompt tylko, gdy zmieści się bez nakładania na linię+ducha.
+    let mut rprompt_drawn = false;
+    if let Some(rprompt) = rprompt {
+        let rprompt_width = visible_width(rprompt);
+        if let Some(term_width) = sys::terminal_width(1).or_else(|| sys::terminal_width(0)) {
+            if prompt_width + line_width + ghost_width + 1 + rprompt_width <= term_width {
+                let column = term_width - rprompt_width + 1;
+                let _ = write!(stdout, "\x1b[{column}G{rprompt}");
+                rprompt_drawn = true;
+            }
+        }
+    }
+    if rprompt_drawn {
+        // Kursor z powrotem na pozycję edycji (kolumna 1-based).
+        let column = prompt_width + editor.pos + 1;
+        let _ = write!(stdout, "\x1b[{column}G");
+    } else {
+        let back = (editor.buf.len() - editor.pos) + ghost_width;
+        if back > 0 {
+            let _ = write!(stdout, "\x1b[{back}D");
+        }
     }
     let _ = stdout.flush();
 }
 
-/// Czyta jedną fizyczną linię edytorem raw. Zakłada, że stdin to tty.
-/// Przywraca termios przed powrotem (komendy działają w trybie
-/// kanonicznym, Ctrl-C/Ctrl-Z znów są sygnałami dla zadania).
+/// Czyta jedną fizyczną linię edytorem raw (bez prawego promptu).
+#[allow(dead_code)]
 pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
+    read_line_raw_rprompt(prompt, None, shell)
+}
+
+/// Jak [`read_line_raw`], z prawym promptem (godzina/gałąź, prompt.rs).
+/// Zakłada, że stdin to tty. Przywraca termios przed powrotem (komendy
+/// działają w trybie kanonicznym, Ctrl-C/Ctrl-Z znów są sygnałami).
+/// Zmienne sterujące czytamy z powłoki: ZLOM_NO_SUGGEST=1,
+/// ZLOM_NO_COLOR / NO_COLOR (obecność wyłącza podświetlanie).
+pub fn read_line_raw_rprompt(
+    prompt: &str,
+    rprompt: Option<&str>,
+    shell: &Shell,
+) -> ReadResult {
     let Some(_guard) = sys::TermiosGuard::raw(0) else {
         // Nie udało się ustawić raw: zwykłe czytanie linii.
         return match crate::exec::read_stdin_line() {
@@ -535,10 +1091,11 @@ pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
     };
     let ctx = CompletionContext::from_shell(shell);
     let mut editor = Editor::new();
+    editor.suggest_enabled = shell.get_var("ZLOM_NO_SUGGEST") != Some("1");
+    let color = colors_enabled(shell.get_var("ZLOM_NO_COLOR"), shell.get_var("NO_COLOR"));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let _ = write!(out, "{prompt}");
-    let _ = out.flush();
+    redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
     let mut pending: Vec<u8> = Vec::new();
     loop {
         let Some(byte) = crate::exec::read_fd_byte(0) else {
@@ -555,27 +1112,33 @@ pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
             0x05 => Key::CtrlE,
             0x0b => Key::CtrlK,
             0x0c => Key::CtrlL,
+            0x12 => Key::CtrlR,
+            0x07 => Key::CtrlG,
             0x15 => Key::CtrlU,
             0x17 => Key::CtrlW,
             0x1b => {
-                // Sekwencja escape: doczytaj bajty (read jest blokujący;
-                // goły ESC zawiesiłby edytor, ale terminale wysyłają
-                // sekwencje w całości).
-                pending.clear();
-                let mut key = Key::Unknown;
-                for _ in 0..8 {
-                    match crate::exec::read_fd_byte(0) {
-                        Some(next) => {
-                            pending.push(next);
-                            if let Some((decoded, _)) = decode_escape(&pending) {
-                                key = decoded;
-                                break;
+                // Sekwencja escape albo goły ESC (anuluje Ctrl-R).
+                // Terminale wysyłają sekwencję w całości, więc krótki
+                // poll odróżnia goły ESC od początku sekwencji.
+                if !sys::poll_readable(0, 30) {
+                    Key::Escape
+                } else {
+                    pending.clear();
+                    let mut key = Key::Unknown;
+                    for _ in 0..8 {
+                        match crate::exec::read_fd_byte(0) {
+                            Some(next) => {
+                                pending.push(next);
+                                if let Some((decoded, _)) = decode_escape(&pending) {
+                                    key = decoded;
+                                    break;
+                                }
                             }
+                            None => break,
                         }
-                        None => break,
                     }
+                    key
                 }
-                key
             }
             _ if byte < 0x20 => Key::Unknown,
             _ => {
@@ -603,6 +1166,10 @@ pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
         };
         match editor.handle(key, &shell.history) {
             Action::Submit => {
+                // Ostatnie rysowanie bez ducha i prawego promptu,
+                // żeby w scrollbacku została sama komenda.
+                editor.suggest_enabled = false;
+                redraw(&mut out, prompt, None, &editor, shell, &ctx, color);
                 let _ = writeln!(out);
                 let _ = out.flush();
                 return ReadResult::Line(editor.line());
@@ -619,16 +1186,16 @@ pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
             }
             Action::ClearScreen => {
                 let _ = write!(out, "\x1b[H\x1b[2J");
-                redraw(&mut out, prompt, &editor);
+                redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
             }
             Action::Complete => {
                 if let Some(candidates) = apply_completion(&mut editor, &ctx) {
                     let _ = writeln!(out);
                     let _ = writeln!(out, "{}", candidates.join("  "));
                 }
-                redraw(&mut out, prompt, &editor);
+                redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
             }
-            Action::None => redraw(&mut out, prompt, &editor),
+            Action::None => redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color),
         }
     }
 }
@@ -783,5 +1350,208 @@ mod tests {
         let listed = apply_completion(&mut ed, &ctx);
         assert_eq!(listed, Some(vec!["exit".to_string(), "export".to_string()]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggestion_ghost_and_accept() {
+        let history = vec![
+            "echo stary".to_string(),
+            "git status".to_string(),
+            "echo nowy swiat".to_string(),
+            "echo wielo\nlinijkowy".to_string(),
+        ];
+        // Najnowszy pasujący prefiks wygrywa; wielolinijkowy pomijany.
+        assert_eq!(
+            compute_suggestion("echo ", &history).as_deref(),
+            Some("nowy swiat")
+        );
+        assert_eq!(compute_suggestion("git st", &history).as_deref(), Some("atus"));
+        assert_eq!(compute_suggestion("", &history), None);
+        assert_eq!(compute_suggestion("echo nowy swiat", &history), None);
+        assert_eq!(compute_suggestion("nie-ma", &history), None);
+
+        // Strzałka w prawo na końcu przyjmuje ducha.
+        let mut ed = Editor::new();
+        for c in "git st".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        assert_eq!(ed.suggestion(&history).as_deref(), Some("atus"));
+        ed.handle(Key::Right, &history);
+        assert_eq!(ed.line(), "git status");
+        assert_eq!(ed.pos, ed.buf.len());
+
+        // End przyjmuje; w środku linii ducha nie ma i End tylko przesuwa.
+        let mut ed = Editor::new();
+        for c in "echo ".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        ed.handle(Key::Left, &history);
+        assert_eq!(ed.suggestion(&history), None);
+        ed.handle(Key::End, &history);
+        assert_eq!(ed.line(), "echo ");
+        ed.handle(Key::End, &history);
+        assert_eq!(ed.line(), "echo nowy swiat");
+
+        // Wyłączone podpowiedzi (ZLOM_NO_SUGGEST=1): brak ducha i przyjęcia.
+        let mut ed = Editor::new();
+        ed.suggest_enabled = false;
+        for c in "git st".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        assert_eq!(ed.suggestion(&history), None);
+        ed.handle(Key::Right, &history);
+        assert_eq!(ed.line(), "git st");
+    }
+
+    #[test]
+    fn highlight_colors_and_width() {
+        let dir = std::env::temp_dir().join(format!("zlom-hl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("program"), "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("program"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let ctx = test_ctx(&dir);
+
+        // Istniejąca komenda zielona, nieistniejąca czerwona.
+        let out = highlight("echo witaj", &ctx);
+        assert!(out.starts_with("\x1b[32mecho\x1b[0m"), "{out:?}");
+        let out = highlight("nieistnieje123 arg", &ctx);
+        assert!(out.starts_with("\x1b[31mnieistnieje123\x1b[0m"), "{out:?}");
+        // Program z PATH zielony; po potoku znów pozycja komendy.
+        let out = highlight("program | echo x", &ctx);
+        assert!(out.starts_with("\x1b[32mprogram\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[35m|\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[32mecho\x1b[0m"), "{out:?}");
+        // Napisy żółte, zmienne cyjan (też w podwójnym cudzysłowie).
+        let out = highlight("echo 'tekst' \"a $HOME b\" $PATH ${HOME}/x $?", &ctx);
+        assert!(out.contains("\x1b[33m'tekst'\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[36m$HOME\x1b[0m") || out.contains("\x1b[36m$HOME\x1b[33m"), "{out:?}");
+        assert!(out.contains("\x1b[36m$PATH\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[36m${HOME}\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[36m$?\x1b[0m"), "{out:?}");
+        // Operatory magenta, przypisanie przed komendą nie zjada komendy.
+        let out = highlight("X=1 echo a && echo b > plik 2>/dev/null", &ctx);
+        assert!(out.contains("\x1b[36mX\x1b[0m=1"), "{out:?}");
+        assert!(out.contains("\x1b[35m&&\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[35m>\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[35m2\x1b[0m\x1b[35m>\x1b[0m"), "{out:?}");
+        // Komentarz przygaszony.
+        let out = highlight("echo x # komentarz", &ctx);
+        assert!(out.contains("\x1b[2;90m# komentarz\x1b[0m"), "{out:?}");
+
+        // Szerokość: ANSI nie liczy się do kolumn, tekst wraca 1:1.
+        for line in [
+            "echo witaj",
+            "X=1 program | echo 'a $HOME' > plik # c",
+            "nieistnieje \"niedomkniety",
+            "echo $((1 + 2)) $(echo x)",
+            "",
+        ] {
+            let highlighted = highlight(line, &ctx);
+            assert_eq!(strip_ansi(&highlighted), line, "{highlighted:?}");
+            assert_eq!(visible_width(&highlighted), line.chars().count());
+        }
+        assert_eq!(visible_width("\x1b[1;36mzlom\x1b[0m:~/x$ "), 10);
+
+        // NO_COLOR / ZLOM_NO_COLOR wyłączają.
+        assert!(colors_enabled(None, None));
+        assert!(!colors_enabled(Some("1"), None));
+        assert!(!colors_enabled(None, Some("")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reverse_search_flow() {
+        let history = vec![
+            "echo alfa".to_string(),
+            "git status".to_string(),
+            "echo beta".to_string(),
+            "ls -la".to_string(),
+        ];
+        let mut ed = Editor::new();
+        for c in "robocza".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        // Ctrl-R: tryb wyszukiwania, puste zapytanie bez dopasowania.
+        ed.handle(Key::CtrlR, &history);
+        let search = ed.reverse.as_ref().unwrap();
+        assert_eq!(search.query, "");
+        assert_eq!(search.match_index, None);
+        assert_eq!(search.prompt(&history), "(reverse-i-search)`': ");
+        // Pisanie filtruje do najnowszego dopasowania.
+        for c in "echo".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        let search = ed.reverse.as_ref().unwrap();
+        assert_eq!(search.match_index, Some(2));
+        assert_eq!(
+            search.prompt(&history),
+            "(reverse-i-search)`echo': echo beta"
+        );
+        // Kolejny Ctrl-R: starsze dopasowanie; następny: zostaje.
+        ed.handle(Key::CtrlR, &history);
+        assert_eq!(ed.reverse.as_ref().unwrap().match_index, Some(0));
+        ed.handle(Key::CtrlR, &history);
+        assert_eq!(ed.reverse.as_ref().unwrap().match_index, Some(0));
+        // Backspace zawęża zapytanie i szuka od nowa.
+        ed.handle(Key::Backspace, &history);
+        assert_eq!(ed.reverse.as_ref().unwrap().query, "ech");
+        assert_eq!(ed.reverse.as_ref().unwrap().match_index, Some(2));
+        // Enter wykonuje dopasowanie.
+        assert_eq!(ed.handle(Key::Enter, &history), Action::Submit);
+        assert_eq!(ed.line(), "echo beta");
+        assert!(ed.reverse.is_none());
+    }
+
+    #[test]
+    fn reverse_search_cancel_and_accept_for_editing() {
+        let history = vec!["echo alfa".to_string(), "ls -la".to_string()];
+        // Esc przywraca oryginalną linię.
+        let mut ed = Editor::new();
+        for c in "oryginal".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        ed.handle(Key::CtrlR, &history);
+        for c in "ls".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        assert_eq!(ed.reverse.as_ref().unwrap().match_index, Some(1));
+        ed.handle(Key::Escape, &history);
+        assert!(ed.reverse.is_none());
+        assert_eq!(ed.line(), "oryginal");
+        // Ctrl-G tak samo.
+        ed.handle(Key::CtrlR, &history);
+        ed.handle(Key::Char('l'), &history);
+        ed.handle(Key::CtrlG, &history);
+        assert_eq!(ed.line(), "oryginal");
+        // Strzałka przyjmuje dopasowanie do edycji (i działa jak strzałka).
+        ed.handle(Key::CtrlR, &history);
+        for c in "echo".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        ed.handle(Key::Left, &history);
+        assert!(ed.reverse.is_none());
+        assert_eq!(ed.line(), "echo alfa");
+        assert_eq!(ed.pos, ed.buf.len() - 1);
+        // Brak dopasowania: prompt failed, Enter nie wychodzi z trybu.
+        ed.handle(Key::CtrlR, &history);
+        for c in "zzz".chars() {
+            ed.handle(Key::Char(c), &history);
+        }
+        let search = ed.reverse.as_ref().unwrap();
+        assert_eq!(search.match_index, None);
+        assert_eq!(search.prompt(&history), "(failed reverse-i-search)`zzz': ");
+        assert_eq!(ed.handle(Key::Enter, &history), Action::None);
+        assert!(ed.reverse.is_some());
+        ed.handle(Key::CtrlC, &history);
+        assert!(ed.reverse.is_none());
+        assert_eq!(ed.line(), "echo alfa");
     }
 }

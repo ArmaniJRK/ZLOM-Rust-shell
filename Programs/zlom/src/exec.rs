@@ -2,10 +2,14 @@
 //! potoki, przekierowania, tło, podstawienie komendy.
 //!
 //! Kluczowe decyzje:
-//! - Źródło dzielimy na segmenty po `;`/nowej linii/`&` na głębokości 0
-//!   konstrukcji i wykonujemy po kolei, rozwijając aliasy przed każdym
-//!   segmentem. Dzięki temu alias zdefiniowany w tej samej linii działa
-//!   po `;` (świadome odstępstwo od basha, na życzenie Armaniego).
+//! - Źródło dzielimy na segmenty po `;`/nowej linii/`&` oraz po
+//!   `&&`/`||` na głębokości 0 konstrukcji i wykonujemy po kolei,
+//!   rozwijając aliasy przed każdym segmentem (warunkowo dla &&/||).
+//!   Dzięki temu alias zdefiniowany w tej samej linii działa po
+//!   dowolnym operatorze `; && || |` (świadome odstępstwo od basha,
+//!   na życzenie Armaniego). Alias po `|` działa, gdy lewa strona
+//!   potoku to sama definicja aliasu; dodatkowo nieznana komenda
+//!   będąca aliasem rozwija się dynamicznie (też w konstrukcjach).
 //! - Przekierowania i wejście/wyjście potoku realizujemy dup2(2) na
 //!   deskryptorach 0/1/2 procesu powłoki (z zapisem i przywróceniem),
 //!   więc działają tak samo dla builtinów, funkcji, konstrukcji złożonych
@@ -36,6 +40,7 @@ use crate::guard::{self, GuardDecision};
 use crate::shell::{Flow, Frame, Shell};
 use crate::sys::{self, WaitEvent};
 use std::io::{self, Read, Write};
+
 use std::process::{Command, Stdio};
 
 // ---------------------------------------------------------------------------
@@ -275,6 +280,13 @@ pub fn run_source(shell: &mut Shell, input: &str) -> i32 {
         if shell.should_exit.is_some() || shell.flow != Flow::None {
             break;
         }
+        // Łącznik &&/||: segment warunkowy; pominięty nie zmienia
+        // statusu (jak w bashu `a && b || c`).
+        match segment.connector {
+            Connector::And if status != 0 => continue,
+            Connector::Or if status == 0 => continue,
+            _ => {}
+        }
         if guard::is_fork_bomb(&segment.text)
             && !check_guard(shell, "bomba forkowa: funkcja wywołująca samą siebie w tle")
         {
@@ -292,7 +304,28 @@ pub fn run_source(shell: &mut Shell, input: &str) -> i32 {
         } else {
             expanded
         };
-        status = run_parsed(shell, &to_run);
+        // Segment, po którym stoi jeszcze &&/||, nie jest ostatnim
+        // ogniwem łańcucha: set -e nie może na nim wyjść.
+        if segment.chain_continues {
+            shell.condition_depth += 1;
+        }
+        status = if segment.stdin_null {
+            // Prawa strona `alias x='...' | x`: definicja aliasu nie
+            // produkuje wyjścia, więc stdin to /dev/null (jak pusty potok).
+            let mut guard = FdGuard::new();
+            if let Ok(file) = std::fs::File::open("/dev/null") {
+                guard.redirect(file_raw_fd(&file), 0);
+                drop(file);
+            }
+            let status = run_parsed(shell, &to_run);
+            drop(guard);
+            status
+        } else {
+            run_parsed(shell, &to_run)
+        };
+        if segment.chain_continues {
+            shell.condition_depth -= 1;
+        }
         shell.last_status = status;
     }
     status
@@ -305,13 +338,33 @@ pub fn run_line(shell: &mut Shell, line: &str) -> i32 {
 }
 
 /// Linia z ekspansją aliasów — aliasy rozwija `run_source` per segment,
-/// więc alias zdefiniowany po `;` w tej samej linii już działa.
+/// więc alias zdefiniowany wcześniej w tej samej linii działa po
+/// `;`, `&&`, `||` i `|`.
 pub fn run_line_expanded(shell: &mut Shell, line: &str) -> i32 {
     run_source(shell, line)
 }
 
 /// Skrypt: cała treść naraz (konstrukcje wielolinijkowe), nie linia po linii.
 pub fn run_script(shell: &mut Shell, content: &str) -> i32 {
+    // `zlom plik` dla pliku bez obcego rozszerzenia, ale z obcym
+    // shebangiem (#!/usr/bin/env python3): main.rs woła nas z treścią
+    // pliku $0, więc wykrywamy to po zgodności treści z plikiem $0
+    // i uruchamiamy natywnie / przez auto-tłumaczenie zamiast
+    // parsować obcy kod jako powłokę. source obsługuje to wcześniej
+    // w cmd_source, więc tu trafia głównie ścieżka `zlom plik`.
+    if crate::translate_cmd::foreign_shebang(content) {
+        let path = shell.arg0.clone();
+        if std::fs::read_to_string(&path).map(|c| c == content).unwrap_or(false) {
+            let args = shell.positional.clone();
+            let mut err = io::stderr();
+            if let Some(status) =
+                crate::translate_cmd::try_auto_run(shell, &path, &args, &mut err)
+            {
+                shell.last_status = status;
+                return status;
+            }
+        }
+    }
     run_source(shell, content)
 }
 
@@ -499,9 +552,23 @@ fn spawn_pipe_writer(write_fd: i32, bytes: Vec<u8>) {
 // Dzielenie źródła na segmenty (alias w tej samej linii po ;)
 // ---------------------------------------------------------------------------
 
+/// Łącznik przed segmentem: `;`/nowa linia, `&&`, `||`, albo `|`
+/// po samej definicji aliasu (wtedy stdin segmentu to /dev/null).
+#[derive(Clone, Copy, PartialEq)]
+enum Connector {
+    Seq,
+    And,
+    Or,
+    PipeAlias,
+}
+
 struct Segment {
     text: String,
     background: bool,
+    connector: Connector,
+    stdin_null: bool,
+    /// Po segmencie stoi jeszcze &&/|| (set -e nie wychodzi na nim).
+    chain_continues: bool,
 }
 
 /// Skaner współdzielony przez dzielenie na segmenty i ekspansję aliasów:
@@ -743,7 +810,7 @@ impl Scanner {
             }
             self.at_command_start = matches!(
                 word.as_str(),
-                "then" | "do" | "else" | "elif" | "!" | "time"
+                "then" | "do" | "else" | "elif" | "!" | "time" | "coproc"
             );
             if word == "in" && self.constructs.last() == Some(&"case") {
                 self.expect_case_pattern = true;
@@ -773,19 +840,30 @@ impl Scanner {
     }
 }
 
+#[allow(unused_assignments)]
 fn split_segments(input: &str) -> Vec<Segment> {
     let mut scanner = Scanner::new(input);
-    let mut segments = Vec::new();
+    let mut segments: Vec<Segment> = Vec::new();
     let mut seg_start = 0usize;
     let mut seg_has_content = false;
+    let mut next_connector = Connector::Seq;
+    let mut next_stdin_null = false;
+    // Indeks pierwszego segmentu bieżącego łańcucha &&/|| (do scalenia
+    // przy końcowym & — cały łańcuch idzie w tło jak w bashu).
+    let mut chain_start: Option<usize> = None;
 
     macro_rules! push_segment {
-        ($end:expr, $background:expr) => {
+        ($end:expr, $background:expr) => {{
             segments.push(Segment {
                 text: scanner.chars[seg_start..$end].iter().collect(),
                 background: $background,
+                connector: next_connector,
+                stdin_null: next_stdin_null,
+                chain_continues: false,
             });
-        };
+            next_connector = Connector::Seq;
+            next_stdin_null = false;
+        }};
     }
 
     while scanner.i < scanner.chars.len() {
@@ -894,6 +972,7 @@ fn split_segments(input: &str) -> Vec<Segment> {
                     scanner.i += 1;
                     seg_start = scanner.i;
                     seg_has_content = false;
+                    chain_start = None;
                 } else {
                     scanner.i += 1;
                 }
@@ -908,11 +987,13 @@ fn split_segments(input: &str) -> Vec<Segment> {
                         push_segment!(scanner.i, false);
                         seg_start = scanner.i;
                         seg_has_content = false;
+                        chain_start = None;
                     }
                 } else if scanner.depth() == 0 && seg_has_content {
                     push_segment!(scanner.i - 1, false);
                     seg_start = scanner.i;
                     seg_has_content = false;
+                    chain_start = None;
                 }
                 scanner.at_command_start = true;
             }
@@ -923,7 +1004,23 @@ fn split_segments(input: &str) -> Vec<Segment> {
                     None
                 };
                 if scanner.peek_at(1) == Some('&') {
-                    scanner.i += 2;
+                    // && na głębokości 0: granica segmentu, żeby alias
+                    // zdefiniowany przed && działał po nim.
+                    if scanner.depth() == 0
+                        && seg_has_content
+                        && scanner.pending_heredocs.is_empty()
+                    {
+                        if chain_start.is_none() {
+                            chain_start = Some(segments.len());
+                        }
+                        push_segment!(scanner.i, false);
+                        scanner.i += 2;
+                        seg_start = scanner.i;
+                        seg_has_content = false;
+                        next_connector = Connector::And;
+                    } else {
+                        scanner.i += 2;
+                    }
                     scanner.at_command_start = true;
                 } else if scanner.peek_at(1) == Some('>')
                     || prev == Some('>')
@@ -937,6 +1034,50 @@ fn split_segments(input: &str) -> Vec<Segment> {
                     && seg_has_content
                     && scanner.pending_heredocs.is_empty()
                 {
+                    // Końcowe &: cały łańcuch &&/|| idzie w tło w
+                    // całości (jak w bashu), więc segmenty łańcucha
+                    // scalamy z powrotem w jeden segment tła.
+                    if let Some(start) = chain_start.take() {
+                        if start < segments.len() {
+                            let current: String =
+                                scanner.chars[seg_start..scanner.i].iter().collect();
+                            let chain: Vec<Segment> = segments.drain(start..).collect();
+                            let mut text = String::new();
+                            let mut connector = Connector::Seq;
+                            for (idx, seg) in chain.into_iter().enumerate() {
+                                if idx == 0 {
+                                    connector = seg.connector;
+                                } else {
+                                    text.push_str(match seg.connector {
+                                        Connector::And => " && ",
+                                        Connector::Or => " || ",
+                                        _ => "; ",
+                                    });
+                                }
+                                text.push_str(seg.text.trim());
+                            }
+                            text.push_str(match next_connector {
+                                Connector::And => " && ",
+                                Connector::Or => " || ",
+                                _ => "; ",
+                            });
+                            text.push_str(current.trim());
+                            segments.push(Segment {
+                                text,
+                                background: true,
+                                connector,
+                                stdin_null: false,
+                                chain_continues: false,
+                            });
+                            next_connector = Connector::Seq;
+                            next_stdin_null = false;
+                            scanner.i += 1;
+                            seg_start = scanner.i;
+                            seg_has_content = false;
+                            scanner.at_command_start = true;
+                            continue;
+                        }
+                    }
                     push_segment!(scanner.i, true);
                     scanner.i += 1;
                     seg_start = scanner.i;
@@ -949,7 +1090,42 @@ fn split_segments(input: &str) -> Vec<Segment> {
             }
             '|' if scanner.cond_depth == 0 => {
                 if scanner.peek_at(1) == Some('|') {
-                    scanner.i += 2;
+                    // || na głębokości 0: granica segmentu (jak &&).
+                    if scanner.depth() == 0
+                        && seg_has_content
+                        && scanner.pending_heredocs.is_empty()
+                    {
+                        if chain_start.is_none() {
+                            chain_start = Some(segments.len());
+                        }
+                        push_segment!(scanner.i, false);
+                        scanner.i += 2;
+                        seg_start = scanner.i;
+                        seg_has_content = false;
+                        next_connector = Connector::Or;
+                    } else {
+                        scanner.i += 2;
+                    }
+                } else if scanner.depth() == 0
+                    && seg_has_content
+                    && scanner.pending_heredocs.is_empty()
+                    && is_alias_definition(
+                        &scanner.chars[seg_start..scanner.i].iter().collect::<String>(),
+                    )
+                {
+                    // `alias x='...' | x`: lewa strona to sama definicja
+                    // aliasu (bez wyjścia), więc dzielimy segment i prawa
+                    // strona dostaje pusty stdin jak z potoku.
+                    push_segment!(scanner.i, false);
+                    scanner.i += 1;
+                    if scanner.peek() == Some('&') {
+                        scanner.i += 1; // |&
+                    }
+                    seg_start = scanner.i;
+                    seg_has_content = false;
+                    next_connector = Connector::PipeAlias;
+                    next_stdin_null = true;
+                    chain_start = None;
                 } else {
                     scanner.i += 1;
                 }
@@ -979,10 +1155,34 @@ fn split_segments(input: &str) -> Vec<Segment> {
             segments.push(Segment {
                 text,
                 background: false,
+                connector: next_connector,
+                stdin_null: next_stdin_null,
+                chain_continues: false,
             });
         }
     }
+    for idx in 0..segments.len().saturating_sub(1) {
+        if matches!(
+            segments[idx + 1].connector,
+            Connector::And | Connector::Or
+        ) {
+            segments[idx].chain_continues = true;
+        }
+    }
     segments
+}
+
+/// Czy segment to sama definicja aliasu (`alias x='...' [y='...']`),
+/// ewentualnie z przekierowaniem. Używane przy dzieleniu po `|`.
+fn is_alias_definition(text: &str) -> bool {
+    let text = text.trim();
+    let Some(rest) = text.strip_prefix("alias") else {
+        return false;
+    };
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return false;
+    }
+    rest.contains('=')
 }
 
 fn is_scanner_delimiter(c: Option<char>) -> bool {
@@ -1102,6 +1302,7 @@ fn expand_aliases(shell: &Shell, line: &str) -> String {
                         word.as_str(),
                         "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until"
                             | "do" | "done" | "case" | "esac" | "in" | "function" | "select"
+                            | "coproc"
                     )
                     && !matches!(prev_word.as_str(), "for" | "case" | "function" | "select")
                     && scanner.peek() != Some('=');
@@ -1175,11 +1376,11 @@ pub fn check_guard(shell: &Shell, danger: &str) -> bool {
             true
         }
         GuardDecision::Refuse => {
-            eprintln!("zlom: strażnik: odmowa wykonania: {danger} (ZLOM_STRICT=1)");
+            eprintln!("{}", crate::i18n::tr_shell(shell, "guard_refused", &[danger]));
             false
         }
         GuardDecision::Confirm => {
-            eprint!("zlom: UWAGA (strażnik): {danger}. Kontynuować? [y/N] ");
+            eprint!("{}", crate::i18n::tr_shell(shell, "guard_prompt", &[danger]));
             let _ = io::stderr().flush();
             // Czytamy odpowiedź bajt po bajcie (terminal w trybie
             // kanonicznym — edytor przywrócił termios po linii).
@@ -1725,6 +1926,18 @@ fn apply_redirect(guard: &mut FdGuard, redirect: &ExpandedRedirect) -> Result<()
             Some(src) => guard.redirect(*src as i32, fd),
             None => guard.close_fd(fd),
         },
+        RedirKind::DupWord => {
+            // >&${COPROC[1]} / <&$fd: numer fd po ekspansji celu.
+            let target = redirect.target.as_deref().unwrap_or("").trim();
+            if target == "-" {
+                guard.close_fd(fd);
+            } else {
+                match target.parse::<i32>() {
+                    Ok(src) if src >= 0 => guard.redirect(src, fd),
+                    _ => return Err(format!("{target}: nieprawidłowy fd")),
+                }
+            }
+        }
         RedirKind::Herestring | RedirKind::Heredoc { .. } => {
             let mut text = redirect.target.clone().unwrap_or_default();
             if matches!(redirect.kind, RedirKind::Herestring) {
@@ -1844,28 +2057,57 @@ where
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
+enum ExpandedIndex {
+    /// Indeks tablicy indeksowanej (wyrażenie arytmetyczne).
+    Arith(i64),
+    /// Klucz tablicy asocjacyjnej (tekst po ekspansji).
+    Key(String),
+}
+
+#[derive(Clone)]
 enum ExpandedAssignValue {
     Scalar(String),
-    /// Elementy tablicy: (indeks tekstowy, wartość) — None = kolejny.
-    Array(Vec<(Option<i64>, String)>),
+    /// Elementy tablicy: (indeks/klucz, wartość) — None = kolejny.
+    Array(Vec<(Option<ExpandedIndex>, String)>),
 }
 
 #[derive(Clone)]
 struct ExpandedAssignment {
     name: String,
-    index: Option<i64>,
+    index: Option<ExpandedIndex>,
     append: bool,
     value: ExpandedAssignValue,
 }
 
 fn expand_assignment(shell: &mut Shell, assignment: &Assignment) -> ExpandedAssignment {
+    expand_assignment_ctx(shell, assignment, false)
+}
+
+/// `force_assoc` = `declare -A nazwa=...` w tej samej komendzie:
+/// indeksy/klucze są tekstowe, nawet gdy mapa jeszcze nie istnieje.
+fn expand_assignment_ctx(
+    shell: &mut Shell,
+    assignment: &Assignment,
+    force_assoc: bool,
+) -> ExpandedAssignment {
+    let assoc_context = force_assoc || shell.is_assoc(&assignment.name);
+    let expand_key = |shell: &mut Shell, text: &str| -> String {
+        match crate::lexer::lex_fragment(text) {
+            Ok(word) => expand_word_single(shell, &word),
+            Err(_) => text.to_string(),
+        }
+    };
     let index = assignment.index.as_ref().map(|text| {
-        crate::arith::eval(shell, text).unwrap_or_else(|msg| {
-            if shell.expand_error.is_none() {
-                shell.expand_error = Some(msg);
-            }
-            0
-        })
+        if assoc_context {
+            ExpandedIndex::Key(expand_key(shell, text))
+        } else {
+            ExpandedIndex::Arith(crate::arith::eval(shell, text).unwrap_or_else(|msg| {
+                if shell.expand_error.is_none() {
+                    shell.expand_error = Some(msg);
+                }
+                0
+            }))
+        }
     });
     let value = match &assignment.value {
         AssignValue::Scalar(word) => {
@@ -1875,12 +2117,18 @@ fn expand_assignment(shell: &mut Shell, assignment: &Assignment) -> ExpandedAssi
             let mut entries = Vec::new();
             for elem in elems {
                 if let Some((index_text, value_word)) = split_array_element(elem) {
-                    let idx = crate::arith::eval(shell, &index_text).unwrap_or_else(|msg| {
-                        if shell.expand_error.is_none() {
-                            shell.expand_error = Some(msg);
-                        }
-                        0
-                    });
+                    let idx = if assoc_context {
+                        ExpandedIndex::Key(expand_key(shell, &index_text))
+                    } else {
+                        ExpandedIndex::Arith(
+                            crate::arith::eval(shell, &index_text).unwrap_or_else(|msg| {
+                                if shell.expand_error.is_none() {
+                                    shell.expand_error = Some(msg);
+                                }
+                                0
+                            }),
+                        )
+                    };
                     entries.push((Some(idx), expand_word_single(shell, &value_word)));
                 } else {
                     // Element rozwija się jak argument: dzielenie i glob.
@@ -1900,7 +2148,8 @@ fn expand_assignment(shell: &mut Shell, assignment: &Assignment) -> ExpandedAssi
     }
 }
 
-/// Element tablicy w formie `[indeks]=wartość`.
+/// Element tablicy w formie `[indeks]=wartość` / `[klucz]=wartość`,
+/// też z $zmienną/cytowaniem w indeksie: `([$k]=v ["a b"]=w)`.
 fn split_array_element(word: &Word) -> Option<(String, Word)> {
     let first = word.parts.first()?;
     let text = match first {
@@ -1908,48 +2157,92 @@ fn split_array_element(word: &Word) -> Option<(String, Word)> {
         _ => return None,
     };
     let rest = text.strip_prefix('[')?;
-    let close = rest.find("]=")?;
-    let index = rest[..close].to_string();
-    let value_rest = &rest[close + 2..];
-    let mut parts = Vec::new();
-    if !value_rest.is_empty() {
-        parts.push(crate::lexer::Part::Lit {
-            text: value_rest.to_string(),
-            quoted: false,
-        });
+    if let Some(close) = rest.find("]=") {
+        let index = rest[..close].to_string();
+        let value_rest = &rest[close + 2..];
+        let mut parts = Vec::new();
+        if !value_rest.is_empty() {
+            parts.push(crate::lexer::Part::Lit {
+                text: value_rest.to_string(),
+                quoted: false,
+            });
+        }
+        parts.extend(word.parts[1..].iter().cloned());
+        return Some((index, Word { parts }));
     }
-    parts.extend(word.parts[1..].iter().cloned());
-    Some((index, Word { parts }))
+    // Indeks w kolejnych częściach słowa.
+    let mut index = rest.to_string();
+    for (idx, part) in word.parts.iter().enumerate().skip(1) {
+        if let crate::lexer::Part::Lit { text, quoted: false } = part {
+            if let Some(close) = text.find("]=") {
+                index.push_str(&text[..close]);
+                let mut parts = Vec::new();
+                let value_rest = &text[close + 2..];
+                if !value_rest.is_empty() {
+                    parts.push(crate::lexer::Part::Lit {
+                        text: value_rest.to_string(),
+                        quoted: false,
+                    });
+                }
+                parts.extend(word.parts[idx + 1..].iter().cloned());
+                return Some((index, Word { parts }));
+            }
+            index.push_str(text);
+        } else {
+            index.push_str(&match part {
+                crate::lexer::Part::Lit { text, quoted: true } => format!("\"{text}\""),
+                crate::lexer::Part::Var { name, .. } => format!("${name}"),
+                crate::lexer::Part::Param { raw, .. } => format!("${{{raw}}}"),
+                crate::lexer::Part::Special { kind, .. } => format!("${kind}"),
+                _ => String::new(),
+            });
+        }
+    }
+    None
 }
 
 fn apply_assignment(shell: &mut Shell, assignment: &ExpandedAssignment) -> Result<(), String> {
-    if shell.readonly.contains(&assignment.name) {
+    let resolved = shell.resolve_name(&assignment.name);
+    if shell.readonly.contains(&assignment.name) || shell.readonly.contains(&resolved) {
         return Err(format!("{}: zmienna tylko do odczytu", assignment.name));
     }
     match &assignment.value {
         ExpandedAssignValue::Scalar(value) => {
             let value = if assignment.append {
-                let current = match assignment.index {
-                    Some(idx) => crate::arith::resolve_index(shell, &assignment.name, idx)
-                        .and_then(|i| {
-                            shell
-                                .arrays
-                                .get(&assignment.name)
-                                .and_then(|a| a.get(&i).cloned())
-                        })
+                let current = match &assignment.index {
+                    Some(ExpandedIndex::Key(key)) => shell
+                        .assoc
+                        .get(&resolved)
+                        .and_then(|m| m.get(key).cloned())
                         .unwrap_or_default(),
+                    Some(ExpandedIndex::Arith(idx)) => {
+                        crate::arith::resolve_index(shell, &resolved, *idx)
+                            .and_then(|i| {
+                                shell
+                                    .arrays
+                                    .get(&resolved)
+                                    .and_then(|a| a.get(&i).cloned())
+                            })
+                            .unwrap_or_default()
+                    }
                     None => shell.get_var(&assignment.name).unwrap_or("").to_string(),
                 };
                 format!("{current}{value}")
             } else {
                 value.clone()
             };
-            match assignment.index {
-                Some(idx) => {
-                    if let Some(resolved) =
-                        crate::arith::resolve_index(shell, &assignment.name, idx)
+            match &assignment.index {
+                Some(ExpandedIndex::Key(key)) => {
+                    shell.set_assoc_elem(&assignment.name, key, &value);
+                }
+                Some(ExpandedIndex::Arith(idx)) => {
+                    if shell.is_assoc(&assignment.name) {
+                        // Indeks liczbowy do mapy: klucz tekstowy liczby.
+                        shell.set_assoc_elem(&assignment.name, &idx.to_string(), &value);
+                    } else if let Some(resolved_idx) =
+                        crate::arith::resolve_index(shell, &resolved, *idx)
                     {
-                        shell.set_array_elem(&assignment.name, resolved, &value);
+                        shell.set_array_elem(&assignment.name, resolved_idx, &value);
                     } else {
                         return Err(format!("{}: indeks poza zakresem", assignment.name));
                     }
@@ -1961,20 +2254,56 @@ fn apply_assignment(shell: &mut Shell, assignment: &ExpandedAssignment) -> Resul
             }
         }
         ExpandedAssignValue::Array(entries) => {
-            if assignment.append {
+            let to_assoc = shell.is_assoc(&assignment.name)
+                || entries
+                    .iter()
+                    .any(|(index, _)| matches!(index, Some(ExpandedIndex::Key(_))));
+            if to_assoc {
+                if !assignment.append {
+                    // map=([k]=v ...): mapa od nowa.
+                    shell.vars.remove(&resolved);
+                    shell.arrays.remove(&resolved);
+                    shell.assoc.insert(resolved.clone(), Default::default());
+                } else if !shell.assoc.contains_key(&resolved) {
+                    shell.assoc.insert(resolved.clone(), Default::default());
+                }
+                let mut next: i64 = shell
+                    .assoc
+                    .get(&resolved)
+                    .map(|m| {
+                        m.keys()
+                            .filter_map(|k| k.parse::<i64>().ok())
+                            .max()
+                            .map(|max| max + 1)
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                for (index, value) in entries {
+                    let key = match index {
+                        Some(ExpandedIndex::Key(key)) => key.clone(),
+                        Some(ExpandedIndex::Arith(idx)) => idx.to_string(),
+                        None => {
+                            let key = next.to_string();
+                            next += 1;
+                            key
+                        }
+                    };
+                    shell.set_assoc_elem(&resolved, &key, value);
+                }
+            } else if assignment.append {
                 let mut next = shell
                     .arrays
-                    .get(&assignment.name)
+                    .get(&resolved)
                     .and_then(|a| a.keys().max().copied())
                     .map(|max| max + 1)
                     .unwrap_or(0);
                 for (index, value) in entries {
                     let idx = match index {
-                        Some(idx) => {
-                            crate::arith::resolve_index(shell, &assignment.name, *idx)
+                        Some(ExpandedIndex::Arith(idx)) => {
+                            crate::arith::resolve_index(shell, &resolved, *idx)
                                 .unwrap_or(next)
                         }
-                        None => next,
+                        _ => next,
                     };
                     shell.set_array_elem(&assignment.name, idx, value);
                     next = idx + 1;
@@ -1984,15 +2313,15 @@ fn apply_assignment(shell: &mut Shell, assignment: &ExpandedAssignment) -> Resul
                 let mut next = 0usize;
                 for (index, value) in entries {
                     let idx = match index {
-                        Some(idx) if *idx >= 0 => *idx as usize,
-                        Some(_) => next,
-                        None => next,
+                        Some(ExpandedIndex::Arith(idx)) if *idx >= 0 => *idx as usize,
+                        _ => next,
                     };
                     array.insert(idx, value.clone());
                     next = idx + 1;
                 }
-                shell.vars.remove(&assignment.name);
-                shell.arrays.insert(assignment.name.clone(), array);
+                shell.vars.remove(&resolved);
+                shell.assoc.remove(&resolved);
+                shell.arrays.insert(resolved.clone(), array);
             }
         }
     }
@@ -2359,6 +2688,55 @@ fn run_simple_expanded(
         };
     }
 
+    // Dynamiczny alias: komenda nie jest funkcją/builtinem/plikiem,
+    // ale jest aliasem zdefiniowanym wcześniej w tej samej linii /
+    // konstrukcji (np. `{ alias a='echo x' && a; }`). Rozwijamy go
+    // tu, z argumentami cytowanymi jak w ekspansji tekstowej.
+    // Alias przesłaniający istniejącą komendę działa przez ekspansję
+    // segmentową w run_source, nie tędy.
+    if lookup == Lookup::Normal
+        && !name.contains('/')
+        && shell.alias_depth < 32
+        && builtins::find_in_path(shell, &name).is_none()
+    {
+        if let Some(alias_value) = shell.aliases.get(&name).cloned() {
+            let snapshot = if in_pipeline {
+                Some(shell.snapshot())
+            } else {
+                None
+            };
+            let saved = apply_temp_assignments(shell, &expanded.assignments);
+            let mut text = alias_value;
+            for arg in &args {
+                text.push(' ');
+                text.push_str(&crate::expand::quote_single(arg));
+            }
+            shell.alias_depth += 1;
+            let (status, captured) = run_with_expanded_io(
+                shell,
+                input,
+                &expanded.redirects,
+                to_pipe,
+                pipe_both,
+                |shell| run_source(shell, &text),
+            );
+            shell.alias_depth -= 1;
+            restore_temp_assignments(shell, saved);
+            if let Some(snapshot) = snapshot {
+                shell.restore(snapshot);
+            }
+            return ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: if to_pipe {
+                    PipeInput::Bytes(captured)
+                } else {
+                    PipeInput::None
+                },
+            };
+        }
+    }
+
     if lookup == Lookup::OnlyBuiltin {
         eprintln!("zlom: builtin: {name}: nie jest builtinem");
         return ElementOutcome {
@@ -2468,6 +2846,26 @@ fn spawn_external(
                 };
             }
         };
+    // Konflikt języka: plik obcego języka (./skrypt.py, skrypt.py)
+    // uruchamia się automatycznie przez X2rust --run, zamiast
+    // kończyć błędem formatu/braku komendy. W tle nie auto-tłumaczymy
+    // (kompilacja jest synchroniczna) — wtedy normalna ścieżka.
+    if !shell.pipeline_background {
+        let mut err = io::stderr();
+        if let Some(status) =
+            crate::translate_cmd::try_auto_run(shell, name, args, &mut err)
+        {
+            drop(guard);
+            return ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: match next_read_fd {
+                    Some(fd) => PipeInput::Fd(fd),
+                    None => empty_next,
+                },
+            };
+        }
+    }
     let mut command = Command::new(name);
     command.args(args);
     command.env_clear();
@@ -2538,10 +2936,13 @@ fn spawn_external(
                 sys_close(fd);
             }
             let status = if e.kind() == io::ErrorKind::NotFound {
-                eprintln!("zlom: {name}: nie znaleziono komendy");
+                eprintln!("{}", crate::i18n::tr_shell(shell, "command_not_found", &[name]));
+                if let Some(hint) = crate::translate_cmd::not_found_hint(shell, name) {
+                    eprintln!("{hint}");
+                }
                 127
             } else if e.kind() == io::ErrorKind::PermissionDenied {
-                eprintln!("zlom: {name}: brak uprawnień");
+                eprintln!("{}", crate::i18n::tr_shell(shell, "permission_denied", &[name]));
                 126
             } else {
                 eprintln!("zlom: {name}: {e}");
@@ -2630,15 +3031,23 @@ enum DeclArg {
 /// Obsługuje `local`, `declare`, `typeset`, `export`, `readonly` z surowych
 /// słów, żeby przypisania tablic (`local arr=(a b)`) nie zgubiły struktury.
 fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
+    // Najpierw flagi i surowe pozycje, dopiero potem ekspansja:
+    // `declare -A map=([k]=v)` musi wiedzieć o -A przed ekspansją
+    // kluczy, a `declare -n ref=cel` nie ustawia zmiennej ref.
     let mut flags = String::new();
+    let mut plus_flags = String::new();
     let mut print_mode = false;
     let mut function_mode = false;
     let mut global_mode = false;
-    let mut items: Vec<DeclArg> = Vec::new();
+    enum RawDecl {
+        Assign(Assignment),
+        NameWord(Word),
+    }
+    let mut raw_items: Vec<RawDecl> = Vec::new();
 
     for word in raw_args {
         if let Some(assignment) = split_assignment(word) {
-            items.push(DeclArg::Assign(expand_assignment(shell, &assignment)));
+            raw_items.push(RawDecl::Assign(assignment));
             continue;
         }
         if let Some(literal) = word.as_unquoted_literal() {
@@ -2646,15 +3055,18 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                 && (literal.starts_with('-') || literal.starts_with('+'))
                 && literal[1..].chars().all(|c| c.is_ascii_alphabetic())
             {
+                let plus = literal.starts_with('+');
                 for flag in literal[1..].chars() {
                     match flag {
-                        'p' => print_mode = true,
-                        'f' => function_mode = true,
-                        'g' => global_mode = true,
-                        'a' | 'i' | 'r' | 'x' => flags.push(flag),
-                        'A' => {
-                            eprintln!("zlom: {name}: tablice asocjacyjne nie są obsługiwane");
-                            return 1;
+                        'p' if !plus => print_mode = true,
+                        'f' if !plus => function_mode = true,
+                        'g' if !plus => global_mode = true,
+                        'a' | 'A' | 'i' | 'n' | 'r' | 'x' => {
+                            if plus {
+                                plus_flags.push(flag);
+                            } else {
+                                flags.push(flag);
+                            }
                         }
                         _ => {
                             eprintln!("zlom: {name}: nieznana opcja -{flag}");
@@ -2665,8 +3077,25 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                 continue;
             }
         }
-        for value in expand_word(shell, word) {
-            items.push(DeclArg::Name(value));
+        raw_items.push(RawDecl::NameWord(word.clone()));
+    }
+
+    let force_assoc = flags.contains('A');
+    let mut items: Vec<DeclArg> = Vec::new();
+    for item in raw_items {
+        match item {
+            RawDecl::Assign(assignment) => {
+                items.push(DeclArg::Assign(expand_assignment_ctx(
+                    shell,
+                    &assignment,
+                    force_assoc,
+                )));
+            }
+            RawDecl::NameWord(word) => {
+                for value in expand_word(shell, &word) {
+                    items.push(DeclArg::Name(value));
+                }
+            }
         }
     }
     if let Some(status) = check_expand_error(shell) {
@@ -2674,7 +3103,7 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
     }
 
     if print_mode || (name == "declare" && items.is_empty()) {
-        return print_declarations(shell, &items, function_mode);
+        return print_declarations(shell, &items, function_mode, &flags);
     }
     if function_mode {
         // declare -f [nazwa...] — wypisz funkcje.
@@ -2702,6 +3131,13 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
         }
         return status;
     }
+    // declare -A / declare -n bez nazw: lista takich zmiennych.
+    if name == "declare"
+        && items.is_empty()
+        && (flags.contains('A') || flags.contains('n'))
+    {
+        return print_declarations(shell, &items, false, &flags);
+    }
 
     let in_function = shell.in_function();
     let make_local = match name {
@@ -2723,6 +3159,70 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                 if make_local {
                     register_local(shell, &assignment.name);
                 }
+                if plus_flags.contains('n') {
+                    shell.namerefs.remove(&assignment.name);
+                }
+                if flags.contains('n') {
+                    // declare -n ref=cel: ref staje się namerefem,
+                    // wartość przypisania to nazwa celu (albo cel[indeks]).
+                    let target = match &assignment.value {
+                        ExpandedAssignValue::Scalar(value) => value.clone(),
+                        _ => {
+                            eprintln!(
+                                "zlom: {name}: {}: nameref wymaga nazwy celu",
+                                assignment.name
+                            );
+                            status = 1;
+                            continue;
+                        }
+                    };
+                    let (target_name, _) = crate::shell::parse_nameref_target(&target);
+                    if assignment.index.is_some()
+                        || !crate::lexer::is_valid_name(&target_name)
+                    {
+                        eprintln!("zlom: {name}: {target}: nieprawidłowy cel namerefa");
+                        status = 1;
+                        continue;
+                    }
+                    if target_name == assignment.name {
+                        eprintln!(
+                            "zlom: {name}: {}: nameref do samego siebie",
+                            assignment.name
+                        );
+                        status = 1;
+                        continue;
+                    }
+                    shell.vars.remove(&assignment.name);
+                    shell.arrays.remove(&assignment.name);
+                    shell.assoc.remove(&assignment.name);
+                    shell.namerefs.insert(assignment.name.clone(), target);
+                    continue;
+                }
+                if flags.contains('A') && !shell.assoc.contains_key(&assignment.name) {
+                    // declare -A map=...: mapa istnieje przed przypisaniem
+                    // (skalar trafi pod klucz "0", lista zastąpi mapę).
+                    if shell.arrays.get(&assignment.name).map(|a| !a.is_empty()).unwrap_or(false)
+                    {
+                        eprintln!(
+                            "zlom: {name}: {}: nie można zamienić tablicy indeksowanej na asocjacyjną",
+                            assignment.name
+                        );
+                        status = 1;
+                        continue;
+                    }
+                    shell.vars.remove(&assignment.name);
+                    shell.arrays.remove(&assignment.name);
+                    shell.namerefs.remove(&assignment.name);
+                    shell.assoc.insert(assignment.name.clone(), Default::default());
+                }
+                if flags.contains('a') && shell.assoc.contains_key(&assignment.name) {
+                    eprintln!(
+                        "zlom: {name}: {}: nie można zamienić tablicy asocjacyjnej na indeksowaną",
+                        assignment.name
+                    );
+                    status = 1;
+                    continue;
+                }
                 if flags.contains('i') {
                     if let ExpandedAssignValue::Scalar(value) = &assignment.value {
                         match crate::arith::eval(shell, value) {
@@ -2738,7 +3238,7 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                         }
                     }
                 }
-                if flags.contains('a') {
+                if flags.contains('a') && !flags.contains('A') {
                     if let ExpandedAssignValue::Scalar(value) = &assignment.value {
                         assignment.value =
                             ExpandedAssignValue::Array(vec![(None, value.clone())]);
@@ -2749,8 +3249,14 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                         if name == "export" || flags.contains('x') {
                             shell.exported.insert(assignment.name.clone());
                         }
+                        if plus_flags.contains('x') {
+                            shell.exported.remove(&assignment.name);
+                        }
                         if name == "readonly" || flags.contains('r') {
                             shell.readonly.insert(assignment.name.clone());
+                        }
+                        if plus_flags.contains('r') {
+                            shell.readonly.remove(&assignment.name);
                         }
                     }
                     Err(msg) => {
@@ -2765,19 +3271,103 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
                     status = 1;
                     continue;
                 }
-                if make_local {
-                    let already_local = shell
+                let already_local = make_local
+                    && shell
                         .frames
                         .iter()
                         .rev()
                         .find(|f| f.is_function)
                         .map(|f| f.locals.contains_key(&var_name))
                         .unwrap_or(false);
+                if make_local {
                     register_local(shell, &var_name);
+                }
+                if plus_flags.contains('n') {
+                    // declare +n ref: zdejmij atrybut namerefa.
+                    shell.namerefs.remove(&var_name);
+                    continue;
+                }
+                if plus_flags.contains('x') {
+                    shell.exported.remove(&var_name);
+                }
+                if plus_flags.contains('r') {
+                    shell.readonly.remove(&var_name);
+                }
+                if flags.contains('n') {
+                    // declare -n ref: pokaż istniejący nameref, inaczej
+                    // utwórz nameref bez celu (jak bash). local -n ref
+                    // tworzy świeży lokalny nameref bez celu.
+                    if make_local && !already_local {
+                        shell.vars.remove(&var_name);
+                        shell.arrays.remove(&var_name);
+                        shell.assoc.remove(&var_name);
+                        shell.namerefs.insert(var_name.clone(), String::new());
+                        continue;
+                    }
+                    match shell.namerefs.get(&var_name).cloned() {
+                        Some(target) if !target.is_empty() => {
+                            println!(
+                                "declare -n {var_name}={}",
+                                crate::expand::quote_single(&target)
+                            );
+                        }
+                        Some(_) => println!("declare -n {var_name}"),
+                        None => {
+                            shell.vars.remove(&var_name);
+                            shell.arrays.remove(&var_name);
+                            shell.assoc.remove(&var_name);
+                            shell.namerefs.insert(var_name.clone(), String::new());
+                        }
+                    }
+                    continue;
+                }
+                if flags.contains('A') {
+                    if make_local && !already_local {
+                        // local -A map: pusta lokalna mapa.
+                        shell.vars.remove(&var_name);
+                        shell.arrays.remove(&var_name);
+                        shell.namerefs.remove(&var_name);
+                        shell.assoc.insert(var_name.clone(), Default::default());
+                        continue;
+                    }
+                    if !shell.assoc.contains_key(&var_name) {
+                        if shell
+                            .arrays
+                            .get(&var_name)
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false)
+                        {
+                            eprintln!(
+                                "zlom: {name}: {var_name}: nie można zamienić tablicy indeksowanej na asocjacyjną"
+                            );
+                            status = 1;
+                            continue;
+                        }
+                        // Skalar przechodzi pod klucz "0".
+                        let mut map = crate::shell::Assoc::new();
+                        if let Some(value) = shell.vars.remove(&var_name) {
+                            map.insert("0".to_string(), value);
+                        }
+                        shell.arrays.remove(&var_name);
+                        shell.namerefs.remove(&var_name);
+                        shell.assoc.insert(var_name.clone(), map);
+                    }
+                    continue;
+                }
+                if flags.contains('a') && shell.assoc.contains_key(&var_name) {
+                    eprintln!(
+                        "zlom: {name}: {var_name}: nie można zamienić tablicy asocjacyjnej na indeksowaną"
+                    );
+                    status = 1;
+                    continue;
+                }
+                if make_local {
                     if !already_local {
                         // `local x` bez wartości: x jest lokalnie nieustawione.
                         shell.vars.remove(&var_name);
                         shell.arrays.remove(&var_name);
+                        shell.assoc.remove(&var_name);
+                        shell.namerefs.remove(&var_name);
                         if flags.contains('a') {
                             shell.arrays.insert(var_name.clone(), Default::default());
                         }
@@ -2805,6 +3395,8 @@ fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
 
 /// Zapisuje bieżącą wartość zmiennej w ramce funkcji (raz), żeby
 /// przywrócić ją po wyjściu z funkcji — zakres dynamiczny jak w bashu.
+/// SavedVar obejmuje też assoc i nameref, więc `local -A`/`local -n`
+/// przywracają poprzedni stan po wyjściu z funkcji.
 fn register_local(shell: &mut Shell, name: &str) {
     let saved = shell.save_var(name);
     if let Some(frame) = shell.frames.iter_mut().rev().find(|f| f.is_function) {
@@ -2812,7 +3404,12 @@ fn register_local(shell: &mut Shell, name: &str) {
     }
 }
 
-fn print_declarations(shell: &Shell, items: &[DeclArg], function_mode: bool) -> i32 {
+fn print_declarations(
+    shell: &Shell,
+    items: &[DeclArg],
+    function_mode: bool,
+    flags: &str,
+) -> i32 {
     if function_mode {
         for fname in shell.functions.keys() {
             println!("declare -f {fname}");
@@ -2828,7 +3425,26 @@ fn print_declarations(shell: &Shell, items: &[DeclArg], function_mode: bool) -> 
         .collect();
     let mut status = 0;
     let print_one = |shell: &Shell, name: &str| -> bool {
-        if let Some(array) = shell.arrays.get(name) {
+        if let Some(target) = shell.namerefs.get(name) {
+            if target.is_empty() {
+                println!("declare -n {name}");
+            } else {
+                println!(
+                    "declare -n {name}={}",
+                    crate::expand::quote_single(target)
+                );
+            }
+            true
+        } else if let Some(map) = shell.assoc.get(name) {
+            let elems: Vec<String> = map
+                .iter()
+                .map(|(key, value)| {
+                    format!("[{key}]={}", crate::expand::quote_single(value))
+                })
+                .collect();
+            println!("declare -A {name}=({})", elems.join(" "));
+            true
+        } else if let Some(array) = shell.arrays.get(name) {
             let elems: Vec<String> = array
                 .iter()
                 .map(|(idx, value)| format!("[{idx}]={}", crate::expand::quote_single(value)))
@@ -2847,7 +3463,19 @@ fn print_declarations(shell: &Shell, items: &[DeclArg], function_mode: bool) -> 
         }
     };
     if names.is_empty() {
-        let mut all: Vec<&String> = shell.vars.keys().chain(shell.arrays.keys()).collect();
+        let mut all: Vec<&String> = if flags.contains('A') {
+            shell.assoc.keys().collect()
+        } else if flags.contains('n') {
+            shell.namerefs.keys().collect()
+        } else {
+            shell
+                .vars
+                .keys()
+                .chain(shell.arrays.keys())
+                .chain(shell.assoc.keys())
+                .chain(shell.namerefs.keys())
+                .collect()
+        };
         all.sort();
         all.dedup();
         for name in all {
@@ -3145,7 +3773,99 @@ fn run_compound(shell: &mut Shell, node: &CommandNode) -> i32 {
             shell.last_status = status;
             status
         }
+        CommandKind::Coproc { name, body } => run_coproc(shell, name, body),
     }
+}
+
+/// `coproc [NAZWA] komenda` / `coproc [NAZWA] { ...; }`: proces
+/// potomny z potokami na stdin/stdout. Ustawia tablicę NAZWA
+/// ([0]=fd do czytania, [1]=fd do pisania) i NAZWA_PID, więc działa
+/// `echo hi >&${COPROC[1]}` i `read x <&${COPROC[0]}` (też
+/// `read -u ${COPROC[0]} x`). Coproc jest też zadaniem (jobs/wait/kill
+/// %id). Zakres: jeden coproc o danej nazwie (nowy zamyka fd starego),
+/// fd zamykają się przy redefinicji i po podpowłoce, która go
+/// utworzyła; `exec {fd}>&-` nie jest obsługiwane — kończ coproca
+/// przez zamknięcie wejścia (EOF) albo `kill $COPROC_PID`.
+fn run_coproc(shell: &mut Shell, name: &str, body: &CommandNode) -> i32 {
+    flush_stdio();
+    let (child_read, parent_write) = match sys_pipe() {
+        Some(pair) => pair,
+        None => {
+            eprintln!("zlom: coproc: nie udało się utworzyć potoku");
+            shell.last_status = 1;
+            return 1;
+        }
+    };
+    let (parent_read, child_write) = match sys_pipe() {
+        Some(pair) => pair,
+        None => {
+            sys_close(child_read);
+            sys_close(parent_write);
+            eprintln!("zlom: coproc: nie udało się utworzyć potoku");
+            shell.last_status = 1;
+            return 1;
+        }
+    };
+    #[cfg(unix)]
+    {
+        let pid = unsafe { ffi::fork() };
+        if pid == 0 {
+            sys::reset_child_signals();
+            shell.job_control = false;
+            shell.pipeline_pgid = 0;
+            shell.pipeline_depth = 0;
+            shell.pipeline_background = false;
+            shell.should_exit = None;
+            shell.flow = Flow::None;
+            // Zamknij fd innych coproców i podstawień procesów, żeby
+            // nie trzymały potoków otwartych (EOF).
+            for (_, (_, read_fd, write_fd)) in std::mem::take(&mut shell.coprocs) {
+                sys_close(read_fd);
+                sys_close(write_fd);
+            }
+            for fd in std::mem::take(&mut shell.procsub_fds) {
+                sys_close(fd);
+            }
+            sys_dup2(child_read, 0);
+            sys_dup2(child_write, 1);
+            sys_close(child_read);
+            sys_close(child_write);
+            sys_close(parent_read);
+            sys_close(parent_write);
+            let status = run_command_node(shell, body);
+            flush_stdio();
+            unsafe { ffi::_exit(status) }
+        } else if pid > 0 {
+            sys_close(child_read);
+            sys_close(child_write);
+            if let Some((_, old_read, old_write)) = shell.coprocs.remove(name) {
+                sys_close(old_read);
+                sys_close(old_write);
+            }
+            shell
+                .coprocs
+                .insert(name.to_string(), (pid as u32, parent_read, parent_write));
+            shell.set_array(
+                name,
+                vec![parent_read.to_string(), parent_write.to_string()],
+            );
+            shell.set_var(&format!("{name}_PID"), &pid.to_string(), false);
+            shell.add_job(
+                vec![pid as u32],
+                sys::getpgrp(),
+                format!("coproc {name} {}", body.describe()),
+            );
+            shell.last_status = 0;
+            return 0;
+        }
+    }
+    sys_close(child_read);
+    sys_close(parent_write);
+    sys_close(parent_read);
+    sys_close(child_write);
+    eprintln!("zlom: coproc: fork niedostępny");
+    shell.last_status = 1;
+    1
 }
 
 fn run_condition(shell: &mut Shell, cond: &CommandList) -> i32 {
@@ -3426,13 +4146,16 @@ impl<'a> CondEval<'a> {
             }
             "=~" => {
                 let regex = expand_word_single(self.shell, &right_word);
-                match regex_search(&regex, &left) {
-                    Ok(Some(matched)) => {
-                        self.shell
-                            .set_array("BASH_REMATCH", vec![matched]);
+                match crate::regex::regex_search(&regex, &left) {
+                    Ok(Some(groups)) => {
+                        // BASH_REMATCH[0]=całość, [1..]=grupy.
+                        self.shell.set_array("BASH_REMATCH", groups);
                         Ok(true)
                     }
-                    Ok(None) => Ok(false),
+                    Ok(None) => {
+                        self.shell.set_array("BASH_REMATCH", Vec::new());
+                        Ok(false)
+                    }
                     Err(msg) => Err(msg),
                 }
             }
@@ -3452,7 +4175,27 @@ fn is_set_operand(shell: &mut Shell, operand: &str) -> bool {
             let name = &operand[..open];
             let index_text = &operand[open + 1..operand.len() - 1];
             if index_text == "@" || index_text == "*" {
-                return shell.arrays.get(name).map(|a| !a.is_empty()).unwrap_or(false);
+                let resolved = shell.resolve_name(name);
+                if let Some(map) = shell.assoc.get(&resolved) {
+                    return !map.is_empty();
+                }
+                return shell
+                    .arrays
+                    .get(&resolved)
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+            }
+            if shell.is_assoc(name) {
+                let resolved = shell.resolve_name(name);
+                let key = match crate::lexer::lex_fragment(index_text) {
+                    Ok(word) => expand_word_single(shell, &word),
+                    Err(_) => index_text.to_string(),
+                };
+                return shell
+                    .assoc
+                    .get(&resolved)
+                    .map(|m| m.contains_key(&key))
+                    .unwrap_or(false);
             }
             if let Ok(index) = crate::arith::eval(shell, index_text) {
                 if let Some(resolved) = crate::arith::resolve_index(shell, name, index) {
@@ -3484,541 +4227,4 @@ fn is_binary_test_op(op: &str) -> bool {
         "==" | "=" | "!=" | "=~" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt"
             | "-ot" | "-ef"
     )
-}
-
-// ---------------------------------------------------------------------------
-// Prosty silnik wyrażeń regularnych ERE dla [[ =~ ]] (NFA Thompsona,
-// bez grup przechwytujących — BASH_REMATCH ma tylko całe dopasowanie)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-enum RegexPred {
-    Exact(char),
-    Any,
-    Class {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-        posix: Vec<String>,
-    },
-}
-
-#[derive(Clone)]
-enum RegexState {
-    Char(RegexPred, usize),
-    Split(usize, usize),
-    Jump(usize),
-    AssertStart(usize),
-    AssertEnd(usize),
-    Match,
-}
-
-struct RegexCompiler {
-    states: Vec<RegexState>,
-}
-
-impl RegexCompiler {
-    fn emit(&mut self, state: RegexState) -> usize {
-        self.states.push(state);
-        self.states.len() - 1
-    }
-
-    fn patch(&mut self, outs: &[usize], target: usize) {
-        for &out in outs {
-            match &mut self.states[out] {
-                RegexState::Char(_, next)
-                | RegexState::Jump(next)
-                | RegexState::AssertStart(next)
-                | RegexState::AssertEnd(next) => *next = target,
-                RegexState::Split(_, second) => *second = target,
-                RegexState::Match => {}
-            }
-        }
-    }
-}
-
-/// Fragment NFA: stan początkowy i wiszące wyjścia do podpięcia.
-struct Frag {
-    start: usize,
-    outs: Vec<usize>,
-}
-
-fn regex_search(pattern: &str, text: &str) -> Result<Option<String>, String> {
-    let mut parser = RegexParser {
-        chars: pattern.chars().collect(),
-        pos: 0,
-    };
-    let ast = parser.parse_alt()?;
-    if parser.pos != parser.chars.len() {
-        return Err(format!("złe wyrażenie regularne: {pattern}"));
-    }
-    let mut compiler = RegexCompiler { states: Vec::new() };
-    let frag = compile_regex(&mut compiler, &ast);
-    let match_state = compiler.emit(RegexState::Match);
-    compiler.patch(&frag.outs, match_state);
-    let states = compiler.states;
-
-    let text_chars: Vec<char> = text.chars().collect();
-    // Najwcześniejszy start, najdłuższe dopasowanie z tego startu.
-    for start in 0..=text_chars.len() {
-        let mut current = regex_closure(&states, vec![frag.start], &text_chars, start);
-        let mut best: Option<usize> = None;
-        let mut pos = start;
-        loop {
-            if current
-                .iter()
-                .any(|&s| matches!(states[s], RegexState::Match))
-            {
-                best = Some(pos);
-            }
-            if pos >= text_chars.len() {
-                break;
-            }
-            let c = text_chars[pos];
-            let mut next = Vec::new();
-            for &state in &current {
-                if let RegexState::Char(pred, target) = &states[state] {
-                    if regex_pred_match(pred, c) {
-                        next.push(*target);
-                    }
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            pos += 1;
-            current = regex_closure(&states, next, &text_chars, pos);
-        }
-        if let Some(end) = best {
-            return Ok(Some(text_chars[start..end].iter().collect()));
-        }
-    }
-    Ok(None)
-}
-
-fn regex_closure(
-    states: &[RegexState],
-    seeds: Vec<usize>,
-    text: &[char],
-    pos: usize,
-) -> Vec<usize> {
-    let mut result = Vec::new();
-    let mut stack = seeds;
-    while let Some(state) = stack.pop() {
-        if result.contains(&state) {
-            continue;
-        }
-        match &states[state] {
-            RegexState::Split(a, b) => {
-                stack.push(*a);
-                stack.push(*b);
-            }
-            RegexState::Jump(target) => stack.push(*target),
-            RegexState::AssertStart(target) => {
-                if pos == 0 {
-                    stack.push(*target);
-                }
-            }
-            RegexState::AssertEnd(target) => {
-                if pos == text.len() {
-                    stack.push(*target);
-                }
-            }
-            _ => result.push(state),
-        }
-    }
-    result
-}
-
-fn regex_pred_match(pred: &RegexPred, c: char) -> bool {
-    match pred {
-        RegexPred::Exact(expected) => c == *expected,
-        RegexPred::Any => true,
-        RegexPred::Class {
-            negated,
-            ranges,
-            posix,
-        } => {
-            let inside = ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi)
-                || posix.iter().any(|name| match name.as_str() {
-                    "alpha" => c.is_ascii_alphabetic(),
-                    "digit" => c.is_ascii_digit(),
-                    "alnum" => c.is_ascii_alphanumeric(),
-                    "upper" => c.is_ascii_uppercase(),
-                    "lower" => c.is_ascii_lowercase(),
-                    "space" => c.is_whitespace(),
-                    "blank" => c == ' ' || c == '\t',
-                    "punct" => c.is_ascii_punctuation(),
-                    "xdigit" => c.is_ascii_hexdigit(),
-                    _ => false,
-                });
-            inside != *negated
-        }
-    }
-}
-
-#[derive(Clone)]
-enum RegexAst {
-    Empty,
-    Pred(RegexPred),
-    AssertStart,
-    AssertEnd,
-    Concat(Vec<RegexAst>),
-    Alt(Vec<RegexAst>),
-    Repeat {
-        inner: Box<RegexAst>,
-        min: usize,
-        max: Option<usize>,
-    },
-}
-
-fn compile_regex(compiler: &mut RegexCompiler, ast: &RegexAst) -> Frag {
-    match ast {
-        RegexAst::Empty => {
-            let state = compiler.emit(RegexState::Jump(usize::MAX));
-            Frag {
-                start: state,
-                outs: vec![state],
-            }
-        }
-        RegexAst::Pred(pred) => {
-            let state = compiler.emit(RegexState::Char(pred.clone(), usize::MAX));
-            Frag {
-                start: state,
-                outs: vec![state],
-            }
-        }
-        RegexAst::AssertStart => {
-            let state = compiler.emit(RegexState::AssertStart(usize::MAX));
-            Frag {
-                start: state,
-                outs: vec![state],
-            }
-        }
-        RegexAst::AssertEnd => {
-            let state = compiler.emit(RegexState::AssertEnd(usize::MAX));
-            Frag {
-                start: state,
-                outs: vec![state],
-            }
-        }
-        RegexAst::Concat(items) => {
-            let mut result: Option<Frag> = None;
-            for item in items {
-                let frag = compile_regex(compiler, item);
-                result = Some(match result {
-                    None => frag,
-                    Some(prev) => {
-                        compiler.patch(&prev.outs, frag.start);
-                        Frag {
-                            start: prev.start,
-                            outs: frag.outs,
-                        }
-                    }
-                });
-            }
-            result.unwrap_or_else(|| compile_regex(compiler, &RegexAst::Empty))
-        }
-        RegexAst::Alt(alternatives) => {
-            let mut frags: Vec<Frag> = alternatives
-                .iter()
-                .map(|alt| compile_regex(compiler, alt))
-                .collect();
-            if frags.is_empty() {
-                return compile_regex(compiler, &RegexAst::Empty);
-            }
-            let mut result = frags.remove(0);
-            for frag in frags {
-                let split = compiler.emit(RegexState::Split(result.start, frag.start));
-                let mut outs = result.outs;
-                outs.extend(frag.outs);
-                result = Frag {
-                    start: split,
-                    outs,
-                };
-            }
-            result
-        }
-        RegexAst::Repeat { inner, min, max } => {
-            // Rozwiń: min kopii obowiązkowych, potem opcjonalne/gwiazdka.
-            let mut parts: Vec<RegexAst> = Vec::new();
-            for _ in 0..*min {
-                parts.push((**inner).clone());
-            }
-            match max {
-                None => {
-                    if *min == 0 {
-                        // Gwiazdka wprost, bez obowiązkowej kopii.
-                        let frag = compile_regex(compiler, inner);
-                        let split =
-                            compiler.emit(RegexState::Split(frag.start, usize::MAX));
-                        compiler.patch(&frag.outs, split);
-                        return Frag {
-                            start: split,
-                            outs: vec![split],
-                        };
-                    }
-                    parts.push(RegexAst::Repeat {
-                        inner: inner.clone(),
-                        min: 0,
-                        max: None,
-                    });
-                }
-                Some(max) => {
-                    for _ in *min..*max {
-                        parts.push(RegexAst::Alt(vec![
-                            (**inner).clone(),
-                            RegexAst::Empty,
-                        ]));
-                    }
-                }
-            }
-            compile_regex(compiler, &RegexAst::Concat(parts))
-        }
-    }
-}
-
-struct RegexParser {
-    chars: Vec<char>,
-    pos: usize,
-}
-
-impl RegexParser {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn parse_alt(&mut self) -> Result<RegexAst, String> {
-        let mut alternatives = vec![self.parse_concat()?];
-        while self.peek() == Some('|') {
-            self.pos += 1;
-            alternatives.push(self.parse_concat()?);
-        }
-        if alternatives.len() == 1 {
-            Ok(alternatives.pop().unwrap())
-        } else {
-            Ok(RegexAst::Alt(alternatives))
-        }
-    }
-
-    fn parse_concat(&mut self) -> Result<RegexAst, String> {
-        let mut items = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
-                break;
-            }
-            items.push(self.parse_repeat()?);
-        }
-        Ok(RegexAst::Concat(items))
-    }
-
-    fn parse_repeat(&mut self) -> Result<RegexAst, String> {
-        let mut atom = self.parse_atom()?;
-        loop {
-            match self.peek() {
-                Some('*') => {
-                    self.pos += 1;
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        max: None,
-                    };
-                }
-                Some('+') => {
-                    self.pos += 1;
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 1,
-                        max: None,
-                    };
-                }
-                Some('?') => {
-                    self.pos += 1;
-                    atom = RegexAst::Repeat {
-                        inner: Box::new(atom),
-                        min: 0,
-                        max: Some(1),
-                    };
-                }
-                Some('{') => {
-                    // {m} {m,} {m,n} — jak nie pasuje, { jest literalne.
-                    let save = self.pos;
-                    match self.parse_brace_repeat() {
-                        Some((min, max)) => {
-                            atom = RegexAst::Repeat {
-                                inner: Box::new(atom),
-                                min,
-                                max,
-                            };
-                        }
-                        None => {
-                            self.pos = save;
-                            break;
-                        }
-                    }
-                }
-                _ => break,
-            }
-            // Leniwy kwantyfikator *? +? — traktujemy jak zachłanny.
-            if self.peek() == Some('?') {
-                self.pos += 1;
-            }
-        }
-        Ok(atom)
-    }
-
-    fn parse_brace_repeat(&mut self) -> Option<(usize, Option<usize>)> {
-        // self.chars[self.pos] == '{'
-        let mut j = self.pos + 1;
-        let mut min_text = String::new();
-        while j < self.chars.len() && self.chars[j].is_ascii_digit() {
-            min_text.push(self.chars[j]);
-            j += 1;
-        }
-        if min_text.is_empty() {
-            return None;
-        }
-        let min: usize = min_text.parse().ok()?;
-        if j < self.chars.len() && self.chars[j] == '}' {
-            self.pos = j + 1;
-            return Some((min, Some(min)));
-        }
-        if j < self.chars.len() && self.chars[j] == ',' {
-            j += 1;
-            let mut max_text = String::new();
-            while j < self.chars.len() && self.chars[j].is_ascii_digit() {
-                max_text.push(self.chars[j]);
-                j += 1;
-            }
-            if j < self.chars.len() && self.chars[j] == '}' {
-                self.pos = j + 1;
-                if max_text.is_empty() {
-                    return Some((min, None));
-                }
-                let max: usize = max_text.parse().ok()?;
-                return Some((min, Some(max.min(min + 1000))));
-            }
-        }
-        None
-    }
-
-    fn parse_atom(&mut self) -> Result<RegexAst, String> {
-        let c = self.peek().ok_or("koniec wyrażenia regularnego")?;
-        self.pos += 1;
-        Ok(match c {
-            '.' => RegexAst::Pred(RegexPred::Any),
-            '^' => RegexAst::AssertStart,
-            '$' => RegexAst::AssertEnd,
-            '(' => {
-                let inner = self.parse_alt()?;
-                if self.peek() == Some(')') {
-                    self.pos += 1;
-                    inner
-                } else {
-                    return Err("brak ) w wyrażeniu regularnym".to_string());
-                }
-            }
-            '[' => RegexAst::Pred(self.parse_class()?),
-            '\\' => {
-                let escaped = self.peek().ok_or("ukośnik na końcu regexa")?;
-                self.pos += 1;
-                match escaped {
-                    'd' => RegexAst::Pred(RegexPred::Class {
-                        negated: false,
-                        ranges: vec![],
-                        posix: vec!["digit".to_string()],
-                    }),
-                    's' => RegexAst::Pred(RegexPred::Class {
-                        negated: false,
-                        ranges: vec![],
-                        posix: vec!["space".to_string()],
-                    }),
-                    'w' => RegexAst::Pred(RegexPred::Class {
-                        negated: false,
-                        ranges: vec![('_', '_')],
-                        posix: vec!["alnum".to_string()],
-                    }),
-                    'D' => RegexAst::Pred(RegexPred::Class {
-                        negated: true,
-                        ranges: vec![],
-                        posix: vec!["digit".to_string()],
-                    }),
-                    'S' => RegexAst::Pred(RegexPred::Class {
-                        negated: true,
-                        ranges: vec![],
-                        posix: vec!["space".to_string()],
-                    }),
-                    'W' => RegexAst::Pred(RegexPred::Class {
-                        negated: true,
-                        ranges: vec![('_', '_')],
-                        posix: vec!["alnum".to_string()],
-                    }),
-                    other => RegexAst::Pred(RegexPred::Exact(other)),
-                }
-            }
-            other => RegexAst::Pred(RegexPred::Exact(other)),
-        })
-    }
-
-    fn parse_class(&mut self) -> Result<RegexPred, String> {
-        // Po '['.
-        let mut negated = false;
-        if self.peek() == Some('^') {
-            negated = true;
-            self.pos += 1;
-        }
-        let mut ranges = Vec::new();
-        let mut posix = Vec::new();
-        let mut first = true;
-        loop {
-            let c = self.peek().ok_or("brak ] w klasie regexa")?;
-            if c == ']' && !first {
-                self.pos += 1;
-                break;
-            }
-            first = false;
-            // Klasa POSIX [:alpha:]
-            if c == '[' && self.chars.get(self.pos + 1) == Some(&':') {
-                let mut j = self.pos + 2;
-                let mut name = String::new();
-                while j + 1 < self.chars.len()
-                    && !(self.chars[j] == ':' && self.chars[j + 1] == ']')
-                {
-                    name.push(self.chars[j]);
-                    j += 1;
-                }
-                if j + 1 < self.chars.len() {
-                    posix.push(name);
-                    self.pos = j + 2;
-                    continue;
-                }
-            }
-            self.pos += 1;
-            let lo = if c == '\\' {
-                let escaped = self.peek().ok_or("ukośnik w klasie regexa")?;
-                self.pos += 1;
-                escaped
-            } else {
-                c
-            };
-            if self.peek() == Some('-')
-                && self.chars.get(self.pos + 1).map(|c| *c != ']').unwrap_or(false)
-            {
-                self.pos += 1;
-                let mut hi = self.chars[self.pos];
-                self.pos += 1;
-                if hi == '\\' {
-                    hi = self.peek().ok_or("ukośnik w klasie regexa")?;
-                    self.pos += 1;
-                }
-                ranges.push((lo, hi));
-            } else {
-                ranges.push((lo, lo));
-            }
-        }
-        Ok(RegexPred::Class {
-            negated,
-            ranges,
-            posix,
-        })
-    }
 }

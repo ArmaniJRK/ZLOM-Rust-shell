@@ -62,11 +62,19 @@ impl Job {
 /// Tablica powłoki: rzadka mapa indeks -> wartość (`arr[5]=x` bez 0..4).
 pub type Array = BTreeMap<usize, String>;
 
+/// Tablica asocjacyjna (`declare -A`): klucz tekstowy -> wartość.
+/// BTreeMap = deterministyczna kolejność kluczy przy `${map[@]}` /
+/// `${!map[@]}` (bash kolejności nie gwarantuje).
+pub type Assoc = BTreeMap<String, String>;
+
 /// Zapisany stan zmiennej, do przywrócenia po `local`/przypisaniu tymczasowym.
 #[derive(Clone, Default)]
 pub struct SavedVar {
     pub scalar: Option<String>,
     pub array: Option<Array>,
+    pub assoc: Option<Assoc>,
+    /// Cel namerefa (`declare -n ref=cel`), jeśli zmienna nim jest.
+    pub nameref: Option<String>,
     pub exported: bool,
     pub readonly: bool,
 }
@@ -95,6 +103,14 @@ pub enum Flow {
 pub struct Shell {
     pub vars: BTreeMap<String, String>,
     pub arrays: BTreeMap<String, Array>,
+    /// Tablice asocjacyjne `declare -A nazwa`.
+    pub assoc: BTreeMap<String, Assoc>,
+    /// Namerefy `declare -n ref=cel` (cel: nazwa albo nazwa[indeks/klucz]).
+    pub namerefs: BTreeMap<String, String>,
+    /// Aktywne coproce: nazwa -> (pid, fd do czytania, fd do pisania).
+    /// Fd są otwarte w procesie powłoki; `${NAZWA[0]}`/`${NAZWA[1]}`
+    /// to te same numery w tablicy NAZWA, a `NAZWA_PID` to pid.
+    pub coprocs: BTreeMap<String, (u32, i32, i32)>,
     pub exported: BTreeSet<String>,
     pub readonly: BTreeSet<String>,
     pub aliases: BTreeMap<String, String>,
@@ -142,6 +158,8 @@ pub struct Shell {
     pub pipeline_pgid: i32,
     pub pipeline_depth: usize,
     pub pipeline_background: bool,
+    /// Głębokość dynamicznego rozwijania aliasu (ochrona przed cyklem).
+    pub alias_depth: usize,
     next_job_id: usize,
 }
 
@@ -150,6 +168,9 @@ impl Shell {
         let mut shell = Shell {
             vars: BTreeMap::new(),
             arrays: BTreeMap::new(),
+            assoc: BTreeMap::new(),
+            namerefs: BTreeMap::new(),
+            coprocs: BTreeMap::new(),
             exported: BTreeSet::new(),
             readonly: BTreeSet::new(),
             aliases: BTreeMap::new(),
@@ -184,6 +205,7 @@ impl Shell {
             pipeline_pgid: 0,
             pipeline_depth: 0,
             pipeline_background: false,
+            alias_depth: 0,
             next_job_id: 1,
         };
         // Środowisko procesu staje się wyeksportowanymi zmiennymi powłoki.
@@ -199,8 +221,84 @@ impl Shell {
         shell
     }
 
-    /// Wartość skalarna: dla tablicy jest to element [0], jak w bashu.
+    /// Rozwiązuje łańcuch namerefów: `ref` -> cel (sama nazwa, bez
+    /// indeksu). Cykl (`a->b->a`) zwraca ostatnią nazwę przed powtórką,
+    /// żeby odczyt/zapis nie zapętliły się; bash zgłasza wtedy błąd
+    /// przy użyciu, my dajemy pustą wartość / zapis w to miejsce.
+    pub fn resolve_name(&self, name: &str) -> String {
+        let mut current = name.to_string();
+        let mut seen: Vec<String> = vec![current.clone()];
+        while let Some(target) = self.namerefs.get(&current) {
+            let (target_name, _) = parse_nameref_target(target);
+            if seen.contains(&target_name) {
+                break;
+            }
+            seen.push(target_name.clone());
+            current = target_name;
+        }
+        current
+    }
+
+    /// Czy łańcuch namerefów od `name` zapętla się (a->b->a).
+    pub fn nameref_cycle(&self, name: &str) -> bool {
+        let mut seen: Vec<String> = Vec::new();
+        let mut current = name.to_string();
+        while let Some(target) = self.namerefs.get(&current) {
+            if seen.contains(&current) {
+                return true;
+            }
+            seen.push(current.clone());
+            current = parse_nameref_target(target).0;
+        }
+        false
+    }
+
+    /// Czy nazwa (po rozwiązaniu namerefa) jest tablicą asocjacyjną.
+    pub fn is_assoc(&self, name: &str) -> bool {
+        self.assoc.contains_key(&self.resolve_name(name))
+    }
+
+    /// Wartość skalarna: dla tablicy jest to element [0], jak w bashu;
+    /// dla tablicy asocjacyjnej element o kluczu "0"; nameref czyta cel
+    /// (też cel z indeksem, np. `declare -n ref=arr[1]`).
     pub fn get_var(&self, name: &str) -> Option<&str> {
+        if self.nameref_cycle(name) {
+            return None;
+        }
+        if let Some(target) = self.namerefs.get(name) {
+            if target.is_empty() {
+                return None;
+            }
+            let (target_name, subscript) = parse_nameref_target(target);
+            if target_name == name {
+                return None;
+            }
+            if let Some(subscript) = subscript {
+                // Cel z indeksem: wartość trzymamy w osobnym miejscu,
+                // więc zwracamy referencję do elementu celu.
+                let resolved = self.resolve_name(&target_name);
+                if let Some(map) = self.assoc.get(&resolved) {
+                    return map.get(&subscript).map(|s| s.as_str());
+                }
+                if let Ok(index) = subscript.parse::<usize>() {
+                    if let Some(array) = self.arrays.get(&resolved) {
+                        return array.get(&index).map(|s| s.as_str());
+                    }
+                    if index == 0 {
+                        return self.vars.get(&resolved).map(|s| s.as_str());
+                    }
+                }
+                return None;
+            }
+            let resolved = self.resolve_name(name);
+            if resolved == name {
+                return None;
+            }
+            return self.get_var(&resolved);
+        }
+        if let Some(map) = self.assoc.get(name) {
+            return map.get("0").map(|s| s.as_str());
+        }
         if let Some(array) = self.arrays.get(name) {
             return array.get(&0).map(|s| s.as_str());
         }
@@ -208,13 +306,63 @@ impl Shell {
     }
 
     pub fn is_set(&self, name: &str) -> bool {
-        self.arrays.contains_key(name) || self.vars.contains_key(name)
+        if self.nameref_cycle(name) {
+            return false;
+        }
+        if self.namerefs.contains_key(name) {
+            // Nameref jest ustawiony, gdy cel istnieje (jak `[[ -v ref ]]`
+            // w bashu dla nieustawionego celu daje fałsz).
+            let resolved = self.resolve_name(name);
+            if resolved == name {
+                return false;
+            }
+            return self.is_set(&resolved);
+        }
+        self.assoc.contains_key(name)
+            || self.arrays.contains_key(name)
+            || self.vars.contains_key(name)
     }
 
     /// Ustawia zmienną skalarną. Jeśli istnieje tablica o tej nazwie,
-    /// ustawia jej element [0] (reszta tablicy zostaje), jak w bashu.
+    /// ustawia jej element [0] (reszta tablicy zostaje), jak w bashu;
+    /// dla tablicy asocjacyjnej klucz "0". Zapis przez nameref trafia
+    /// do celu.
     pub fn set_var(&mut self, name: &str, value: &str, export: bool) {
-        if let Some(array) = self.arrays.get_mut(name) {
+        if self.nameref_cycle(name) {
+            return;
+        }
+        if let Some(target) = self.namerefs.get(name).cloned() {
+            if target.is_empty() {
+                return;
+            }
+            let (target_name, subscript) = parse_nameref_target(&target);
+            if target_name == name {
+                return;
+            }
+            match subscript {
+                Some(subscript) => {
+                    let resolved = self.resolve_name(&target_name);
+                    if self.assoc.contains_key(&resolved) {
+                        self.set_assoc_elem(&resolved, &subscript, value);
+                    } else if let Ok(index) = subscript.parse::<usize>() {
+                        self.set_array_elem(&resolved, index, value);
+                    }
+                }
+                None => {
+                    let resolved = self.resolve_name(name);
+                    if resolved != name {
+                        self.set_var(&resolved, value, export);
+                    }
+                }
+            }
+            if export {
+                self.exported.insert(name.to_string());
+            }
+            return;
+        }
+        if let Some(map) = self.assoc.get_mut(name) {
+            map.insert("0".to_string(), value.to_string());
+        } else if let Some(array) = self.arrays.get_mut(name) {
             array.insert(0, value.to_string());
         } else {
             self.vars.insert(name.to_string(), value.to_string());
@@ -225,12 +373,33 @@ impl Shell {
     }
 
     pub fn set_array(&mut self, name: &str, values: Vec<String>) {
+        if self.nameref_cycle(name) {
+            return;
+        }
+        if self.namerefs.contains_key(name) {
+            let resolved = self.resolve_name(name);
+            if resolved != name {
+                self.set_array(&resolved, values);
+                return;
+            }
+        }
         self.vars.remove(name);
+        self.assoc.remove(name);
         let array: Array = values.into_iter().enumerate().collect();
         self.arrays.insert(name.to_string(), array);
     }
 
     pub fn set_array_elem(&mut self, name: &str, index: usize, value: &str) {
+        if self.nameref_cycle(name) {
+            return;
+        }
+        if self.namerefs.contains_key(name) {
+            let resolved = self.resolve_name(name);
+            if resolved != name {
+                self.set_array_elem(&resolved, index, value);
+                return;
+            }
+        }
         // Skalar zamienia się w tablicę z elementem [0], jak w bashu.
         if !self.arrays.contains_key(name) {
             let mut array = Array::new();
@@ -244,9 +413,26 @@ impl Shell {
         }
     }
 
+    /// Element tablicy asocjacyjnej; tworzy mapę, gdy jeszcze jej nie ma
+    /// (wołający zwykle robi wcześniej `declare -A`).
+    pub fn set_assoc_elem(&mut self, name: &str, key: &str, value: &str) {
+        let resolved = self.resolve_name(name);
+        self.vars.remove(&resolved);
+        self.arrays.remove(&resolved);
+        self.assoc
+            .entry(resolved)
+            .or_default()
+            .insert(key.to_string(), value.to_string());
+    }
+
+    /// Usuwa zmienną we wszystkich postaciach (skalar/tablica/assoc/
+    /// nameref). Uwaga: builtin `unset ref` bez `-n` usuwa CEL namerefa
+    /// (obsługuje to cmd_unset), a `unset -n ref` sam nameref.
     pub fn unset_var(&mut self, name: &str) {
         self.vars.remove(name);
         self.arrays.remove(name);
+        self.assoc.remove(name);
+        self.namerefs.remove(name);
         self.exported.remove(name);
         self.readonly.remove(name);
     }
@@ -255,6 +441,8 @@ impl Shell {
         SavedVar {
             scalar: self.vars.get(name).cloned(),
             array: self.arrays.get(name).cloned(),
+            assoc: self.assoc.get(name).cloned(),
+            nameref: self.namerefs.get(name).cloned(),
             exported: self.exported.contains(name),
             readonly: self.readonly.contains(name),
         }
@@ -277,6 +465,22 @@ impl Shell {
                 self.arrays.remove(name);
             }
         }
+        match saved.assoc {
+            Some(map) => {
+                self.assoc.insert(name.to_string(), map);
+            }
+            None => {
+                self.assoc.remove(name);
+            }
+        }
+        match saved.nameref {
+            Some(target) => {
+                self.namerefs.insert(name.to_string(), target);
+            }
+            None => {
+                self.namerefs.remove(name);
+            }
+        }
         if saved.exported {
             self.exported.insert(name.to_string());
         } else {
@@ -289,12 +493,13 @@ impl Shell {
         }
     }
 
-    /// Środowisko dla procesu potomnego: tylko wyeksportowane zmienne skalarne
-    /// (tablic nie da się wyeksportować, jak w bashu).
+    /// Środowisko dla procesu potomnego: tylko wyeksportowane zmienne
+    /// skalarne (tablic nie da się wyeksportować, jak w bashu; nameref
+    /// eksportuje wartość celu pod nazwą namerefa).
     pub fn child_env(&self) -> Vec<(String, String)> {
         self.exported
             .iter()
-            .filter_map(|name| self.vars.get(name).map(|v| (name.clone(), v.clone())))
+            .filter_map(|name| self.get_var(name).map(|v| (name.clone(), v.to_string())))
             .collect()
     }
 
@@ -362,6 +567,7 @@ impl Shell {
     /// Zwraca powiadomienia o nowych stanach Stopped/Done (każde raz);
     /// zadania Done usuwa po powiadomieniu.
     pub fn poll_jobs(&mut self) -> Vec<String> {
+        let lang = crate::i18n::language_from(self.get_var("ZLOM_LANG"), self.get_var("LANG"));
         let mut notes = Vec::new();
         for job in self.jobs.iter_mut() {
             if matches!(job.state, JobState::Done(_)) {
@@ -416,14 +622,11 @@ impl Shell {
             if !job.notified {
                 match job.state {
                     JobState::Done(code) => {
-                        notes.push(format!("[{}] Done ({}) {}", job.id, code, job.command));
+                        notes.push(crate::i18n::trf_lang(lang, "job_done", &[&job.id.to_string(), &code.to_string(), &job.command]));
                         job.notified = true;
                     }
                     JobState::Stopped(sig) => {
-                        notes.push(format!(
-                            "[{}] Stopped (sygnał {}) {}",
-                            job.id, sig, job.command
-                        ));
+                        notes.push(crate::i18n::trf_lang(lang, "job_stopped", &[&job.id.to_string(), &sig.to_string(), &job.command]));
                         job.notified = true;
                     }
                     JobState::Running => {}
@@ -446,6 +649,9 @@ impl Shell {
         Snapshot {
             vars: self.vars.clone(),
             arrays: self.arrays.clone(),
+            assoc: self.assoc.clone(),
+            namerefs: self.namerefs.clone(),
+            coprocs: self.coprocs.clone(),
             exported: self.exported.clone(),
             readonly: self.readonly.clone(),
             aliases: self.aliases.clone(),
@@ -477,8 +683,23 @@ impl Shell {
     }
 
     pub fn restore(&mut self, snap: Snapshot) {
+        // Coproce utworzone w podpowłoce (migawka ich nie zna) zamykamy:
+        // ich fd nie mają prawa przeżyć powrotu do rodzica. Coproce
+        // istniejące przed migawką zostają otwarte.
+        for (name, (pid, read_fd, write_fd)) in std::mem::take(&mut self.coprocs) {
+            match snap.coprocs.get(&name) {
+                Some(&(snap_pid, _, _)) if snap_pid == pid => {}
+                _ => {
+                    close_fd(read_fd);
+                    close_fd(write_fd);
+                }
+            }
+        }
+        self.coprocs = snap.coprocs;
         self.vars = snap.vars;
         self.arrays = snap.arrays;
+        self.assoc = snap.assoc;
+        self.namerefs = snap.namerefs;
         self.exported = snap.exported;
         self.readonly = snap.readonly;
         self.aliases = snap.aliases;
@@ -506,6 +727,9 @@ impl Shell {
 pub struct Snapshot {
     vars: BTreeMap<String, String>,
     arrays: BTreeMap<String, Array>,
+    assoc: BTreeMap<String, Assoc>,
+    namerefs: BTreeMap<String, String>,
+    coprocs: BTreeMap<String, (u32, i32, i32)>,
     exported: BTreeSet<String>,
     readonly: BTreeSet<String>,
     aliases: BTreeMap<String, String>,
@@ -524,4 +748,30 @@ pub struct Snapshot {
     pipefail: bool,
     trap_exit: Option<String>,
     trap_int: Option<String>,
+}
+
+/// Cel namerefa: `nazwa` albo `nazwa[indeks/klucz]`.
+pub fn parse_nameref_target(target: &str) -> (String, Option<String>) {
+    if let Some(open) = target.find('[') {
+        if target.ends_with(']') {
+            return (
+                target[..open].to_string(),
+                Some(target[open + 1..target.len() - 1].to_string()),
+            );
+        }
+    }
+    (target.to_string(), None)
+}
+
+/// close(2) przez własne FFI (zamykanie fd coproca po podpowłoce).
+fn close_fd(fd: i32) {
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        close(fd);
+    }
+    #[cfg(not(unix))]
+    let _ = fd;
 }

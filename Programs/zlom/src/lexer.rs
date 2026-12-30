@@ -116,6 +116,9 @@ pub enum RedirKind {
     Herestring, // <<<
     /// `2>&1`, `>&2`, `>&-` (None = zamknij).
     Dup(Option<u8>),
+    /// `>&${COPROC[1]}`, `<&$fd` — numer fd z ekspansji słowa-celu
+    /// (słowo stoi w Redirect.target, parser je dokleja).
+    DupWord,
     /// `&>` / `&>>` — stdout i stderr do tego samego pliku.
     WriteBoth,
     AppendBoth,
@@ -220,6 +223,15 @@ pub fn tokenize(line: &str) -> Result<Vec<Token>, LexError> {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
+            continue;
+        }
+        // Regex po =~ w [[ ]]: jedno słowo, też gdy zaczyna się od
+        // ( | cyfry itd. (operatory w środku są literalne).
+        if expect_regex {
+            let (word, next) = lex_word(&chars, i, Mode::Regex)?;
+            expect_regex = false;
+            tokens.push(Token::Word(word));
+            i = next;
             continue;
         }
         // Przekierowanie z numerem fd: 2> 0< 2>> 2>&1 ...
@@ -404,6 +416,14 @@ fn lex_redirect(
                         None,
                     ));
                 }
+                if chars.get(j) == Some(&'$') {
+                    // >&${COPROC[1]} / >&$fd — cel dokleja parser.
+                    return Ok((
+                        RedirOp { fd: fd.or(Some(1)), kind: RedirKind::DupWord },
+                        j,
+                        None,
+                    ));
+                }
                 let start = j;
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     j += 1;
@@ -507,6 +527,13 @@ fn lex_redirect(
                         None,
                     ));
                 }
+                if chars.get(j) == Some(&'$') {
+                    return Ok((
+                        RedirOp { fd: fd.or(Some(0)), kind: RedirKind::DupWord },
+                        j,
+                        None,
+                    ));
+                }
                 let start = j;
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     j += 1;
@@ -591,6 +618,10 @@ fn lex_word(chars: &[char], start: usize, mode: Mode) -> Result<(Word, usize), L
     let mut parts: Vec<Part> = Vec::new();
     let mut lit = String::new();
     let mut i = start;
+    // Głębokość grupy extglob ?(...) *(...) +(...) @(...) !(...):
+    // w środku | ( ) spacje itd. są częścią słowa, a $ i cytowanie
+    // działają normalnie.
+    let mut extglob_depth = 0usize;
 
     macro_rules! flush {
         ($quoted:expr) => {
@@ -606,9 +637,11 @@ fn lex_word(chars: &[char], start: usize, mode: Mode) -> Result<(Word, usize), L
     while i < chars.len() {
         let c = chars[i];
         let procsub_start = mode == Mode::Normal
+            && extglob_depth == 0
             && matches!(c, '<' | '>')
             && chars.get(i + 1) == Some(&'(');
-        if !procsub_start
+        if extglob_depth == 0
+            && !procsub_start
             && ((mode == Mode::Normal && is_word_end(c))
                 || (mode == Mode::Regex && matches!(c, ' ' | '\t' | '\r' | '\n')))
         {
@@ -623,8 +656,28 @@ fn lex_word(chars: &[char], start: usize, mode: Mode) -> Result<(Word, usize), L
             }
             break;
         }
+        if mode == Mode::Normal
+            && matches!(c, '?' | '*' | '+' | '@' | '!')
+            && chars.get(i + 1) == Some(&'(')
+        {
+            lit.push(c);
+            lit.push('(');
+            extglob_depth += 1;
+            i += 2;
+            continue;
+        }
+        if extglob_depth > 0 && matches!(c, '(' | ')') {
+            if c == '(' {
+                extglob_depth += 1;
+            } else {
+                extglob_depth -= 1;
+            }
+            lit.push(c);
+            i += 1;
+            continue;
+        }
         match c {
-            '<' | '>' if mode == Mode::Normal && chars.get(i + 1) == Some(&'(') => {
+            '<' | '>' if mode == Mode::Normal && extglob_depth == 0 && chars.get(i + 1) == Some(&'(') => {
                 flush!(false);
                 // <( i $( mają tę samą długość prefiksu, więc skaner
                 // podstawienia komendy działa bez zmian.
@@ -703,6 +756,9 @@ fn lex_word(chars: &[char], start: usize, mode: Mode) -> Result<(Word, usize), L
                 i += 1;
             }
         }
+    }
+    if extglob_depth > 0 {
+        return Err(incomplete("brak zamykającego ) w extglob"));
     }
     flush!(false);
     Ok((Word { parts }, i))
@@ -1354,6 +1410,19 @@ mod tests {
         let toks = tokenize("cat <<<'tekst'").unwrap();
         assert!(matches!(&toks[1], Token::Redirect(op) if op.kind == RedirKind::Herestring));
         assert!(tokenize("cat <<EOF\nbrak konca\n").unwrap_err().is_incomplete());
+    }
+
+    #[test]
+    fn extglob_and_dup_word() {
+        // extglob to jedno słowo, też w case i [[ == ]].
+        let w = words("echo @(a|b).txt !(x*)");
+        assert_eq!(w[1].as_literal().unwrap(), "@(a|b).txt");
+        assert_eq!(w[2].as_literal().unwrap(), "!(x*)");
+        assert!(tokenize("echo @(a|b").unwrap_err().is_incomplete());
+        // >&${COPROC[1]}: operator DupWord + słowo celu.
+        let toks = tokenize("echo hi >&${COPROC[1]}; read x <&${COPROC[0]}").unwrap();
+        assert!(matches!(&toks[2], Token::Redirect(op) if op.kind == RedirKind::DupWord));
+        assert!(matches!(&toks[7], Token::Redirect(op) if op.kind == RedirKind::DupWord));
     }
 
     #[test]

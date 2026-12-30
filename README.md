@@ -41,7 +41,7 @@ Testy:
 cd Programs/zlom
 cargo test
 
-## Co działa w v0.2.0
+## Co działa w v0.4.0
 
 - Język: funkcje (local, return, rekurencja), `for`/`while`/`until`/
   `select`, `if`/`case`, podstawianie komend `$(...)` i procesów
@@ -77,6 +77,67 @@ cargo test
   wyjścia. Szczegóły: `translate --help`, `Translations/README.md`.
 - Komendy zewnętrzne przez PATH; nieznaleziona = 127, brak
   uprawnień = 126.
+- Interaktywność: podpowiedzi z historii jak w fish (szary tekst,
+  strzałka w prawo akceptuje, `ZLOM_NO_SUGGEST=1` wyłącza),
+  podświetlanie składni na żywo (komenda istnieje = zielona,
+  `ZLOM_NO_COLOR`/`NO_COLOR` wyłącza), motywy promptu
+  `ZLOM_THEME=plain|color|minimal`, prawy prompt z godziną
+  i gałęzią gita (`ZLOM_NO_RPROMPT=1` wyłącza), Ctrl-R wyszukuje
+  w historii przyrostowo.
+- Język 0.3.0: tablice asocjacyjne `declare -A`, nameref
+  `declare -n`, extglob `?(...) *(...) +(...) @(...) !(...)`
+  w globie/case/`[[ == ]]`, `coproc`, `read -s/-p/-t`, alias
+  po `&&`/`||`/`|` w tej samej linii, `BASH_REMATCH` z grupami
+  przechwytującymi własnego silnika regex, `printf -v` też do
+  map/elementów, builtin `cola` (passthrough do COLA z PATH).
+- Wtyczki: `~/.zlom/plugins/*.zlom` wczytywane przy starcie
+  interaktywnym w kolejności alfabetycznej, z tą samą kontrolą
+  właściciela/uprawnień co `.zlomrc`; `ZLOM_NO_PLUGINS=1` wyłącza.
+- Sandbox skryptów: `zlom --sandbox [--timeout N] [--clean-env]
+  skrypt` — limity zasobów (CPU, pamięć, rozmiar pliku, fd),
+  timeout z zabiciem grupy procesów, czyste środowisko na życzenie.
+  To limity, nie izolacja namespace: ten sam użytkownik, katalog
+  i sieć.
+- Audyt opt-in: `ZLOM_AUDIT=1` albo `ZLOM_AUDIT=/ścieżka` zapisuje
+  znacznik czasu i komendę do pliku 0600.
+- Benchmarki: `cargo run --release --example bench` w
+  `Programs/zlom`; testy fuzz parsera w `tests/fuzz.rs`.
+
+- Moduły z RDZA/COLA wkompilowane w powłokę (0.4.0): format
+  `.rdza`, TUI i i18n. Konfiguracja `~/.zlom/config.rdza`
+  w formacie .rdza, wczytywana przy starcie REPL z kontrolą
+  właściciela/uprawnień jak `.zlomrc`; zmienne środowiska mają
+  pierwszeństwo przed plikiem, błędny plik = ostrzeżenie
+  i start bez niego. Builtin `config` pokazuje skuteczną
+  konfigurację, `config init` tworzy przykład (0600),
+  `config edit` otwiera w `$EDITOR`, `config path` wypisuje ścieżkę:
+
+shell {
+    theme = "color"
+    prompt = "MOJ:\\w$ "
+    history_size = 2000
+    suggest = true
+    highlight = true
+}
+alias {
+    ll = "ls -la"
+}
+env {
+    EDITOR = "nano"
+}
+plugins {
+    enabled = true
+}
+
+- i18n: komunikaty powłoki po polsku albo angielsku,
+  `ZLOM_LANG=pl|en`, potem `LANG`, domyślnie polski (inaczej niż
+  w COLA, gdzie domyślny był angielski). Pokrycie: błędy komend,
+  strażnik, powiadomienia o zadaniach, nagłówek help, opcje CLI,
+  config/TUI; opisy builtinów w `help` zostają po polsku.
+- `tui`: pełnoekranowy przeglądacz z COLA (bez crossterma, ANSI
+  + własne FFI): zakładki Historia / Pliki / Zadania (Tab, 1/2/3),
+  `/` szuka w historii, Enter wykonuje komendę albo robi cd
+  na katalogu, `q`/Esc wychodzi. Wymaga terminala.
 
 Przykłady:
 
@@ -85,6 +146,32 @@ for i in 1 2 3; do echo $i; done
 x=$(echo podstawienie); echo $((6*7))
 sleep 5 & jobs; fg
 translate --run program.py
+
+## Auto-tłumaczenie przy konflikcie języka
+
+Komendy język2język (`py2rust`, `rust2py`, ... — 42 programy
+z `Translations/`, każdą stronę) uruchamiają się automatycznie,
+gdy występuje konflikt języka, to znaczy gdy bezpośrednio
+uruchamiasz plik obcego języka:
+
+./skrypt.py
+skrypt.py
+zlom skrypt.py
+source skrypt.py
+
+Powłoka sama woła odpowiednik `py2rust --run`: tłumaczy do Rusta,
+kompiluje rustc-em w prywatnym katalogu tymczasowym i uruchamia,
+z argumentami i kodem wyjścia. Rozszerzenia: `.py .rb .js .kt .kts
+.c .cpp .cc .cxx` (też `.rs`). Wyjątek: plik z shebangiem własnego
+interpretera obecnego w PATH (np. `#!/usr/bin/env python3`)
+uruchamia się natywnie tym interpreterem. Wyłączenie:
+`ZLOM_NO_AUTOTRANSLATE=1` — wtedy jasny błąd z podpowiedzią
+ręcznej komendy. `source` pliku obcego języka uruchamia go
+w podprocesie (zmienne powłoki się nie zmieniają). Gdy komendy
+nie ma, ale w bieżącym katalogu albo PATH istnieje plik o tej
+nazwie z obcym rozszerzeniem, powłoka podpowiada dokładną
+komendę, ale sama nie uruchamia — auto-uruchomienie tylko dla
+jawnie wskazanego pliku. W tle (`&`) auto-tłumaczenie nie działa.
 
 ## Bezpieczeństwo
 
@@ -113,25 +200,22 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 - `set -u` (błąd przy nieustawionej zmiennej) i `set -e` (wyjście
   przy błędzie) działają; w skryptach warto włączyć oba.
 
-## Uczciwe limity v0.2.0
+## Uczciwe limity v0.4.0
 
-- Brak tablic asocjacyjnych (`declare -A`), koprocesów, extglob
-  (`@(...)` itd.); `BASH_REMATCH` zawiera tylko całe dopasowanie,
-  bez grup przechwytujących.
-- `trap` tylko EXIT i INT; trap INT działa między komendami
-  (nie przerywa builtina/funkcji w trakcie), w edytorze linii
-  Ctrl-C anuluje linię bez uruchamiania trapa.
-- `read -s` przyjmowane, ale echo terminala nie jest wyłączane;
-  `read -t` przyjmowane, timeout nieegzekwowany.
-- Alias rozwija się na początku segmentu (po `;` i nowej linii),
-  nie po `&&`/`||`/`|` w tej samej linii.
-- Job control: konstrukcja złożona/builtin na pierwszym planie
-  działa w procesie powłoki — Ctrl-Z jej nie zatrzyma (zatrzymują
-  się komendy zewnętrzne i zadania z forka). Dopełnianie liczy
-  szerokość znaku jako 1 (znaki szerokie mogą rozjechać kursor).
-- `translate` obsługuje podzbiór języków (zmienne, wyrażenia,
-  printy, if/else, while, pętle zakresowe, funkcje); reszta daje
-  jasny błąd z numerem linii. `--run` wymaga rustc ($RUSTC/PATH).
+- Regex `[[ =~ ]]`: własny silnik podzbioru, semantyka POSIX
+  (najdłuższe dopasowanie), bez backreferencji i lookaheadów;
+  patologiczne wzorce mają limit kroków.
+- `trap` tylko EXIT i INT; alias przesłaniający istniejącą komendę
+  zdefiniowany wewnątrz konstrukcji złożonej nie zadziała tam.
+- Coproc: jeden o danej nazwie, fd CLOEXEC (numer fd przekazany
+  jako argument do programu zewnętrznego nie odziedziczy fd).
+- Sandbox to limity zasobów i timeout, nie izolacja: brak
+  namespace, ten sam użytkownik/katalog/sieć. RLIMIT_AS może być
+  odrzucany na części Androidów — reszta limitów dalej działa.
+- Edytor: linia dłuższa niż terminal może rozjechać kursor;
+  podświetlanie jest leksykalne, nie pełnym parsowaniem.
+- `translate` obsługuje podzbiór języków; `--run` wymaga rustc.
+- Nietestowane na prawdziwym Termuxie/Androidzie w tej wersji.
 
 ## Struktura
 
@@ -147,16 +231,19 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 - `Programs/zlom/src/builtins.rs` — komendy wbudowane.
 - `Programs/zlom/src/exec.rs` — potoki, przekierowania, zadania, procesy.
 - `Programs/zlom/src/shell.rs` — stan powłoki i zadań.
+- `Programs/zlom/src/prompt.rs` — motywy promptu i prawy prompt.
+- `Programs/zlom/src/plugins.rs` — wtyczki ~/.zlom/plugins.
+- `Programs/zlom/src/sandbox.rs` — limity zasobów i timeout.
+- `Programs/zlom/src/audit.rs` — dziennik audytu opt-in.
+- `Programs/zlom/src/regex.rs` — silnik regex dla [[ =~ ]].
+- `Programs/zlom/src/format/` — format .rdza z RDZA/COLA.
+- `Programs/zlom/src/config.rs` — ~/.zlom/config.rdza, builtin config.
+- `Programs/zlom/src/i18n.rs` — komunikaty PL/EN z RDZA/COLA.
+- `Programs/zlom/src/tui.rs` — przeglądacz TUI z RDZA/COLA.
 - `Programs/zlom/tests/integration.rs` — testy end-to-end binarki.
+- `Programs/zlom/tests/fuzz.rs` — testy fuzz parsera i sandboxa.
+- `Programs/zlom/examples/bench.rs` — benchmarki startu i wykonania.
 - `Translations/` — tłumacze kodu (biblioteka + CLI `translate`).
-
-## Translations
-
-W katalogu `Translations/` mieszkają dwukierunkowe tłumacze kodu
-między Rustem, Pythonem, Kotlinem, JavaScriptem (Node.js), C, C++
-i Ruby — biblioteka Rust plus CLI `translate`, z których programy
-mogą automatycznie tłumaczyć skrypty na Rust i odwrotnie.
-Szczegóły: `Translations/README.md`.
 
 ## Licencja
 

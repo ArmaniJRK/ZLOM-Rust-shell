@@ -47,7 +47,29 @@ mod ffi {
         pub fn getuid() -> u32;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         pub fn __errno_location() -> *mut c_int;
+        pub fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+        pub fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
+        pub fn ioctl(fd: c_int, request: usize, arg: *mut c_void) -> c_int;
+        pub fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+        pub fn time(t: *mut i64) -> i64;
+        pub fn localtime_r(timep: *const i64, result: *mut u8) -> *mut u8;
     }
+
+    /// struct rlimit (Linux/Android): dwa rlim_t (u64 na 64-bit).
+    #[repr(C)]
+    pub struct Rlimit {
+        pub rlim_cur: u64,
+        pub rlim_max: u64,
+    }
+
+    /// struct pollfd.
+    #[repr(C)]
+    pub struct PollFd {
+        pub fd: c_int,
+        pub events: i16,
+        pub revents: i16,
+    }
+
     pub fn errno() -> i32 {
         unsafe { *__errno_location() }
     }
@@ -385,9 +407,231 @@ impl Drop for TermiosGuard {
     }
 }
 
+// ---------------------------------------------------------------------------
+// trap TERM: jak INT, handler ustawia tylko flagę (sandbox forwarduje
+// sygnał do grupy procesów dziecka zamiast osierocać je)
+// ---------------------------------------------------------------------------
+
+static SIGTERM_SEEN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigterm(_sig: i32) {
+    SIGTERM_SEEN.store(true, Ordering::SeqCst);
+}
+
+pub fn install_sigterm_trap() {
+    #[cfg(unix)]
+    unsafe {
+        ffi::signal(SIGTERM, on_sigterm as usize);
+    }
+}
+
+pub fn take_sigterm() -> bool {
+    SIGTERM_SEEN.swap(false, Ordering::SeqCst)
+}
+
+// ---------------------------------------------------------------------------
+// setrlimit: limity zasobów dziecka (sandbox, patrz sandbox.rs)
+// ---------------------------------------------------------------------------
+
+// Numery zasobów RLIMIT_* (Linux/Android zgodne).
+pub const RLIMIT_CPU: i32 = 0;
+pub const RLIMIT_FSIZE: i32 = 1;
+pub const RLIMIT_CORE: i32 = 4;
+pub const RLIMIT_NPROC: i32 = 6;
+pub const RLIMIT_NOFILE: i32 = 7;
+pub const RLIMIT_AS: i32 = 9;
+
+const RLIM_INFINITY: u64 = u64::MAX;
+
+/// Obniża miękki limit `resource` do co najwyżej `value`
+/// (twardego limitu nie ruszamy; jeśli twardy jest niższy, wygrywa on).
+/// Zwraca true, gdy setrlimit się powiódł. Bezpieczne w pre_exec:
+/// tylko getrlimit/setrlimit, bez alokacji.
+pub fn lower_rlimit(resource: i32, value: u64) -> bool {
+    #[cfg(unix)]
+    {
+        let mut limits = ffi::Rlimit {
+            rlim_cur: RLIM_INFINITY,
+            rlim_max: RLIM_INFINITY,
+        };
+        if unsafe { ffi::getrlimit(resource, &mut limits) } != 0 {
+            return false;
+        }
+        let mut cur = value;
+        if limits.rlim_max != RLIM_INFINITY && cur > limits.rlim_max {
+            cur = limits.rlim_max;
+        }
+        if limits.rlim_cur != RLIM_INFINITY && limits.rlim_cur <= cur {
+            return true; // już jest co najwyżej taki
+        }
+        limits.rlim_cur = cur;
+        unsafe { ffi::setrlimit(resource, &limits) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (resource, value);
+        false
+    }
+}
+
+/// Bieżący miękki limit (None = nieskończony albo błąd).
+pub fn current_rlimit(resource: i32) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut limits = ffi::Rlimit {
+            rlim_cur: RLIM_INFINITY,
+            rlim_max: RLIM_INFINITY,
+        };
+        if unsafe { ffi::getrlimit(resource, &mut limits) } != 0 {
+            return None;
+        }
+        if limits.rlim_cur == RLIM_INFINITY {
+            None
+        } else {
+            Some(limits.rlim_cur)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = resource;
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rozmiar terminala (ioctl TIOCGWINSZ) i poll z timeoutem
+// ---------------------------------------------------------------------------
+
+/// Szerokość terminala w kolumnach; None, gdy fd nie jest tty
+/// albo terminal zgłasza 0.
+pub fn terminal_width(fd: i32) -> Option<usize> {
+    #[cfg(unix)]
+    {
+        // struct winsize: ws_row, ws_col, ws_xpixel, ws_ypixel (u16).
+        let mut winsize = [0u16; 4];
+        const TIOCGWINSZ: usize = 0x5413;
+        let result = unsafe {
+            ffi::ioctl(
+                fd,
+                TIOCGWINSZ,
+                winsize.as_mut_ptr() as *mut std::os::raw::c_void,
+            )
+        };
+        if result == 0 && winsize[1] > 0 {
+            Some(winsize[1] as usize)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+/// Czy na `fd` czeka bajt do odczytu (poll, timeout w ms).
+/// Edytor używa tego, by odróżnić goły ESC od sekwencji escape.
+pub fn poll_readable(fd: i32, timeout_ms: i32) -> bool {
+    #[cfg(unix)]
+    {
+        const POLLIN: i16 = 0x1;
+        let mut pfd = ffi::PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        unsafe { ffi::poll(&mut pfd, 1, timeout_ms) > 0 && pfd.revents & POLLIN != 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fd, timeout_ms);
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Czas lokalny (prompt HH:MM, znaczniki audytu) bez crate'a chrono
+// ---------------------------------------------------------------------------
+
+/// (rok, miesiąc, dzień, godzina, minuta, sekunda) w czasie lokalnym
+/// dla znacznika uniksowego. localtime_r przez FFI; pierwsze sześć
+/// pól struct tm (int) ma ten sam układ w glibc i bionic.
+/// Awaryjnie (brak FFI / błąd) liczymy UTC algorytmem cywilnym.
+pub fn local_time_parts(unix_secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    #[cfg(unix)]
+    {
+        // struct tm: 56 B glibc, mniej w bionic; bufor z zapasem.
+        let mut tm = [0u8; 128];
+        let result = unsafe { ffi::localtime_r(&unix_secs, tm.as_mut_ptr()) };
+        if !result.is_null() {
+            let field = |index: usize| -> i32 {
+                i32::from_ne_bytes([
+                    tm[index * 4],
+                    tm[index * 4 + 1],
+                    tm[index * 4 + 2],
+                    tm[index * 4 + 3],
+                ])
+            };
+            // tm_sec, tm_min, tm_hour, tm_mday, tm_mon (0-11), tm_year (od 1900)
+            return (
+                field(5) + 1900,
+                (field(4) + 1) as u32,
+                field(3) as u32,
+                field(2) as u32,
+                field(1) as u32,
+                field(0) as u32,
+            );
+        }
+    }
+    utc_time_parts(unix_secs)
+}
+
+/// Czysty przelicznik UTC (algorytm dni cywilnych H. Hinnanta).
+pub fn utc_time_parts(unix_secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = unix_secs.div_euclid(86_400);
+    let secs = unix_secs.rem_euclid(86_400);
+    let (hour, minute, second) = (
+        (secs / 3600) as u32,
+        ((secs % 3600) / 60) as u32,
+        (secs % 60) as u32,
+    );
+    // Dni od 1970-01-01 -> data cywilna.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // dzień ery [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // rok ery
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // dzień roku od 1 marca
+    let mp = (5 * doy + 2) / 153; // miesiąc od marca [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year as i32, month, day, hour, minute, second)
+}
+
+/// Bieżący czas lokalny: (rok, miesiąc, dzień, godzina, minuta, sekunda).
+pub fn now_local() -> (i32, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    local_time_parts(secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_conversion() {
+        assert_eq!(utc_time_parts(0), (1970, 1, 1, 0, 0, 0));
+        // 2026-12-30 09:31:32 UTC
+        assert_eq!(utc_time_parts(1_798_623_092), (2026, 12, 30, 9, 31, 32));
+        // Rok przestępny: 2024-02-29 23:59:59 UTC
+        assert_eq!(utc_time_parts(1_709_251_199), (2024, 2, 29, 23, 59, 59));
+        assert_eq!(utc_time_parts(-1), (1969, 12, 31, 23, 59, 59));
+    }
 
     #[test]
     fn wait_status_decoding() {

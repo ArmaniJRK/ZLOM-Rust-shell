@@ -6,17 +6,26 @@
 //! Tryby: interaktywny REPL, `zlom -c "komenda"`, `zlom skrypt.zlom`.
 
 mod arith;
+mod audit;
 mod builtins;
+mod config;
 mod editor;
 mod exec;
 mod expand;
+mod format;
 mod guard;
 mod history_file;
+mod i18n;
 mod lexer;
 mod parser;
+mod plugins;
+mod prompt;
+mod regex;
+mod sandbox;
 mod shell;
 mod sys;
 mod translate_cmd;
+mod tui;
 
 use shell::Shell;
 use std::io::IsTerminal;
@@ -47,6 +56,7 @@ fn real_main(args: &[String]) -> i32 {
             println!("zlom {VERSION}");
             0
         }
+        Some("--sandbox") => sandbox::run(&args[1..], unsafe_flag),
         Some("-c") => match args.get(1) {
             Some(command) => {
                 // zlom -c 'komenda' [nazwa [$1...]] — jak bash.
@@ -56,12 +66,17 @@ fn real_main(args: &[String]) -> i32 {
                     shell.arg0 = name.clone();
                     shell.positional = args[3..].to_vec();
                 }
+                audit::maybe_log(
+                    shell.get_var("ZLOM_AUDIT"),
+                    shell.get_var("HOME"),
+                    command,
+                );
                 exec::run_line_expanded(&mut shell, command);
                 exec::run_exit_trap(&mut shell);
                 shell.should_exit.unwrap_or(shell.last_status)
             }
             None => {
-                eprintln!("zlom: -c wymaga komendy");
+                eprintln!("{}", i18n::trf("requires_argument", &["-c"]));
                 2
             }
         },
@@ -70,7 +85,7 @@ fn real_main(args: &[String]) -> i32 {
             None => repl(unsafe_flag),
         },
         Some(flag) if flag.starts_with('-') && flag.len() > 1 => {
-            eprintln!("zlom: nieznana opcja: {flag} (zobacz --help)");
+            eprintln!("{}", i18n::trf("unknown_option", &[flag]));
             2
         }
         Some(path) => run_script_file(path, &args[1..], unsafe_flag),
@@ -82,8 +97,25 @@ fn run_script_file(path: &str, script_args: &[String], unsafe_flag: bool) -> i32
     shell.unsafe_mode |= unsafe_flag;
     shell.arg0 = path.to_string();
     shell.positional = script_args.to_vec();
+    // zlom skrypt.py: konflikt języka — auto-tłumaczenie X2rust --run.
+    if translate_cmd::foreign_language(path).is_some()
+        && std::path::Path::new(path).is_file()
+    {
+        let mut err = std::io::stderr();
+        if let Some(status) =
+            translate_cmd::try_auto_run(&mut shell, path, script_args, &mut err)
+        {
+            return status;
+        }
+    }
     match std::fs::read_to_string(path) {
         Ok(content) => {
+            let mut entry = path.to_string();
+            for arg in script_args {
+                entry.push(' ');
+                entry.push_str(arg);
+            }
+            audit::maybe_log(shell.get_var("ZLOM_AUDIT"), shell.get_var("HOME"), &entry);
             exec::run_script(&mut shell, &content);
             exec::run_exit_trap(&mut shell);
             shell.should_exit.unwrap_or(shell.last_status)
@@ -103,15 +135,40 @@ fn print_help() {
     println!("  zlom -c \"komenda\" [nazwa [argumenty]]");
     println!("                        wykonaj jedną komendę ($0=nazwa, $1... argumenty)");
     println!("  zlom skrypt.zlom [argumenty]");
+    println!("  zlom skrypt.py [argumenty]   plik obcego języka: auto-tłumaczenie");
+    println!("                        X2rust --run (wyłącz: ZLOM_NO_AUTOTRANSLATE=1)");
     println!("                        wykonaj skrypt ($0=skrypt, $1... argumenty)");
+    println!("  zlom --sandbox [--timeout N] [--clean-env] skrypt [argumenty]");
+    println!("                        piaskownica: limity zasobów (CPU, 512 MiB RAM,");
+    println!("                        pliki/procesy) i timeout (domyślnie 30 s,");
+    println!("                        --timeout 0 = bez timeoutu ściennego);");
+    println!("                        --clean-env = środowisko tylko PATH/HOME/TERM/LANG.");
+    println!("                        UWAGA: to nie izolacja namespace — skrypt działa");
+    println!("                        jako Ty, w bieżącym katalogu, z dostępem do plików");
+    println!("                        i sieci; limity chronią przed zawieszeniem/zalaniem,");
+    println!("                        nie przed złośliwym kodem (użyj konta/kontenera/VM)");
     println!("  zlom --unsafe         wyłącz strażnika destrukcyjnych komend");
     println!("  zlom --help           ta pomoc");
     println!("  zlom --version        wersja");
     println!();
     println!("W trybie interaktywnym wczytuje ~/.zlomrc (tylko własny,");
-    println!("bez zapisu dla grupy/innych), historia w ~/.zlom_history (0600).");
+    println!("bez zapisu dla grupy/innych), potem wtyczki ~/.zlom/plugins/*.zlom");
+    println!("(alfabetycznie, te same zasady zaufania; ZLOM_NO_PLUGINS=1 wyłącza),");
+    println!("historia w ~/.zlom_history (0600).");
+    println!("Edytor: podpowiedzi z historii (strzałka w prawo/End przyjmuje,");
+    println!("ZLOM_NO_SUGGEST=1 wyłącza), podświetlanie składni (ZLOM_NO_COLOR");
+    println!("albo NO_COLOR wyłącza), Ctrl-R = szukanie w historii wstecz.");
+    println!("Prompt: ZLOM_THEME=plain|color|minimal, prawy prompt z godziną");
+    println!("i gałęzią gita (ZLOM_NO_RPROMPT=1 wyłącza).");
+    println!("Audyt: ZLOM_AUDIT=1 dopisuje komendy ze znacznikiem czasu do");
+    println!("~/.zlom_audit.log (0600), ZLOM_AUDIT=/ścieżka do wskazanego pliku.");
     println!("Strażnik: ZLOM_STRICT=1 odmawia groźnych komend w skryptach,");
     println!("ZLOM_UNSAFE=1 wyłącza go całkowicie.");
+    println!("Konfiguracja: ~/.zlom/config.rdza (format .rdza z RDZA/COLA);");
+    println!("w powłoce: `config` pokazuje, `config init` tworzy przykład,");
+    println!("`config edit` otwiera w $EDITOR. Język komunikatów: ZLOM_LANG=pl|en");
+    println!("(albo LANG; domyślnie polski). `tui` otwiera pełnoekranowy");
+    println!("przeglądacz historii/plików/zadań.");
     println!("W powłoce wpisz `help`, żeby zobaczyć komendy wbudowane.");
 }
 
@@ -119,6 +176,17 @@ fn repl(unsafe_flag: bool) -> i32 {
     let interactive = std::io::stdin().is_terminal();
     let mut shell = Shell::new(interactive);
     shell.unsafe_mode |= unsafe_flag;
+
+    // Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA/COLA):
+    // motyw, prompt (PS1), historia, aliasy, env, wtyczki.
+    // Zmienne środowiska mają pierwszeństwo przed plikiem.
+    if let Some(home) = shell.get_var("HOME").map(|s| s.to_string()) {
+        let cfg = config::load(&home);
+        for warning in &cfg.warnings {
+            eprintln!("{warning}");
+        }
+        config::apply(&mut shell, &cfg);
+    }
 
     if interactive {
         // Job control: powłoka ignoruje sygnały terminala, dzieci
@@ -144,7 +212,7 @@ fn repl(unsafe_flag: bool) -> i32 {
         if let Some(home) = shell.get_var("HOME").map(|s| s.to_string()) {
             let rc = format!("{home}/.zlomrc");
             if std::path::Path::new(&rc).exists() {
-                if rc_is_trusted(&rc) {
+                if plugins::trusted_file(std::path::Path::new(&rc)) {
                     if let Ok(content) = std::fs::read_to_string(&rc) {
                         exec::run_script(&mut shell, &content);
                     }
@@ -155,6 +223,9 @@ fn repl(unsafe_flag: bool) -> i32 {
                     );
                 }
             }
+            // Wtyczki ~/.zlom/plugins/*.zlom po .zlomrc (plugins.rs);
+            // błąd wtyczki nie kończy powłoki.
+            plugins::load_plugins(&mut shell, &home);
         }
     }
 
@@ -194,12 +265,17 @@ fn repl(unsafe_flag: bool) -> i32 {
                     println!("{note}");
                 }
             }
-            prompt(&shell)
+            prompt::left_prompt(&shell)
         } else {
             "> ".to_string()
         };
+        let rprompt_text = if interactive && buffer.is_empty() {
+            prompt::right_prompt(&shell)
+        } else {
+            None
+        };
         let line = if interactive {
-            match editor::read_line_raw(&prompt_text, &shell) {
+            match editor::read_line_raw_rprompt(&prompt_text, rprompt_text.as_deref(), &shell) {
                 editor::ReadResult::Line(line) => Some(line),
                 editor::ReadResult::Cancelled => {
                     // Ctrl-C anuluje linię (i kontynuację), nie powłokę.
@@ -221,6 +297,11 @@ fn repl(unsafe_flag: bool) -> i32 {
                     // Urwane wejście na EOF: wykonaj, parser zgłosi błąd.
                     let line = std::mem::take(&mut buffer);
                     record_history(&mut shell, &line.clone());
+                    audit::maybe_log(
+                        shell.get_var("ZLOM_AUDIT"),
+                        shell.get_var("HOME"),
+                        &line,
+                    );
                     exec::run_line_expanded(&mut shell, &line);
                 }
                 exec::run_exit_trap(&mut shell);
@@ -245,45 +326,14 @@ fn repl(unsafe_flag: bool) -> i32 {
                     expand_history(&shell, &input)
                 };
                 record_history(&mut shell, &expanded.clone());
+                audit::maybe_log(
+                    shell.get_var("ZLOM_AUDIT"),
+                    shell.get_var("HOME"),
+                    &expanded,
+                );
                 exec::run_line_expanded(&mut shell, &expanded);
             }
         }
-    }
-}
-
-/// ~/.zlomrc wykonujemy tylko, gdy należy do bieżącego użytkownika
-/// i nie jest zapisywalny dla grupy/innych.
-fn rc_is_trusted(path: &str) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        match std::fs::metadata(path) {
-            Ok(meta) => guard::rc_trusted(meta.uid(), meta.mode(), sys::getuid()),
-            Err(_) => false,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        true
-    }
-}
-
-fn prompt(shell: &Shell) -> String {
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "?".to_string());
-    let shown = match shell.get_var("HOME") {
-        Some(home) if cwd == home => "~".to_string(),
-        Some(home) if cwd.starts_with(&format!("{home}/")) => {
-            format!("~{}", &cwd[home.len()..])
-        }
-        _ => cwd,
-    };
-    if shell.last_status != 0 {
-        format!("zlom:{shown} [{}]$ ", shell.last_status)
-    } else {
-        format!("zlom:{shown}$ ")
     }
 }
 

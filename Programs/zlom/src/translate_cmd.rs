@@ -317,15 +317,22 @@ pub fn cmd_translate(
                     return 1;
                 }
             };
-            let from = opts.from.or_else(|| {
-                Path::new(path)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .and_then(Language::from_extension)
-            });
+            let from = opts
+                .from
+                .or_else(|| {
+                    Path::new(path)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .and_then(Language::from_extension)
+                })
+                .or_else(|| shebang_language(&content));
             (content, from)
         }
-        _ => (read_stdin_all(), opts.from),
+        _ => {
+            let content = read_stdin_all();
+            let from = opts.from.or_else(|| shebang_language(&content));
+            (content, from)
+        }
     };
     let Some(from) = from else {
         let _ = writeln!(
@@ -365,5 +372,341 @@ pub fn cmd_translate(
             }
             0
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-tłumaczenie przy konflikcie języka
+//
+// Gdy użytkownik uruchamia bezpośrednio plik obcego języka
+// (./skrypt.py, skrypt.py, zlom skrypt.py, source skrypt.py), powłoka
+// sama woła odpowiednik X2rust --run: tłumaczy do Rusta, kompiluje
+// rustc-em i uruchamia, zamiast kończyć błędem formatu/braku komendy.
+// Wyjątek: plik z shebangiem własnego interpretera, który jest w PATH,
+// uruchamia się natywnie. Wyłączenie: ZLOM_NO_AUTOTRANSLATE=1.
+// ---------------------------------------------------------------------------
+
+/// Język obcy wykrywany z rozszerzenia pliku (konflikt języka).
+pub fn foreign_language(path: &str) -> Option<Language> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "py" => Language::Python,
+        "rb" => Language::Ruby,
+        "js" | "mjs" => Language::JavaScript,
+        "kt" | "kts" => Language::Kotlin,
+        "c" | "h" => Language::C,
+        "cpp" | "cc" | "cxx" | "hpp" => Language::Cpp,
+        "rs" => Language::Rust,
+        _ => return None,
+    })
+}
+
+pub fn autotranslate_enabled(shell: &Shell) -> bool {
+    shell.get_var("ZLOM_NO_AUTOTRANSLATE") != Some("1")
+}
+
+/// Komenda z shebanga: (interpreter, argumenty interpretera), np.
+/// `#!/usr/bin/env -S python3 -u` -> ("python3", ["-u"]),
+/// `#!/bin/ruby -w` -> ("/bin/ruby", ["-w"]).
+fn shebang_command(content: &str) -> Option<(String, Vec<String>)> {
+    let first = content.lines().next()?;
+    let rest = first.strip_prefix("#!")?.trim();
+    let mut parts = rest.split_whitespace();
+    let program = parts.next()?;
+    let base = Path::new(program).file_name()?.to_str()?;
+    if base == "env" {
+        // #!/usr/bin/env [-S] [-i] [NAZWA=wartość...] program [args]
+        let mut iter = parts.peekable();
+        while let Some(part) = iter.peek() {
+            if part.starts_with('-') || part.contains('=') {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let program = iter.next()?;
+        Some((program.to_string(), iter.map(|p| p.to_string()).collect()))
+    } else {
+        Some((
+            program.to_string(),
+            parts.map(|p| p.to_string()).collect(),
+        ))
+    }
+}
+
+/// Interpreter z shebanga (basename), np. `#!/usr/bin/env python3`.
+fn shebang_interpreter(content: &str) -> Option<String> {
+    shebang_command(content).map(|(program, _)| program)
+}
+
+/// Czy interpreter jest powłoką (wtedy plik wykonuje się normalnie,
+/// bez auto-tłumaczenia).
+fn is_shell_interpreter(base: &str) -> bool {
+    matches!(
+        base,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "zlom" | "fish" | "csh" | "tcsh"
+    )
+}
+
+/// Język obcy wykrywany z shebanga (python3, ruby, node, kotlin...),
+/// niezależnie od rozszerzenia pliku.
+pub fn shebang_language(content: &str) -> Option<Language> {
+    let interp = shebang_interpreter(content)?;
+    let base = Path::new(&interp)
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
+    if base.starts_with("python") {
+        Some(Language::Python)
+    } else if base.starts_with("ruby") {
+        Some(Language::Ruby)
+    } else if matches!(base.as_str(), "node" | "nodejs" | "deno" | "bun") {
+        Some(Language::JavaScript)
+    } else if base.starts_with("kotlin") {
+        Some(Language::Kotlin)
+    } else if base == "rust-script" || base.starts_with("cargo") {
+        Some(Language::Rust)
+    } else {
+        None
+    }
+}
+
+/// Czy treść ma shebang obcego (nie-powłokowego) interpretera —
+/// też takiego, którego języka nie tłumaczymy (perl, php...).
+pub fn foreign_shebang(content: &str) -> bool {
+    match shebang_interpreter(content) {
+        Some(interp) => {
+            let base = Path::new(&interp)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            !base.is_empty() && !is_shell_interpreter(&base)
+        }
+        None => false,
+    }
+}
+
+/// Jak wyżej, ale dla pliku na dysku (source / zlom plik).
+pub fn foreign_shebang_file(path: &str) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(content) => foreign_shebang(&content),
+        Err(_) => false,
+    }
+}
+
+/// Czy shebang wskazuje interpreter tego języka obecny w PATH.
+/// Zwraca (interpreter, argumenty z shebanga).
+fn native_interpreter(
+    shell: &Shell,
+    content: &str,
+    lang: Option<Language>,
+) -> Option<(String, Vec<String>)> {
+    let (interp, args) = shebang_command(content)?;
+    let base = Path::new(&interp).file_name()?.to_str()?.to_ascii_lowercase();
+    if is_shell_interpreter(&base) {
+        return None;
+    }
+    // Gdy język znamy z rozszerzenia, interpreter musi do niego pasować
+    // (plik .py z shebangiem ruby tłumaczymy jako Pythona, jak dotąd).
+    // Gdy języka nie znamy (sam shebang), każdy obecny interpreter
+    // obcy uruchamia plik natywnie (perl, php, python...).
+    let matches_lang = match lang {
+        Some(Language::Python) => base.starts_with("python"),
+        Some(Language::Ruby) => base.starts_with("ruby"),
+        Some(Language::JavaScript) => {
+            base == "node" || base == "nodejs" || base == "deno" || base == "bun"
+        }
+        Some(Language::Kotlin) => base.starts_with("kotlin"),
+        Some(Language::C) | Some(Language::Cpp) | Some(Language::Rust) => false,
+        None => true,
+    };
+    if !matches_lang {
+        return None;
+    }
+    if interp.contains('/') {
+        if Path::new(&interp).exists() {
+            return Some((interp, args));
+        }
+        return None;
+    }
+    crate::builtins::find_in_path(shell, &interp).map(|_| (interp, args))
+}
+
+fn strip_shebang(content: &str) -> &str {
+    if content.starts_with("#!") {
+        match content.find('\n') {
+            Some(pos) => &content[pos + 1..],
+            None => "",
+        }
+    } else {
+        content
+    }
+}
+
+/// Próbuje wykonać plik obcego języka automatycznie. Zwraca Some(kod),
+/// gdy `name` to istniejący plik (w bieżącym katalogu albo w PATH)
+/// ze znanym rozszerzeniem albo obcym shebangiem; None, gdy to
+/// zwykła komenda (wołający idzie normalną ścieżką).
+///
+/// Kolejność: shebang powłoki = normalne wykonanie; interpreter
+/// z shebanga obecny w PATH = natywnie (z argumentami shebanga);
+/// inaczej auto-tłumaczenie X2rust --run dla znanych języków;
+/// nieznany obcy interpreter bez binarki = jasny błąd 126 zamiast
+/// parsowania obcego kodu jako powłoki.
+pub fn try_auto_run(
+    shell: &mut Shell,
+    name: &str,
+    args: &[String],
+    err: &mut dyn Write,
+) -> Option<i32> {
+    // Rozwiąż plik: ścieżka wprost, plik w bieżącym katalogu
+    // (skrypt.py bez ./ działa świadomie), albo skrypt w PATH.
+    let resolved: String = if Path::new(name).is_file() {
+        name.to_string()
+    } else if !name.contains('/') {
+        crate::builtins::find_in_path(shell, name)?.to_string_lossy().to_string()
+    } else {
+        return None;
+    };
+    let content = std::fs::read_to_string(&resolved).ok()?;
+    let lang = foreign_language(&resolved).or_else(|| shebang_language(&content));
+    if lang.is_none() && !foreign_shebang(&content) {
+        return None;
+    }
+    // Shebang własnego interpretera obecnego w PATH: natywnie.
+    // (ZLOM_NO_AUTOTRANSLATE wyłącza tłumaczenie, nie natywne
+    // uruchomienie interpretera z shebanga.)
+    if let Some((interp, interp_args)) = native_interpreter(shell, &content, lang) {
+        let mut command = std::process::Command::new(&interp);
+        command.args(&interp_args).arg(&resolved).args(args);
+        command.env_clear();
+        for (key, value) in shell.child_env() {
+            command.env(key, value);
+        }
+        return Some(match command.status() {
+            Ok(status) => crate::exec::exit_status_code(&status),
+            Err(e) => {
+                let _ = writeln!(err, "zlom: {name}: uruchomienie {interp}: {e}");
+                126
+            }
+        });
+    }
+    let Some(lang) = lang else {
+        // Obcy shebang, interpretera brak i języka nie tłumaczymy.
+        let interp = shebang_interpreter(&content).unwrap_or_default();
+        let _ = writeln!(
+            err,
+            "zlom: {name}: interpreter z shebanga ({interp}) nie jest dostępny w PATH; \
+             zainstaluj go albo uruchom plik ręcznie właściwym interpreterem"
+        );
+        return Some(126);
+    };
+    let short = translations::cli::short_name(lang);
+    if !autotranslate_enabled(shell) {
+        let _ = writeln!(
+            err,
+            "zlom: {name}: plik {lang}; auto-tłumaczenie wyłączone \
+             (ZLOM_NO_AUTOTRANSLATE=1); uruchom ręcznie: {short}2rust --run {name}"
+        );
+        return Some(126);
+    }
+    // Konflikt języka: automatycznie X2rust --run.
+    let _ = writeln!(
+        err,
+        "zlom: {name}: plik {lang} — auto-tłumaczenie {short}2rust --run \
+         (wyłącz: ZLOM_NO_AUTOTRANSLATE=1)"
+    );
+    let rust_source = if lang == Language::Rust {
+        strip_shebang(&content).to_string()
+    } else {
+        match translations::translate(strip_shebang(&content), lang, Language::Rust) {
+            Ok(text) => text,
+            Err(e) => {
+                let _ = writeln!(err, "zlom: {name}: błąd tłumaczenia {lang} -> rust: {e}");
+                return Some(1);
+            }
+        }
+    };
+    Some(run_translated(shell, &rust_source, args, err))
+}
+
+/// Podpowiedź przy nieznalezionej komendzie: plik o tej nazwie
+/// z obcym rozszerzeniem w bieżącym katalogu albo w PATH.
+pub fn not_found_hint(shell: &Shell, name: &str) -> Option<String> {
+    if name.contains('/') {
+        return None;
+    }
+    let exts = ["py", "rb", "js", "kt", "c", "cpp"];
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from(".")];
+    if let Some(path) = shell.get_var("PATH") {
+        dirs.extend(path.split(':').filter(|d| !d.is_empty() && *d != ".").map(PathBuf::from));
+    }
+    for dir in dirs {
+        for ext in exts {
+            let candidate = dir.join(format!("{name}.{ext}"));
+            if candidate.is_file() {
+                let lang = foreign_language(&candidate.to_string_lossy())?;
+                let short = translations::cli::short_name(lang);
+                return Some(format!(
+                    "zlom: podpowiedź: istnieje {}; uruchom ./{} albo {short}2rust --run {}",
+                    candidate.display(),
+                    candidate.file_name()?.to_string_lossy(),
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod auto_tests {
+    use super::*;
+
+    #[test]
+    fn foreign_extensions() {
+        assert_eq!(foreign_language("skrypt.py"), Some(Language::Python));
+        assert_eq!(foreign_language("./a/b.rb"), Some(Language::Ruby));
+        assert_eq!(foreign_language("x.js"), Some(Language::JavaScript));
+        assert_eq!(foreign_language("x.kt"), Some(Language::Kotlin));
+        assert_eq!(foreign_language("x.cpp"), Some(Language::Cpp));
+        assert_eq!(foreign_language("x.cc"), Some(Language::Cpp));
+        assert_eq!(foreign_language("skrypt.zlom"), None);
+        assert_eq!(foreign_language("Makefile"), None);
+    }
+
+    #[test]
+    fn shebang_language_detection() {
+        assert_eq!(
+            shebang_language("#!/usr/bin/env python3\nprint(1)\n"),
+            Some(Language::Python)
+        );
+        assert_eq!(
+            shebang_language("#!/usr/bin/env -S ruby -w\nputs 1\n"),
+            Some(Language::Ruby)
+        );
+        assert_eq!(shebang_language("#!/bin/bash\necho hi\n"), None);
+        assert!(foreign_shebang("#!/usr/bin/env perl\nprint 1\n"));
+        assert!(!foreign_shebang("#!/bin/sh\necho hi\n"));
+        assert!(!foreign_shebang("echo hi\n"));
+        assert_eq!(
+            shebang_command("#!/usr/bin/env -S python3 -u\n"),
+            Some(("python3".to_string(), vec!["-u".to_string()]))
+        );
+    }
+
+    #[test]
+    fn shebang_parsing() {
+        assert_eq!(
+            shebang_interpreter("#!/usr/bin/env python3\nprint(1)\n").as_deref(),
+            Some("python3")
+        );
+        assert_eq!(
+            shebang_interpreter("#!/bin/ruby\nputs 1\n").as_deref(),
+            Some("/bin/ruby")
+        );
+        assert_eq!(shebang_interpreter("print(1)\n"), None);
+        assert_eq!(strip_shebang("#!/bin/x\nprint(1)\n"), "print(1)\n");
     }
 }

@@ -649,7 +649,7 @@ fn job_control_stop_bg_fg() {
     // Zakończone zadanie: jobs pokazuje Done raz.
     let out = zlom("sleep 0.1 & sleep 0.4; jobs; jobs; echo koniec");
     let text = stdout(&out);
-    assert_eq!(text.matches("Done (0)").count(), 1, "wynik: {text}");
+    assert_eq!(text.matches("Zakończone (0)").count(), 1, "wynik: {text}");
 }
 
 #[test]
@@ -778,10 +778,414 @@ fn trap_exit_and_int_listing() {
 }
 
 #[test]
-fn version_is_0_2_0() {
+fn version_is_0_4_0() {
     let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
         .arg("--version")
         .output()
         .unwrap();
-    assert_eq!(stdout(&out), "zlom 0.2.0\n");
+    assert_eq!(stdout(&out), "zlom 0.4.0\n");
+}
+
+fn zlom_in(dir: &std::path::Path, command: &str, envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zlom"));
+    cmd.arg("-c").arg(command).current_dir(dir);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("nie udało się uruchomić zlom")
+}
+
+fn auto_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("zlom-auto-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn auto_translate_python_file_direct() {
+    // Konflikt języka: ./skrypt.py bez shebanga uruchamia się
+    // automatycznie przez py2rust --run.
+    let dir = auto_dir("py");
+    std::fs::write(dir.join("skrypt.py"), "print(40 + 2)\n").unwrap();
+    let out = zlom_in(&dir, "./skrypt.py", &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "42\n");
+    // Sama nazwa pliku też działa.
+    let out = zlom_in(&dir, "skrypt.py", &[]);
+    assert_eq!(stdout(&out), "42\n");
+    // zlom skrypt.py jako argument.
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("skrypt.py")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "42\n");
+    // source pliku obcego języka: podproces, ten sam wynik.
+    let out = zlom_in(&dir, "source skrypt.py", &[]);
+    assert_eq!(stdout(&out), "42\n");
+}
+
+#[test]
+fn auto_translate_disabled_by_env() {
+    let dir = auto_dir("off");
+    std::fs::write(dir.join("skrypt.py"), "print(42)\n").unwrap();
+    let out = zlom_in(&dir, "./skrypt.py", &[("ZLOM_NO_AUTOTRANSLATE", "1")]);
+    assert_eq!(out.status.code(), Some(126));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ZLOM_NO_AUTOTRANSLATE"), "{stderr}");
+    assert!(stderr.contains("py2rust --run"), "{stderr}");
+}
+
+#[test]
+fn auto_translate_ruby_and_js_files() {
+    let dir = auto_dir("rbjs");
+    std::fs::write(dir.join("a.rb"), "puts 40 + 2\n").unwrap();
+    std::fs::write(dir.join("b.js"), "console.log(40 + 2);\n").unwrap();
+    let out = zlom_in(&dir, "./a.rb; ./b.js", &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "42\n42\n");
+}
+
+#[test]
+fn not_found_hint_names_foreign_file() {
+    let dir = auto_dir("hint");
+    std::fs::write(dir.join("narzedzie.py"), "print(1)\n").unwrap();
+    let out = zlom_in(&dir, "narzedzie", &[]);
+    assert_eq!(out.status.code(), Some(127));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("py2rust --run"), "{stderr}");
+}
+
+// ---------------------------------------------------------------------------
+// v0.3.0 część A: język (assoc, nameref, extglob, read -s/-t, alias po
+// operatorach, BASH_REMATCH, coproc, printf -v, cola, obcy shebang)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn associative_arrays() {
+    let out = zlom(
+        "declare -A map; map[key]=val; map[drugi]=2; \
+         echo \"${map[key]} ${#map[@]}\"; echo \"${!map[@]}\"; echo \"${map[@]}\"; \
+         unset map[key]; echo \"${#map[@]} ${map[drugi]}\"",
+    );
+    // Klucze/wartości w kolejności posortowanej (deterministycznie).
+    assert_eq!(stdout(&out), "val 2\ndrugi key\n2 val\n1 2\n");
+    let out = zlom(
+        "declare -A m=([a]=1 [b]=2); echo \"${m[a]}${m[b]} ${#m[@]}\"; declare -p m; \
+         m=([c]=3); echo \"${#m[@]} ${m[c]} ${m[a]:-brak}\"; \
+         k=c; echo \"${m[$k]}\"; ((m[c]++)); echo \"${m[c]}\"",
+    );
+    assert_eq!(
+        stdout(&out),
+        "12 2\ndeclare -A m=([a]='1' [b]='2')\n1 3 brak\n3\n4\n"
+    );
+    let out = zlom(
+        "declare -A m; k=klucz; m[$k]=v; m[\"a b\"]=1; echo \"${m[klucz]} ${m[\"a b\"]}\"",
+    );
+    assert_eq!(stdout(&out), "v 1\n");
+    // local -A i migawka podpowłoki nie psują mapy globalnej.
+    let out = zlom(
+        "declare -A m=([a]=global); f() { local -A m=([a]=local [b]=2); \
+         echo \"f:${m[a]} ${#m[@]}\"; }; f; echo \"po:${m[a]} ${#m[@]}\"; \
+         x=$(m[a]=sub; echo ${m[a]}); echo \"sub:$x ${m[a]}\"",
+    );
+    assert_eq!(stdout(&out), "f:local 2\npo:global 1\nsub:sub global\n");
+}
+
+#[test]
+fn nameref_read_write_unset() {
+    let out = zlom(
+        "x=stara; declare -n ref=x; echo $ref; ref=nowa; echo $x; \
+         declare -n ref; unset -n ref; echo \"ref=[$ref] x=$x\"",
+    );
+    assert_eq!(stdout(&out), "stara\nnowa\ndeclare -n ref='x'\nref=[] x=nowa\n");
+    // unset ref bez -n usuwa cel, nameref zostaje.
+    let out = zlom("y=1; declare -n r=y; unset r; echo \"y=[$y]\"; r=2; echo \"y=$y\"");
+    assert_eq!(stdout(&out), "y=[]\ny=2\n");
+    // Nameref do tablicy i mapy.
+    let out = zlom(
+        "arr=(a b c); declare -n r=arr; echo \"${r[1]} ${r[@]}\"; r[1]=B; echo \"${arr[@]}\"; \
+         declare -A m=([k]=v); declare -n rm=m; echo \"${rm[k]} ${!rm[@]}\"; \
+         rm[k]=v2; echo ${m[k]}; echo ${!rm}",
+    );
+    assert_eq!(stdout(&out), "b a b c\na B c\nv k\nv2\nm\n");
+}
+
+#[test]
+fn extglob_glob_case_cond() {
+    let out = zlom(
+        "for w in abc abd a c xyz; do case $w in \
+           @(abc|abd)) echo \"at:$w\";; ?(a)) echo \"q:$w\";; \
+           !(x*)) echo \"not:$w\";; *) echo \"star:$w\";; esac; done",
+    );
+    assert_eq!(stdout(&out), "at:abc\nat:abd\nq:a\nnot:c\nstar:xyz\n");
+    let out = zlom(
+        "[[ abbb == a+(b) ]] && echo plus; [[ aaa == *(a) ]] && echo star; \
+         [[ \"\" == ?(a) ]] && echo q-empty; [[ file.md == !(*.txt) ]] && echo not-ok; \
+         [[ file.txt == !(*.txt) ]] || echo not-reject; \
+         [[ abc == @(a|b)* ]] && echo prefix",
+    );
+    assert_eq!(
+        stdout(&out),
+        "plus\nstar\nq-empty\nnot-ok\nnot-reject\nprefix\n"
+    );
+    let dir = temp_dir("extglob");
+    for name in ["a.txt", "b.md", "c.txt", "ab.txt"] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    let out = zlom_in(
+        &dir,
+        "echo @(*.txt|*.md); echo !(*.txt); echo +(a|b).txt; echo ?(a).txt",
+        &[],
+    );
+    assert_eq!(
+        stdout(&out),
+        "a.txt ab.txt b.md c.txt\nb.md\na.txt ab.txt\na.txt\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn read_silent_timeout_prompt() {
+    // -p prompt na stderr, -s poza tty po prostu czyta.
+    let out = zlom_stdin("read -s -p 'Haslo: ' p; echo \"p=$p\"", "sekret\n");
+    assert_eq!(stdout(&out), "p=sekret\n");
+    assert!(stderr(&out).contains("Haslo: "));
+    // -t z danymi na czas: status 0.
+    let out = zlom_stdin("read -t 2 x; echo \"rc=$? x=$x\"", "abc\n");
+    assert_eq!(stdout(&out), "rc=0 x=abc\n");
+    // -t bez danych (otwarty potok ze sleep): status 142 (>128).
+    let out = zlom("read -t 0.2 x < <(sleep 1); echo rc=$?");
+    assert_eq!(stdout(&out), "rc=142\n");
+    // Częściowe dane przed timeoutem trafiają do zmiennej.
+    let out = zlom("read -t 0.3 x < <(printf czes; sleep 1); echo \"rc=$? x=$x\"");
+    assert_eq!(stdout(&out), "rc=142 x=czes\n");
+}
+
+#[test]
+fn alias_after_operators_same_line() {
+    let out = zlom(
+        "alias hi='echo czesc'; hi && hi; false || hi; echo x | hi; \
+         alias yo='echo yo' && yo; alias zz='echo zz' | zz; \
+         true && alias ww='echo ww' && ww",
+    );
+    assert_eq!(stdout(&out), "czesc\nczesc\nczesc\nczesc\nyo\nzz\nww\n");
+    // Krótkie spięcie &&/|| i set -e z łańcuchem segmentów.
+    let out = zlom("false && echo nie; echo po; set -e; false && echo nie2; echo koniec");
+    assert_eq!(stdout(&out), "po\nkoniec\n");
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn bash_rematch_capture_groups() {
+    let out = zlom(
+        "x=123-45; if [[ $x =~ ^([0-9]+)-([0-9]+)$ ]]; then \
+           echo \"all=${BASH_REMATCH[0]} a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} n=${#BASH_REMATCH[@]}\"; fi; \
+         [[ abc =~ ^z ]] || echo \"no-match n=${#BASH_REMATCH[@]}\"",
+    );
+    assert_eq!(stdout(&out), "all=123-45 a=123 b=45 n=3\nno-match n=0\n");
+    let out = zlom(
+        "if [[ jan@firma.pl =~ ^([a-z]+)@([a-z]+)\\.([a-z]+)$ ]]; then \
+           echo \"${BASH_REMATCH[1]}|${BASH_REMATCH[2]}|${BASH_REMATCH[3]}\"; fi; \
+         [[ a1b2 =~ ([0-9]) ]] && echo \"digit=${BASH_REMATCH[1]}\"",
+    );
+    assert_eq!(stdout(&out), "jan|firma|pl\ndigit=1\n");
+}
+
+#[test]
+fn coproc_basic_and_named() {
+    let out = zlom(
+        "coproc cat; echo \"pid-ok:$([[ $COPROC_PID -gt 0 ]] && echo tak)\"; \
+         echo hello >&${COPROC[1]}; read line <&${COPROC[0]}; echo \"got:$line\"; \
+         kill $COPROC_PID",
+    );
+    assert_eq!(stdout(&out), "pid-ok:tak\ngot:hello\n");
+    let out = zlom(
+        "coproc MOJ { while read l; do echo \"echo:$l\"; done; }; \
+         echo abc >&${MOJ[1]}; read -u ${MOJ[0]} line; echo \"got:$line\"; \
+         kill $MOJ_PID; wait $MOJ_PID; echo rc=$?",
+    );
+    assert_eq!(stdout(&out), "got:echo:abc\nrc=143\n");
+}
+
+#[test]
+fn printf_v_targets() {
+    let out = zlom(
+        "printf -v v '%s-%d' x 3; echo $v; \
+         declare -A m; printf -v 'm[klucz]' '%s' wartosc; echo ${m[klucz]}; \
+         y=stara; declare -n r=y; printf -v r '%s' nowa; echo $y",
+    );
+    assert_eq!(stdout(&out), "x-3\nwartosc\nnowa\n");
+}
+
+#[test]
+fn cola_builtin_passthrough_and_hint() {
+    // Brak cola w PATH: polska podpowiedź i status 127.
+    let empty = temp_dir("cola-empty");
+    let out = zlom_env(
+        "cola --help; echo rc=$?",
+        &[("PATH", empty.to_string_lossy().as_ref())],
+    );
+    assert!(stdout(&out).contains("rc=127"), "wynik: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("nie znaleziono programu `cola`"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("cargo build --release"));
+    std::fs::remove_dir_all(&empty).ok();
+    // cola w PATH: passthrough z argumentami i statusem.
+    let dir = temp_dir("cola-bin");
+    let fake = dir.join("cola");
+    std::fs::write(&fake, "#!/bin/sh\necho \"cola-fake:$@\"\nexit 7\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = zlom_env("cola sync --help; echo rc=$?", &[("PATH", &path)]);
+    assert_eq!(stdout(&out), "cola-fake:sync --help\nrc=7\n");
+    let out = zlom("help cola");
+    assert!(stdout(&out).contains("RDZA/COLA"), "wynik: {}", stdout(&out));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn foreign_shebang_without_extension() {
+    // Interpreter z shebanga obecny: natywnie przez ./plik, source
+    // i `zlom plik` (bez obcego rozszerzenia).
+    let python_ok = Command::new("python3")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !python_ok {
+        eprintln!("pomijam foreign_shebang: brak python3");
+        return;
+    }
+    let dir = temp_dir("shebang");
+    let tool = dir.join("narzedzie");
+    std::fs::write(&tool, "#!/usr/bin/env python3\nprint(40 + 2)\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = zlom_in(&dir, "./narzedzie; source narzedzie", &[]);
+    assert_eq!(stdout(&out), "42\n42\n", "stderr: {}", stderr(&out));
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg(&tool)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "42\n");
+    // Argumenty przez `zlom plik args`.
+    let with_arg = dir.join("zarg");
+    std::fs::write(
+        &with_arg,
+        "#!/usr/bin/env python3\nimport sys\nprint(sys.argv[1])\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg(&with_arg)
+        .arg("witaj")
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "witaj\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn foreign_shebang_missing_interpreter_translates() {
+    // Shebang wskazuje nieistniejący interpreter Pythona: plik bez
+    // rozszerzenia idzie przez auto-tłumaczenie zamiast do parsera
+    // powłoki. Wymaga rustc (jak translate --run).
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let available = Command::new(&rustc)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !available {
+        eprintln!("pomijam shebang-translate: brak rustc ({rustc})");
+        return;
+    }
+    let dir = temp_dir("shebang-translate");
+    let tool = dir.join("narzedzie");
+    std::fs::write(
+        &tool,
+        "#!/usr/bin/env python3.99-zlom-brak\nprint(40 + 2)\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = zlom_in(&dir, "./narzedzie", &[("RUSTC", &rustc)]);
+    assert_eq!(stdout(&out), "42\n", "stderr: {}", stderr(&out));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn config_rdza_alias_and_env_in_repl() {
+    use std::io::Write;
+    let home = temp_dir("config-home");
+    let cfg_dir = home.join(".zlom");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.rdza"),
+        "shell { theme = \"color\" }\nalias { witaj = \"echo czesc-z-configu\" }\nenv { ZLOM_TEST_ENV = \"z-pliku\" }\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(cfg_dir.join("config.rdza"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .env("HOME", &home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"witaj\necho $ZLOM_TEST_ENV $ZLOM_THEME\nconfig path\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = stdout(&out);
+    assert!(text.contains("czesc-z-configu"), "{text} stderr: {}", stderr(&out));
+    assert!(text.contains("z-pliku color"), "{text}");
+    assert!(text.contains("config.rdza"), "{text}");
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn i18n_english_command_not_found() {
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("-c")
+        .arg("nie-ma-takiej-komendy-zlom")
+        .env("ZLOM_LANG", "en")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(127));
+    assert!(stderr(&out).contains("command not found"), "{}", stderr(&out));
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("-c")
+        .arg("nie-ma-takiej-komendy-zlom")
+        .env("ZLOM_LANG", "pl")
+        .output()
+        .unwrap();
+    assert!(stderr(&out).contains("nie znaleziono komendy"), "{}", stderr(&out));
+}
+
+#[test]
+fn tui_without_tty_is_clear_error() {
+    let out = zlom("tui");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("tui"), "{}", stderr(&out));
 }

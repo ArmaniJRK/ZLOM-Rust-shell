@@ -109,7 +109,7 @@ fn part_quoted(part: &Part) -> bool {
 fn escape_pattern(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '@' | '!' | '+') {
             out.push('\\');
         }
         out.push(c);
@@ -163,7 +163,8 @@ impl FieldBuilder {
             }
             return;
         }
-        for c in text.chars() {
+        let text_chars: Vec<char> = text.chars().collect();
+        for (idx, c) in text_chars.iter().copied().enumerate() {
             if ifs.contains(&c) {
                 if c == ' ' || c == '\t' || c == '\n' {
                     // Biały IFS: ciągi zwijają się, brzegowe nie robią pól.
@@ -180,7 +181,10 @@ impl FieldBuilder {
             } else {
                 let field = self.ensure_current();
                 field.text.push(c);
-                if matches!(c, '*' | '?' | '[') {
+                if matches!(c, '*' | '?' | '[')
+                    || (matches!(c, '@' | '!' | '+')
+                        && text_chars.get(idx + 1) == Some(&'('))
+                {
                     field.glob = true;
                 }
             }
@@ -597,7 +601,13 @@ fn param_length(shell: &mut Shell, rest: &str) -> usize {
             if name.chars().all(|c| c.is_ascii_digit()) {
                 shell.positional().len()
             } else {
-                shell.arrays.get(&name).map(|a| a.len()).unwrap_or(0)
+                let resolved = shell.resolve_name(&name);
+                shell
+                    .assoc
+                    .get(&resolved)
+                    .map(|m| m.len())
+                    .or_else(|| shell.arrays.get(&resolved).map(|a| a.len()))
+                    .unwrap_or(0)
             }
         }
         _ => {
@@ -620,11 +630,17 @@ fn eval_indirect(shell: &mut Shell, rest: &str) -> Option<Expanded> {
                     Expanded::Multi(indices)
                 });
             }
-            let indices: Vec<String> = shell
-                .arrays
-                .get(&name)
-                .map(|a| a.keys().map(|i| i.to_string()).collect())
-                .unwrap_or_default();
+            let resolved = shell.resolve_name(&name);
+            let indices: Vec<String> = if let Some(map) = shell.assoc.get(&resolved) {
+                // ${!map[@]} — klucze tablicy asocjacyjnej (posortowane).
+                map.keys().cloned().collect()
+            } else {
+                shell
+                    .arrays
+                    .get(&resolved)
+                    .map(|a| a.keys().map(|i| i.to_string()).collect())
+                    .unwrap_or_default()
+            };
             return Some(if subscript.as_deref() == Some("*") {
                 Expanded::Single(indices.join(&ifs_joiner(shell)))
             } else {
@@ -637,6 +653,8 @@ fn eval_indirect(shell: &mut Shell, rest: &str) -> Option<Expanded> {
                 .vars
                 .keys()
                 .chain(shell.arrays.keys())
+                .chain(shell.assoc.keys())
+                .chain(shell.namerefs.keys())
                 .filter(|n| n.starts_with(&name))
                 .cloned()
                 .collect();
@@ -647,6 +665,12 @@ fn eval_indirect(shell: &mut Shell, rest: &str) -> Option<Expanded> {
             } else {
                 Expanded::Multi(names)
             });
+        }
+        // ${!ref} dla namerefa: nazwa celu (jak w bashu).
+        if subscript.is_none() && tail.is_empty() {
+            if let Some(target) = shell.namerefs.get(&name) {
+                return Some(Expanded::Single(target.clone()));
+            }
         }
         // ${!nazwa} — wartość zmiennej, której nazwa jest wartością `nazwa`.
         if subscript.is_none() && tail.is_empty() && crate::lexer::is_valid_name(&name) {
@@ -773,6 +797,52 @@ fn base_value(shell: &mut Shell, name: &str, subscript: Option<&str>) -> BaseVal
             expanded: Expanded::Single(value),
         };
     }
+    // Nameref: ${ref[...]} czyta cel; tablica asocjacyjna ma własne
+    // wartości/klucze zamiast indeksów liczbowych.
+    if subscript.is_none() && shell.namerefs.contains_key(name) {
+        let value = shell.get_var(name).unwrap_or("").to_string();
+        return BaseVal {
+            is_null: value.is_empty(),
+            is_set: shell.is_set(name),
+            expanded: Expanded::Single(value),
+        };
+    }
+    let resolved_name = shell.resolve_name(name);
+    let name = resolved_name.as_str();
+    if let Some(map) = shell.assoc.get(name).cloned() {
+        return match subscript {
+            Some("@") => BaseVal {
+                is_set: true,
+                is_null: map.is_empty(),
+                expanded: Expanded::Multi(map.values().cloned().collect()),
+            },
+            Some("*") => {
+                let joined = map.values().cloned().collect::<Vec<_>>().join(&ifs_joiner(shell));
+                BaseVal {
+                    is_set: true,
+                    is_null: joined.is_empty(),
+                    expanded: Expanded::Single(joined),
+                }
+            }
+            Some(key_text) => {
+                let key = expand_fragment(shell, key_text);
+                let value = map.get(&key).cloned().unwrap_or_default();
+                BaseVal {
+                    is_set: map.contains_key(&key),
+                    is_null: value.is_empty(),
+                    expanded: Expanded::Single(value),
+                }
+            }
+            None => {
+                let value = map.get("0").cloned().unwrap_or_default();
+                BaseVal {
+                    is_set: true,
+                    is_null: value.is_empty(),
+                    expanded: Expanded::Single(value),
+                }
+            }
+        };
+    }
     match subscript {
         Some("@") => {
             let values: Vec<String> = shell
@@ -848,6 +918,8 @@ fn base_value(shell: &mut Shell, name: &str, subscript: Option<&str>) -> BaseVal
             }
         }
         None => {
+            // Oryginalna nazwa (nie rozwiązana) dla namerefa z celem
+            // indeksowanym; dla zwykłej zmiennej to ta sama wartość.
             let value = shell.get_var(name).unwrap_or("").to_string();
             BaseVal {
                 is_null: value.is_empty(),
@@ -869,6 +941,15 @@ fn eval_index(shell: &mut Shell, text: &str) -> Option<i64> {
 }
 
 fn assign_param(shell: &mut Shell, name: &str, subscript: Option<&str>, value: &str) {
+    if shell.is_assoc(name) {
+        if let Some(key_text) = subscript {
+            if key_text != "@" && key_text != "*" {
+                let key = expand_fragment(shell, key_text);
+                shell.set_assoc_elem(name, &key, value);
+                return;
+            }
+        }
+    }
     match subscript {
         Some(index_text) if index_text != "@" && index_text != "*" => {
             if let Some(idx) = eval_index(shell, index_text)
@@ -1296,6 +1377,7 @@ pub fn has_glob_chars(text: &str) -> bool {
         match chars[i] {
             '\\' => i += 2,
             '*' | '?' => return true,
+            '@' | '!' | '+' if chars.get(i + 1) == Some(&'(') => return true,
             '[' => {
                 if chars[i + 1..].contains(&']') {
                     return true;
@@ -1473,7 +1555,8 @@ fn collect_subdirs(
     }
 }
 
-/// Dopasowanie wzorca z `* ? [...]` (i `\` jako ucieczką) do tekstu.
+/// Dopasowanie wzorca z `* ? [...]`, extglob `?(...) *(...) +(...)`
+/// `@(...) !(...)` (i `\` jako ucieczką) do tekstu.
 /// `*` pasuje też do `/` i kropki na początku — reguła ukrytych plików
 /// należy do globu po katalogach, nie do wzorca (case, [[ == ]]).
 pub fn pattern_match(pattern: &str, text: &str) -> bool {
@@ -1484,6 +1567,19 @@ pub fn pattern_match(pattern: &str, text: &str) -> bool {
 
 fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize) -> bool {
     while pi < p.len() {
+        // extglob: ?(...) *(...) +(...) @(...) !(...) z alternatywami |.
+        // Działa w globie, case i [[ == ]] (wszystkie idą przez ten
+        // matcher). Zagnieżdżenie i klasy [...] w środku są obsługiwane.
+        if matches!(p[pi], '?' | '*' | '+' | '@' | '!')
+            && p.get(pi + 1) == Some(&'(')
+        {
+            if let Some((alternatives, next_pi)) = parse_extglob(p, pi) {
+                return match_extglob(p[pi], &alternatives, p, next_pi, t, ti);
+            }
+            // Brak zamykającego ): znak jest literalny (jak w bashu
+            // dla niekompletnego extgloba wzorzec po prostu nie pasuje
+            // do niczego sensownego; tu idziemy ścieżką zwykłą).
+        }
         match p[pi] {
             '*' => {
                 while pi < p.len() && p[pi] == '*' {
@@ -1546,6 +1642,155 @@ fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize) -> bool {
     }
     ti == t.len()
 }
+
+/// Parsuje grupę extglob od pozycji operatora (`@` w `@(a|b)`).
+/// Zwraca alternatywy (jako wzorce) i pozycję za zamykającym `)`.
+fn parse_extglob(p: &[char], pi: usize) -> Option<(Vec<Vec<char>>, usize)> {
+    // p[pi] = operator, p[pi+1] = '('
+    let mut depth = 0i32;
+    let mut i = pi + 1;
+    let mut alternatives: Vec<Vec<char>> = Vec::new();
+    let mut current: Vec<char> = Vec::new();
+    while i < p.len() {
+        let c = p[i];
+        match c {
+            '\\' if i + 1 < p.len() => {
+                current.push(c);
+                current.push(p[i + 1]);
+                i += 2;
+            }
+            '[' => {
+                // Klasa znaków w całości (nawiasy/| w środku literalne).
+                let start = i;
+                i += 1;
+                if i < p.len() && matches!(p[i], '!' | '^') {
+                    i += 1;
+                }
+                if i < p.len() && p[i] == ']' {
+                    i += 1;
+                }
+                while i < p.len() && p[i] != ']' {
+                    i += 1;
+                }
+                if i < p.len() {
+                    i += 1;
+                }
+                current.extend_from_slice(&p[start..i]);
+            }
+            '(' => {
+                depth += 1;
+                if depth > 1 {
+                    current.push(c);
+                }
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    alternatives.push(current);
+                    return Some((alternatives, i + 1));
+                }
+                current.push(c);
+                i += 1;
+            }
+            '|' if depth == 1 => {
+                alternatives.push(std::mem::take(&mut current));
+                i += 1;
+            }
+            _ => {
+                current.push(c);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Czy któraś alternatywa extgloba pasuje w całości do t[ti..end].
+fn extglob_alt_matches(alternatives: &[Vec<char>], t: &[char], ti: usize, end: usize) -> bool {
+    alternatives
+        .iter()
+        .any(|alt| match_here(alt, 0, &t[ti..end], 0))
+}
+
+fn match_extglob(
+    op: char,
+    alternatives: &[Vec<char>],
+    p: &[char],
+    rest_pi: usize,
+    t: &[char],
+    ti: usize,
+) -> bool {
+    match op {
+        '@' => match_extglob_repeat(alternatives, 1, Some(1), p, rest_pi, t, ti, 0),
+        '?' => match_extglob_repeat(alternatives, 0, Some(1), p, rest_pi, t, ti, 0),
+        '*' => match_extglob_repeat(alternatives, 0, None, p, rest_pi, t, ti, 0),
+        '+' => match_extglob_repeat(alternatives, 1, None, p, rest_pi, t, ti, 0),
+        '!' => {
+            // !(wzorce): dowolny fragment, który NIE pasuje w całości
+            // do żadnej alternatywy; reszta wzorca musi pasować dalej.
+            for end in ti..=t.len() {
+                if !extglob_alt_matches(alternatives, t, ti, end)
+                    && match_here(p, rest_pi, t, end)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_extglob_repeat(
+    alternatives: &[Vec<char>],
+    min: usize,
+    max: Option<usize>,
+    p: &[char],
+    rest_pi: usize,
+    t: &[char],
+    ti: usize,
+    count: usize,
+) -> bool {
+    // Najpierw próbuj kolejnego powtórzenia (dłuższe dopasowania),
+    // potem resztę wzorca — kolejność nie wpływa na wynik bool,
+    // bo sprawdzamy wszystkie podziały (backtracking).
+    if max.map(|m| count < m).unwrap_or(true) {
+        for end in (ti..=t.len()).rev() {
+            if end == ti && count >= min && min > 0 {
+                // Puste powtórzenie po spełnieniu minimum nic nie wnosi
+                // i zapętliłoby rekurencję dla *(...) / +(...) z pustą
+                // alternatywą.
+                continue;
+            }
+            if extglob_alt_matches(alternatives, t, ti, end) {
+                if end == ti {
+                    // Pusta alternatywa: liczy się jako jedno
+                    // powtórzenie, dalej tylko reszta wzorca.
+                    if count + 1 >= min && match_here(p, rest_pi, t, ti) {
+                        return true;
+                    }
+                    continue;
+                }
+                if match_extglob_repeat(
+                    alternatives,
+                    min,
+                    max,
+                    p,
+                    rest_pi,
+                    t,
+                    end,
+                    count + 1,
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    count >= min && match_here(p, rest_pi, t, ti)
+}
+
 
 /// Klasa znaków `[...]` od pozycji `pi` (znak `[`), z klasami POSIX
 /// `[:alpha:]` itd. Zwraca (czy pasuje, pozycja za `]`).
@@ -1720,6 +1965,49 @@ mod tests {
         assert!(pattern_match("[[:digit:]]+", "5+"));
         assert!(pattern_match(r"\*", "*"));
         assert!(!pattern_match(r"\*", "x"));
+    }
+
+    #[test]
+    fn extglob_pattern_matching() {
+        assert!(pattern_match("@(abc|abd)", "abd"));
+        assert!(!pattern_match("@(abc|abd)", "ab"));
+        assert!(pattern_match("?(a)", ""));
+        assert!(pattern_match("?(a)", "a"));
+        assert!(!pattern_match("?(a)", "aa"));
+        assert!(pattern_match("*(ab)", "ababab"));
+        assert!(pattern_match("*(ab)", ""));
+        assert!(pattern_match("+(ab)", "abab"));
+        assert!(!pattern_match("+(ab)", ""));
+        assert!(pattern_match("!(*.txt)", "plik.md"));
+        assert!(!pattern_match("!(*.txt)", "plik.txt"));
+        assert!(pattern_match("!(a|b).txt", "c.txt"));
+        assert!(!pattern_match("!(a|b).txt", "a.txt"));
+        assert!(pattern_match("@(@(a|b)|c)", "b"));
+        assert!(pattern_match("a+(b|c)d", "abcbcd"));
+        assert!(has_glob_chars("@(a|b)"));
+        assert!(has_glob_chars("plik!(*.txt)"));
+        assert!(!has_glob_chars("zwykly.txt"));
+    }
+
+    #[test]
+    fn assoc_and_nameref_expansion() {
+        let mut shell = Shell::new(false);
+        shell.assoc.insert(
+            "map".to_string(),
+            [("b".to_string(), "2".to_string()), ("a".to_string(), "1".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        assert_eq!(expand(&mut shell, "${map[a]}"), vec!["1"]);
+        assert_eq!(expand(&mut shell, "${map[@]}"), vec!["1", "2"]);
+        assert_eq!(expand(&mut shell, "${!map[@]}"), vec!["a", "b"]);
+        assert_eq!(expand(&mut shell, "${#map[@]}"), vec!["2"]);
+        shell.set_var("x", "wartosc", false);
+        shell.namerefs.insert("ref".to_string(), "x".to_string());
+        assert_eq!(expand(&mut shell, "$ref"), vec!["wartosc"]);
+        assert_eq!(expand(&mut shell, "${!ref}"), vec!["x"]);
+        shell.set_var("ref", "nowa", false);
+        assert_eq!(shell.get_var("x"), Some("nowa"));
     }
 
     #[test]

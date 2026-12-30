@@ -118,6 +118,11 @@ pub enum CommandKind {
     Cond {
         parts: Vec<CondPart>,
     },
+    /// `coproc [NAZWA] komenda` / `coproc [NAZWA] { ...; }`.
+    Coproc {
+        name: String,
+        body: Box<CommandNode>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -163,6 +168,9 @@ impl CommandNode {
             }
             CommandKind::ArithCmd { expr } => format!("(({expr}))"),
             CommandKind::Cond { .. } => "[[ ... ]]".to_string(),
+            CommandKind::Coproc { name, body } => {
+                format!("coproc {name} {}", body.describe())
+            }
         }
     }
 }
@@ -496,6 +504,7 @@ impl Parser {
                         "while" => return self.parse_while(false),
                         "until" => return self.parse_while(true),
                         "case" => return self.parse_case(),
+                        "coproc" => return self.parse_coproc(),
                         "function" => return self.parse_function_keyword(),
                         "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "in" => {
                             return Err(syntax(format!("nieoczekiwane `{keyword}`")));
@@ -785,6 +794,41 @@ impl Parser {
         }))
     }
 
+    /// `coproc CMD args`, `coproc { cmds; }`, `coproc NAZWA { cmds; }`,
+    /// `coproc NAZWA ( cmds )`. Nazwa jest rozpoznawana tylko przed
+    /// konstrukcją złożoną (jak w bashu); inaczej pierwsze słowo to
+    /// komenda. Domyślna nazwa: COPROC.
+    fn parse_coproc(&mut self) -> Result<CommandNode, ParseError> {
+        self.next(); // coproc
+        self.skip_newlines();
+        let mut name = "COPROC".to_string();
+        if let Some(Token::Word(word)) = self.peek().cloned() {
+            if let Some(candidate) = word.as_unquoted_literal() {
+                if is_valid_name(&candidate)
+                    && matches!(self.peek_at(1), Some(Token::LBrace) | Some(Token::LParen))
+                {
+                    name = candidate;
+                    self.next();
+                    self.skip_newlines();
+                }
+            }
+        }
+        match self.peek() {
+            None => Err(incomplete("brak komendy po coproc")),
+            Some(Token::Semi) | Some(Token::Newline) | Some(Token::And) | Some(Token::Or)
+            | Some(Token::Pipe) | Some(Token::Amp) => {
+                Err(syntax("brak komendy po coproc"))
+            }
+            _ => {
+                let body = self.parse_command()?;
+                Ok(CommandNode::new(CommandKind::Coproc {
+                    name,
+                    body: Box::new(body),
+                }))
+            }
+        }
+    }
+
     fn parse_cond(&mut self) -> Result<CommandNode, ParseError> {
         self.next(); // [[
         let mut parts = Vec::new();
@@ -831,7 +875,8 @@ impl Parser {
     fn finish_redirect(&mut self, op: crate::lexer::RedirOp) -> Result<Redirect, ParseError> {
         let needs_target = matches!(
             op.kind,
-            RedirKind::Read
+            RedirKind::DupWord
+                | RedirKind::Read
                 | RedirKind::Write
                 | RedirKind::Append
                 | RedirKind::ReadWrite
@@ -983,6 +1028,18 @@ pub fn split_assignment(word: &Word) -> Option<Assignment> {
         Part::Lit { text, quoted: false } => text,
         _ => return None,
     };
+    // Indeks z częściami słowa: map[$k]=v, map["a b"]=v, arr[$i]=v —
+    // pierwszy literał to tylko `nazwa[`, reszta stoi w kolejnych
+    // częściach. Rekonstruujemy tekst indeksu do ekspansji.
+    if !text.contains('=') {
+        if let Some(open) = text.find('[') {
+            let name = &text[..open];
+            if is_valid_name(name) && open + 1 == text.len() {
+                return split_assignment_subscript(word, name);
+            }
+        }
+        return None;
+    }
     let eq = text.find('=')?;
     let lhs = &text[..eq];
     let (name, index, append) = parse_assign_lhs(lhs)?;
@@ -1015,6 +1072,68 @@ pub fn split_assignment(word: &Word) -> Option<Assignment> {
         append,
         value: AssignValue::Scalar(Word { parts: value_parts }),
     })
+}
+
+/// `nazwa[indeks]=wartość`, gdy indeks zawiera $zmienną albo
+/// cytowanie (części słowa poza pierwszym literałem).
+fn split_assignment_subscript(word: &Word, name: &str) -> Option<Assignment> {
+    let mut index = String::new();
+    for (idx, part) in word.parts.iter().enumerate().skip(1) {
+        if let Part::Lit { text, quoted: false } = part {
+            if let Some(close) = text.find("]=") {
+                index.push_str(&text[..close]);
+                let mut value_parts = Vec::new();
+                let rest = &text[close + 2..];
+                if !rest.is_empty() {
+                    value_parts.push(Part::Lit {
+                        text: rest.to_string(),
+                        quoted: false,
+                    });
+                }
+                value_parts.extend(word.parts[idx + 1..].iter().cloned());
+                return Some(Assignment {
+                    name: name.to_string(),
+                    index: Some(index),
+                    append: false,
+                    value: AssignValue::Scalar(Word { parts: value_parts }),
+                });
+            }
+            if let Some(close) = text.find("]+=") {
+                index.push_str(&text[..close]);
+                let mut value_parts = Vec::new();
+                let rest = &text[close + 3..];
+                if !rest.is_empty() {
+                    value_parts.push(Part::Lit {
+                        text: rest.to_string(),
+                        quoted: false,
+                    });
+                }
+                value_parts.extend(word.parts[idx + 1..].iter().cloned());
+                return Some(Assignment {
+                    name: name.to_string(),
+                    index: Some(index),
+                    append: true,
+                    value: AssignValue::Scalar(Word { parts: value_parts }),
+                });
+            }
+            index.push_str(text);
+        } else {
+            index.push_str(&part_raw_text(part));
+        }
+    }
+    None
+}
+
+/// Surowy tekst części słowa do rekonstrukcji indeksu przypisania.
+fn part_raw_text(part: &Part) -> String {
+    match part {
+        Part::Lit { text, quoted: true } => format!("\"{text}\""),
+        Part::Lit { text, quoted: false } => text.clone(),
+        Part::Var { name, .. } => format!("${name}"),
+        Part::Param { raw, .. } => format!("${{{raw}}}"),
+        Part::Special { kind, .. } => format!("${kind}"),
+        _ => String::new(),
+    }
 }
 
 fn parse_assign_lhs(lhs: &str) -> Option<(String, Option<String>, bool)> {
@@ -1180,6 +1299,23 @@ mod tests {
             CommandKind::Simple(cmd) => assert_eq!(cmd.words.len(), 6),
             other => panic!("nie prosta komenda: {other:?}"),
         }
+    }
+
+    #[test]
+    fn coproc_forms() {
+        assert!(matches!(
+            first_kind("coproc cat"),
+            CommandKind::Coproc { name, .. } if name == "COPROC"
+        ));
+        assert!(matches!(
+            first_kind("coproc MOJ { cat; }"),
+            CommandKind::Coproc { name, .. } if name == "MOJ"
+        ));
+        assert!(matches!(
+            first_kind("coproc { while read l; do echo $l; done; }"),
+            CommandKind::Coproc { name, .. } if name == "COPROC"
+        ));
+        assert!(parse(tokenize("coproc").unwrap()).is_err());
     }
 
     #[test]

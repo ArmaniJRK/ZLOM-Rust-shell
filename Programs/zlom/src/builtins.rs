@@ -14,9 +14,12 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("break", "break [n] — przerwij pętlę (n poziomów)"),
     ("builtin", "builtin komenda [argumenty] — wymuś builtin"),
     ("cd", "cd [katalog|-|~] — zmień katalog (domyślnie $HOME)"),
+    ("cola", "cola [argumenty] — menedżer pakietów RDZA/COLA z PATH (bez niego: podpowiedź instalacji)"),
+    ("config", "config [init|edit|path] — konfiguracja ~/.zlom/config.rdza (format .rdza): pokaż / utwórz przykład / otwórz w $EDITOR"),
     ("command", "command [-v] komenda — pomiń funkcję/alias"),
+    ("coproc", "coproc [NAZWA] komenda / coproc [NAZWA] { ...; } — proces współbieżny; ${NAZWA[0]} fd czytania, ${NAZWA[1]} fd pisania, $NAZWA_PID"),
     ("continue", "continue [n] — następna iteracja pętli (n poziomów)"),
-    ("declare", "declare [-a|-i|-r|-x|-p|-f] [nazwa[=wartość]...] — deklaracje zmiennych/funkcji"),
+    ("declare", "declare [-a|-A|-n|-i|-r|-x|-p|-f] [nazwa[=wartość]...] — deklaracje; -A tablica asocjacyjna, -n nameref"),
     ("dirs", "dirs — stos katalogów (pushd/popd)"),
     ("disown", "disown [%id...] — usuń zadanie z listy zadań"),
     ("echo", "echo [-n] [-e] [tekst...] — wypisz tekst"),
@@ -36,10 +39,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("local", "local [nazwa[=wartość]...] — zmienne lokalne funkcji"),
     ("mapfile", "mapfile [-t] [tablica] — wczytaj linie stdin do tablicy (też readarray)"),
     ("popd", "popd — wróć do katalogu ze stosu"),
-    ("printf", "printf format [argumenty] — formatowane wyjście %s %d %x %f %c %%"),
+    ("printf", "printf [-v zmienna] format [argumenty] — formatowane wyjście %s %d %x %f %c %%; -v zapisuje do zmiennej"),
     ("pushd", "pushd [katalog] — odłóż katalog na stos i przejdź"),
     ("pwd", "pwd [-L|-P] — bieżący katalog"),
-    ("read", "read [-r] [-p prompt] [-a tablica] [nazwa...] — wczytaj linię ze stdin"),
+    ("read", "read [-r] [-s] [-t sekundy] [-p prompt] [-a tablica] [nazwa...] — wczytaj linię; -s bez echo, -t timeout (status 142)"),
     ("readonly", "readonly [nazwa[=wartość]...] — zmienne tylko do odczytu"),
     ("return", "return [kod] — wróć z funkcji/source"),
     ("set", "set [-- argumenty] / set -e -u -x -o pipefail — parametry i opcje powłoki"),
@@ -48,13 +51,14 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("test", "test wyrażenie / [ wyrażenie ] — -e -f -d -z -n = != -eq -lt ! -a -o"),
     ("time", "time komenda — zmierz czas wykonania (real)"),
     ("translate", "translate [--from J] [--to J] [-o plik] [plik] / translate --run plik.py [args] — tłumacz kodu (translate --help)"),
+    ("tui", "tui — pełnoekranowy przeglądacz: historia / pliki / zadania (Tab, /, Enter, q)"),
     ("trap", "trap ['komenda' EXIT|INT] / trap - EXIT|INT / trap — obsługa wyjścia i Ctrl-C"),
     ("true", "true — zwróć status 0"),
     ("type", "type nazwa... — czym jest nazwa (funkcja/builtin/alias/plik)"),
     ("typeset", "typeset — jak declare"),
     ("unalias", "unalias [-a] nazwa... — usuń aliasy"),
     ("umask", "umask [maska] — maska uprawnień plików"),
-    ("unset", "unset [-f|-v] NAZWA... — usuń zmienne/funkcje (też arr[i])"),
+    ("unset", "unset [-f|-v|-n] NAZWA... — usuń zmienne/funkcje (też arr[i], map[klucz]); -n usuwa sam nameref"),
     ("wait", "wait [%id|pid] — czekaj na zadania w tle"),
     ("which", "which nazwa... — ścieżka komendy w PATH"),
 ];
@@ -113,7 +117,7 @@ pub fn run(
             shell.should_exit = Some(code);
             code
         }
-        "help" => cmd_help(args, out, err),
+        "help" => cmd_help(shell, args, out, err),
         "history" => {
             if args.first().map(|s| s.as_str()) == Some("-c") {
                 shell.history.clear();
@@ -184,11 +188,169 @@ pub fn run(
             0
         }
         "umask" => cmd_umask(args, out, err),
+        "config" => cmd_config(shell, args, out, err),
+        "tui" => cmd_tui(shell, args, out, err),
         "translate" => crate::translate_cmd::cmd_translate(shell, args, out, err),
+        "cola" => cmd_cola(shell, args, err),
         "trap" => cmd_trap(shell, args, out, err),
         _ => return None,
     };
     Some(status)
+}
+
+
+/// `config` — konfiguracja ~/.zlom/config.rdza w formacie .rdza
+/// (z RDZA/COLA): bez argumentów pokazuje skuteczną konfigurację,
+/// `config init` zapisuje przykład (nie nadpisuje), `config edit`
+/// otwiera w $EDITOR (domyślnie vi), `config path` wypisuje ścieżkę.
+fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let home = match shell.get_var("HOME") {
+        Some(home) => home.to_string(),
+        None => {
+            let _ = writeln!(err, "zlom: config: HOME nieustawione");
+            return 1;
+        }
+    };
+    let path = crate::config::config_path(&home);
+    match args.first().map(|s| s.as_str()) {
+        None => {
+            let cfg = crate::config::load(&home);
+            let _ = write!(out, "{}", crate::config::describe(&cfg));
+            0
+        }
+        Some("path") => {
+            let _ = writeln!(out, "{}", path.display());
+            0
+        }
+        Some("init") => {
+            if path.exists() {
+                let _ = writeln!(err, "zlom: config: {} już istnieje, nie nadpisuję", path.display());
+                return 1;
+            }
+            if let Some(parent) = path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    let _ = writeln!(err, "zlom: config: {e}");
+                    return 1;
+                }
+            }
+            match std::fs::write(&path, crate::config::example()) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                    let lang = crate::i18n::language_from(shell.get_var("ZLOM_LANG"), shell.get_var("LANG"));
+                    let _ = writeln!(out, "{}", crate::i18n::trf_lang(lang, "config_written", &[&path.display().to_string()]));
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: config: {e}");
+                    1
+                }
+            }
+        }
+        Some("edit") => {
+            if !path.exists() {
+                let _ = writeln!(err, "zlom: config: brak {}, najpierw: config init", path.display());
+                return 1;
+            }
+            let editor = shell.get_var("EDITOR").unwrap_or("vi").to_string();
+            let mut parts = editor.split_whitespace();
+            let program = parts.next().unwrap_or("vi");
+            let mut command = std::process::Command::new(program);
+            command.args(parts).arg(&path);
+            command.env_clear();
+            for (key, value) in shell.child_env() {
+                command.env(key, value);
+            }
+            match command.status() {
+                Ok(status) => crate::exec::exit_status_code(&status),
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: config edit: {program}: {e}");
+                    126
+                }
+            }
+        }
+        Some(other) => {
+            let _ = writeln!(err, "zlom: config: nieznana opcja: {other} (init|edit|path)");
+            2
+        }
+    }
+}
+
+/// `tui` — pełnoekranowy przeglądacz historii/plików/zadań
+/// (adaptacja TUI z RDZA/COLA, bez crossterma). Enter w Historii
+/// wykonuje komendę, Enter na katalogu w Plikach robi cd.
+fn cmd_tui(shell: &mut Shell, _args: &[String], _out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    match crate::tui::run(shell) {
+        Ok(crate::tui::TuiAction::None) => 0,
+        Ok(crate::tui::TuiAction::Execute(command)) => {
+            crate::exec::run_line_expanded(shell, &command);
+            shell.last_status
+        }
+        Ok(crate::tui::TuiAction::Cd(path)) => {
+            if change_dir(shell, &path, err) { 0 } else { 1 }
+        }
+        Err(e) => {
+            let _ = writeln!(err, "zlom: {e}");
+            1
+        }
+    }
+}
+
+/// `cola ...`: passthrough do binarki `cola` z PATH (menedżer
+/// pakietów RDZA/COLA). Gdy jej nie ma, jasna polska podpowiedź,
+/// jak ją zbudować/zainstalować, i status 127.
+fn cmd_cola(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    match find_in_path(shell, "cola") {
+        Some(path) => {
+            let mut command = std::process::Command::new(&path);
+            command.args(args);
+            command.env_clear();
+            for (key, value) in shell.child_env() {
+                command.env(key, value);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    command.pre_exec(|| {
+                        crate::sys::reset_child_signals();
+                        Ok(())
+                    });
+                }
+            }
+            match command.status() {
+                Ok(status) => crate::exec::exit_status_code(&status),
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: cola: {}: {e}", path.display());
+                    126
+                }
+            }
+        }
+        None => {
+            let _ = writeln!(err, "zlom: cola: nie znaleziono programu `cola` w PATH");
+            let _ = writeln!(
+                err,
+                "COLA to menedżer pakietów z projektu RDZA (Rust). Żeby go używać:"
+            );
+            let _ = writeln!(
+                err,
+                "  1. sklonuj repozytorium RDZA (GitHub: ArmaniJRK/RDZA-manager, GitLab: c4hwdp-group/rdza-rust-packet-manager)"
+            );
+            let _ = writeln!(err, "  2. zbuduj: cargo build --release");
+            let _ = writeln!(
+                err,
+                "  3. dodaj binarkę do PATH, np.: export PATH=\"$PWD/target/release:$PATH\""
+            );
+            let _ = writeln!(err, "  4. potem: cola --help");
+            127
+        }
+    }
 }
 
 fn change_dir(shell: &mut Shell, target: &str, err: &mut dyn Write) -> bool {
@@ -369,10 +531,11 @@ fn cmd_export(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
     status
 }
 
-fn cmd_help(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+fn cmd_help(shell: &Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match args.first() {
         None => {
-            let _ = writeln!(out, "ZLOM {} — komendy wbudowane:", env!("CARGO_PKG_VERSION"));
+            let lang = crate::i18n::language_from(shell.get_var("ZLOM_LANG"), shell.get_var("LANG"));
+            let _ = writeln!(out, "ZLOM {} — {}", env!("CARGO_PKG_VERSION"), crate::i18n::tr_lang(lang, "help_heading"));
             for (_, desc) in BUILTINS {
                 let _ = writeln!(out, "  {desc}");
             }
@@ -438,6 +601,22 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone())
     };
+    // source pliku obcego języka: nie da się go wczytać do powłoki,
+    // więc uruchamiamy go w podprocesie przez auto-tłumaczenie
+    // X2rust --run (zmienne powłoki się nie zmienią).
+    if crate::translate_cmd::foreign_language(&resolved).is_some()
+        || crate::translate_cmd::foreign_shebang_file(&resolved)
+    {
+        let _ = writeln!(
+            err,
+            "zlom: source: {path}: plik obcego języka — uruchamiam w podprocesie przez auto-tłumaczenie, zmienne powłoki bez zmian"
+        );
+        if let Some(status) =
+            crate::translate_cmd::try_auto_run(shell, &resolved, &args[1..], err)
+        {
+            return status;
+        }
+    }
     let content = match std::fs::read_to_string(&resolved) {
         Ok(content) => content,
         Err(e) => {
@@ -874,7 +1053,7 @@ fn cmd_jobs(shell: &mut Shell, args: &[String], out: &mut dyn Write) -> i32 {
     // Powiadomienia o zakończeniu pokazujemy raz (Done znika z listy,
     // jak w bashu); Stopped/Running listujemy ze stanem.
     for note in shell.poll_jobs() {
-        if note.contains("] Done") {
+        if note.contains("] Done") || note.contains("] Zakończone") {
             let _ = writeln!(out, "{note}");
         }
     }
@@ -1307,6 +1486,16 @@ fn cmd_set(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dy
             let elems: Vec<String> = array.values().cloned().collect();
             let _ = writeln!(out, "{name}=({})", elems.join(" "));
         }
+        for (name, map) in &shell.assoc {
+            let elems: Vec<String> = map
+                .iter()
+                .map(|(key, value)| format!("[{key}]={value}"))
+                .collect();
+            let _ = writeln!(out, "{name}=({})", elems.join(" "));
+        }
+        for (name, target) in &shell.namerefs {
+            let _ = writeln!(out, "{name} -> {target}");
+        }
         return 0;
     }
     let mut i = 0;
@@ -1381,56 +1570,106 @@ fn cmd_set(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dy
 
 fn cmd_unset(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     let mut function_mode = false;
+    let mut nameref_mode = false;
     let mut status = 0;
     for arg in args {
-        match arg.as_str() {
-            "-f" => function_mode = true,
-            "-v" => function_mode = false,
-            "-n" => {}
-            name => {
-                if function_mode {
-                    shell.functions.remove(name);
-                    continue;
-                }
-                // unset arr[i]
-                if let Some(open) = name.find('[') {
-                    if name.ends_with(']') {
-                        let var = &name[..open];
-                        let index_text = &name[open + 1..name.len() - 1];
-                        if index_text == "@" || index_text == "*" {
-                            shell.unset_var(var);
-                            continue;
-                        }
-                        match crate::arith::eval(shell, index_text) {
-                            Ok(index) => {
-                                if let Some(resolved) =
-                                    crate::arith::resolve_index(shell, var, index)
-                                {
-                                    if let Some(array) = shell.arrays.get_mut(var) {
-                                        array.remove(&resolved);
-                                    }
-                                }
-                            }
-                            Err(msg) => {
-                                let _ = writeln!(err, "zlom: unset: {msg}");
-                                status = 1;
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if shell.readonly.contains(name) {
-                    let _ = writeln!(err, "zlom: unset: {name}: zmienna tylko do odczytu");
-                    status = 1;
-                    continue;
-                }
-                shell.unset_var(name);
-                // Bez -f/-v bash usuwa też funkcję o tej nazwie, gdy
-                // nie ma zmiennej.
-                if !shell.is_set(name) {
-                    shell.functions.remove(name);
+        // Flagi też łączone: -n, -v, -f, -nv.
+        if arg.len() > 1
+            && arg.starts_with('-')
+            && arg[1..].chars().all(|c| matches!(c, 'f' | 'v' | 'n'))
+        {
+            for flag in arg[1..].chars() {
+                match flag {
+                    'f' => function_mode = true,
+                    'v' => function_mode = false,
+                    'n' => nameref_mode = true,
+                    _ => unreachable!(),
                 }
             }
+            continue;
+        }
+        let name = arg.as_str();
+        if function_mode {
+            shell.functions.remove(name);
+            continue;
+        }
+        if nameref_mode {
+            // unset -n ref: usuwa sam nameref, cel zostaje.
+            shell.namerefs.remove(name);
+            continue;
+        }
+        // unset arr[i] / unset map[klucz] / unset arr[@]
+        if let Some(open) = name.find('[') {
+            if name.ends_with(']') {
+                let var = &name[..open];
+                let index_text = &name[open + 1..name.len() - 1];
+                if index_text == "@" || index_text == "*" {
+                    shell.unset_var(var);
+                    continue;
+                }
+                if shell.is_assoc(var) {
+                    let resolved = shell.resolve_name(var);
+                    if let Some(map) = shell.assoc.get_mut(&resolved) {
+                        map.remove(index_text);
+                    }
+                    continue;
+                }
+                match crate::arith::eval(shell, index_text) {
+                    Ok(index) => {
+                        let resolved = shell.resolve_name(var);
+                        if let Some(idx) = crate::arith::resolve_index(shell, &resolved, index)
+                        {
+                            if let Some(array) = shell.arrays.get_mut(&resolved) {
+                                array.remove(&idx);
+                            }
+                        }
+                    }
+                    Err(msg) => {
+                        let _ = writeln!(err, "zlom: unset: {msg}");
+                        status = 1;
+                    }
+                }
+                continue;
+            }
+        }
+        if shell.readonly.contains(name) {
+            let _ = writeln!(err, "zlom: unset: {name}: zmienna tylko do odczytu");
+            status = 1;
+            continue;
+        }
+        if shell.namerefs.contains_key(name) {
+            // unset ref bez -n usuwa CEL namerefa, nameref zostaje
+            // (jak w bashu); unset -n ref usuwa sam nameref.
+            let target = shell.namerefs.get(name).cloned().unwrap_or_default();
+            let (target_name, subscript) = crate::shell::parse_nameref_target(&target);
+            match subscript {
+                Some(subscript) => {
+                    let resolved = shell.resolve_name(&target_name);
+                    if let Some(map) = shell.assoc.get_mut(&resolved) {
+                        map.remove(&subscript);
+                    } else if let Ok(index) = subscript.parse::<usize>() {
+                        if let Some(array) = shell.arrays.get_mut(&resolved) {
+                            array.remove(&index);
+                        }
+                    }
+                }
+                None => {
+                    let resolved = shell.resolve_name(name);
+                    if resolved != name {
+                        shell.vars.remove(&resolved);
+                        shell.arrays.remove(&resolved);
+                        shell.assoc.remove(&resolved);
+                        shell.exported.remove(&resolved);
+                    }
+                }
+            }
+            continue;
+        }
+        shell.unset_var(name);
+        // Bez -f/-v bash usuwa też funkcję o tej nazwie, gdy
+        // nie ma zmiennej.
+        if !shell.is_set(name) {
+            shell.functions.remove(name);
         }
     }
     status
@@ -1616,8 +1855,9 @@ fn cmd_umask(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 // read
 // ---------------------------------------------------------------------------
 
-/// `read [-r] [-p prompt] [-a tablica] [-d delim] [-n|-N liczba] [-u fd]
-/// [nazwa...]` — czyta ze stdin (fd 0, więc działa z przekierowaniem,
+/// `read [-r] [-s] [-t sekundy] [-p prompt] [-a tablica] [-d delim]
+/// [-n|-N liczba] [-u fd] [nazwa...]` — czyta ze stdin (fd 0, więc
+/// działa z przekierowaniem,
 /// here-stringiem i w pętli `while read x; do ...; done < plik`).
 ///
 /// W potoku (`echo hi | read x`) builtin działa na migawce stanu jak
@@ -1625,8 +1865,14 @@ fn cmd_umask(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 /// `read x <<< "hi"` albo `{ read x; ...; }` w potoku, gdy wartość
 /// ma zostać. Prompt `-p` idzie na stderr zawsze (bash tylko na tty;
 /// tu świadomie zawsze, żeby działał też w skryptach i testach).
+/// `-s` wyłącza echo terminala na czas czytania (termios przez własne
+/// FFI; poza tty bez efektu). `-t SEKUNDY` (też ułamek) ogranicza czas
+/// oczekiwania przez poll(2): po przekroczeniu status 142 (>128 jak
+/// w bashu), a częściowo wczytane dane trafiają do zmiennych.
 fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     let mut raw = false;
+    let mut silent = false;
+    let mut timeout_secs: Option<f64> = None;
     let mut prompt: Option<String> = None;
     let mut array_name: Option<String> = None;
     let mut delimiter = b'\n';
@@ -1644,7 +1890,7 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             while j < flags.len() {
                 match flags[j] {
                     'r' => raw = true,
-                    's' => {} // ciche czytanie: bez termios, przyjmujemy flagę
+                    's' => silent = true,
                     'p' | 'a' | 'd' | 'n' | 'N' | 'u' | 't' => {
                         // Wartość: reszta tego argumentu albo następny.
                         let rest: String = flags[j + 1..].iter().collect();
@@ -1692,13 +1938,16 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
                                     return 2;
                                 }
                             },
-                            't' => {
-                                let _ = writeln!(
-                                    err,
-                                    "zlom: read: -t (timeout) nie jest obsługiwane"
-                                );
-                                return 2;
-                            }
+                            't' => match value.parse::<f64>() {
+                                Ok(secs) if secs >= 0.0 => timeout_secs = Some(secs),
+                                _ => {
+                                    let _ = writeln!(
+                                        err,
+                                        "zlom: read: {value}: nieprawidłowy timeout"
+                                    );
+                                    return 2;
+                                }
+                            },
                             _ => unreachable!(),
                         }
                         break;
@@ -1722,37 +1971,61 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         let _ = err.flush();
     }
 
+    // read -s: echo terminala wyłączone do końca czytania
+    // (strażnik przywraca termios przy dropie, też przy return).
+    let _echo_guard = if silent {
+        EchoGuard::disable(fd)
+    } else {
+        None
+    };
+    let deadline = timeout_secs
+        .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs_f64(secs));
+    // read -t 0: nie czyta, tylko sprawdza, czy dane są dostępne.
+    let mut status_override: Option<i32> = None;
+    if timeout_secs == Some(0.0) {
+        status_override = Some(if fd_readable(fd, 0) { 0 } else { 142 });
+    }
+
     // Czytaj bajt po bajcie do delimitera / EOF / limitu znaków.
     // Bez -r ukośnik chroni następny znak (i łączy linie przez \<newline>).
     let mut chars: Vec<(char, bool)> = Vec::new(); // (znak, chroniony)
     let mut got_delimiter = false;
+    let mut timed_out = false;
     let mut pending_bytes: Vec<u8> = Vec::new();
-    loop {
+    while status_override.is_none() {
         if let Some(max) = max_chars {
             if chars.len() >= max {
                 got_delimiter = true;
                 break;
             }
         }
-        let byte = match crate::exec::read_fd_byte(fd) {
-            Some(byte) => byte,
-            None => break,
+        let byte = match read_byte_deadline(fd, deadline) {
+            ReadByte::Byte(byte) => byte,
+            ReadByte::Eof => break,
+            ReadByte::Timeout => {
+                timed_out = true;
+                break;
+            }
         };
         if byte == delimiter && pending_bytes.is_empty() {
             got_delimiter = true;
             break;
         }
         if !raw && byte == b'\\' && pending_bytes.is_empty() {
-            match crate::exec::read_fd_byte(fd) {
-                None => {
+            match read_byte_deadline(fd, deadline) {
+                ReadByte::Eof => {
                     chars.push(('\\', false));
                     break;
                 }
-                Some(b'\n') if delimiter == b'\n' => {
+                ReadByte::Timeout => {
+                    timed_out = true;
+                    break;
+                }
+                ReadByte::Byte(b'\n') if delimiter == b'\n' => {
                     // Kontynuacja linii: nic nie dopisujemy.
                     continue;
                 }
-                Some(escaped) => {
+                ReadByte::Byte(escaped) => {
                     // Chroniony znak (też bajt UTF-8 — uproszczenie:
                     // chronimy tylko ASCII, reszta idzie normalnie).
                     if escaped < 0x80 {
@@ -1793,7 +2066,12 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         }
     }
 
-    let status = if got_delimiter { 0 } else { 1 };
+    let status = match status_override {
+        Some(status) => status,
+        None if timed_out => 142,
+        None if got_delimiter => 0,
+        None => 1,
+    };
     let ifs = crate::expand::ifs_chars(shell);
 
     if let Some(array_name) = array_name {
@@ -1826,6 +2104,147 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         shell.set_var(name, &value, export);
     }
     status
+}
+
+enum ReadByte {
+    Byte(u8),
+    Eof,
+    Timeout,
+}
+
+/// Jeden bajt z fd z opcjonalnym deadline (poll(2) przez własne FFI).
+fn read_byte_deadline(fd: i32, deadline: Option<std::time::Instant>) -> ReadByte {
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return ReadByte::Timeout;
+        }
+        // Zaokrąglenie w górę: poll nie może wrócić przed deadline
+        // tylko przez ucięcie milisekund.
+        let timeout_ms = (remaining.as_millis() + 1).min(i32::MAX as u128) as i32;
+        if !fd_readable(fd, timeout_ms) {
+            // poll zwrócił 0 (timeout) albo błąd inny niż EINTR;
+            // rozróżniamy po czasie: przed deadline to błąd/EOF.
+            if std::time::Instant::now() >= deadline {
+                return ReadByte::Timeout;
+            }
+            return ReadByte::Eof;
+        }
+    }
+    match crate::exec::read_fd_byte(fd) {
+        Some(byte) => ReadByte::Byte(byte),
+        None => ReadByte::Eof,
+    }
+}
+
+/// poll(2): czy fd jest czytelny w ciągu timeout_ms (też POLLHUP —
+/// wtedy read zwróci resztę danych albo EOF).
+fn fd_readable(fd: i32, timeout_ms: i32) -> bool {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        extern "C" {
+            fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+            fn __errno_location() -> *mut i32;
+        }
+        const POLLIN: i16 = 0x1;
+        const POLLHUP: i16 = 0x10;
+        const POLLERR: i16 = 0x8;
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+        loop {
+            let mut pfd = PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            let remaining = (deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                + 1)
+            .min(i32::MAX as u128) as i32;
+            let result = unsafe { poll(&mut pfd, 1, remaining) };
+            if result > 0 {
+                return pfd.revents & (POLLIN | POLLHUP | POLLERR) != 0;
+            }
+            if result == 0 {
+                return false;
+            }
+            // EINTR: ponów z pozostałym czasem.
+            if unsafe { *__errno_location() } != 4 {
+                return false;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fd, timeout_ms);
+        true
+    }
+}
+
+/// Strażnik `read -s`: wyłącza ECHO w termios fd (tylko tty),
+/// przywraca oryginał przy dropie. Własne FFI, jak w sys.rs
+/// (c_lflag pod offsetem 12, ECHO=0x8 — Linux/Android zgodne).
+struct EchoGuard {
+    fd: i32,
+    original: [u8; 128],
+}
+
+impl EchoGuard {
+    fn disable(fd: i32) -> Option<EchoGuard> {
+        #[cfg(unix)]
+        {
+            if !crate::sys::isatty(fd) {
+                return None;
+            }
+            extern "C" {
+                fn tcgetattr(fd: i32, termios: *mut u8) -> i32;
+                fn tcsetattr(fd: i32, action: i32, termios: *const u8) -> i32;
+            }
+            let mut original = [0u8; 128];
+            if unsafe { tcgetattr(fd, original.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            let mut modified = original;
+            let lflag = u32::from_ne_bytes([
+                modified[12],
+                modified[13],
+                modified[14],
+                modified[15],
+            ]) & !0x8; // ECHO
+            modified[12..16].copy_from_slice(&lflag.to_ne_bytes());
+            if unsafe { tcsetattr(fd, 0, modified.as_ptr()) } != 0 {
+                return None;
+            }
+            Some(EchoGuard { fd, original })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            None
+        }
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            extern "C" {
+                fn tcsetattr(fd: i32, action: i32, termios: *const u8) -> i32;
+            }
+            tcsetattr(self.fd, 0, self.original.as_ptr());
+        }
+    }
 }
 
 /// Dzieli wczytaną linię po IFS na co najwyżej `max_fields` pól:
@@ -1928,8 +2347,31 @@ fn cmd_printf(
     }
     match target_var {
         Some(name) => {
-            let export = shell.exported.contains(&name);
-            shell.set_var(&name, &result, export);
+            // printf -v zmienna / -v 'map[klucz]' / -v 'arr[i]';
+            // zapis przez nameref trafia do celu (set_var).
+            if let Some(open) = name.find('[') {
+                if name.ends_with(']') {
+                    let var = &name[..open];
+                    let subscript = &name[open + 1..name.len() - 1];
+                    if shell.is_assoc(var) {
+                        shell.set_assoc_elem(var, subscript, &result);
+                    } else if let Ok(index) = subscript.parse::<usize>() {
+                        shell.set_array_elem(var, index, &result);
+                    } else {
+                        let _ = writeln!(err, "zlom: printf: {name}: nieprawidłowy indeks");
+                        return 2;
+                    }
+                } else {
+                    let _ = writeln!(err, "zlom: printf: {name}: nieprawidłowa nazwa");
+                    return 2;
+                }
+            } else if crate::lexer::is_valid_name(&name) {
+                let export = shell.exported.contains(&name);
+                shell.set_var(&name, &result, export);
+            } else {
+                let _ = writeln!(err, "zlom: printf: {name}: nieprawidłowa nazwa");
+                return 2;
+            }
         }
         None => {
             let _ = write!(out, "{result}");
