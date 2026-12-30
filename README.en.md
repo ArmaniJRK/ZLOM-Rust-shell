@@ -1,3 +1,5 @@
+Polish [README.md](https://github.com/ArmaniJRK/ZLOM-Rust-shell/blob/main/README.md)
+
 # ZLOM — a shell in Rust
 
 ZLOM is a bash/sh-like shell written entirely in Rust.

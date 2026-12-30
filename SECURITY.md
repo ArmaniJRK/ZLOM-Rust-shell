@@ -1,3 +1,5 @@
+English [SECURITY.en.md](https://github.com/ArmaniJRK/ZLOM-Rust-shell/blob/fbdcee92e2d41a32d70796c5aaa724021bac4a937fe67af67cb9274a3927d0b4/SECURITY.en.md)
+
 # Bezpieczeństwo — audyt 2026-12-30
 
 Pełne raporty: Programs/zlom/docs/audit.md, Programs/rdza/docs/audit.md,
