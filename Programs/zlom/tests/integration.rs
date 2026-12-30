@@ -785,3 +785,74 @@ fn version_is_0_2_0() {
         .unwrap();
     assert_eq!(stdout(&out), "zlom 0.2.0\n");
 }
+
+fn zlom_in(dir: &std::path::Path, command: &str, envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zlom"));
+    cmd.arg("-c").arg(command).current_dir(dir);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("nie udało się uruchomić zlom")
+}
+
+fn auto_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("zlom-auto-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn auto_translate_python_file_direct() {
+    // Konflikt języka: ./skrypt.py bez shebanga uruchamia się
+    // automatycznie przez py2rust --run.
+    let dir = auto_dir("py");
+    std::fs::write(dir.join("skrypt.py"), "print(40 + 2)\n").unwrap();
+    let out = zlom_in(&dir, "./skrypt.py", &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "42\n");
+    // Sama nazwa pliku też działa.
+    let out = zlom_in(&dir, "skrypt.py", &[]);
+    assert_eq!(stdout(&out), "42\n");
+    // zlom skrypt.py jako argument.
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("skrypt.py")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "42\n");
+    // source pliku obcego języka: podproces, ten sam wynik.
+    let out = zlom_in(&dir, "source skrypt.py", &[]);
+    assert_eq!(stdout(&out), "42\n");
+}
+
+#[test]
+fn auto_translate_disabled_by_env() {
+    let dir = auto_dir("off");
+    std::fs::write(dir.join("skrypt.py"), "print(42)\n").unwrap();
+    let out = zlom_in(&dir, "./skrypt.py", &[("ZLOM_NO_AUTOTRANSLATE", "1")]);
+    assert_eq!(out.status.code(), Some(126));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ZLOM_NO_AUTOTRANSLATE"), "{stderr}");
+    assert!(stderr.contains("py2rust --run"), "{stderr}");
+}
+
+#[test]
+fn auto_translate_ruby_and_js_files() {
+    let dir = auto_dir("rbjs");
+    std::fs::write(dir.join("a.rb"), "puts 40 + 2\n").unwrap();
+    std::fs::write(dir.join("b.js"), "console.log(40 + 2);\n").unwrap();
+    let out = zlom_in(&dir, "./a.rb; ./b.js", &[]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "42\n42\n");
+}
+
+#[test]
+fn not_found_hint_names_foreign_file() {
+    let dir = auto_dir("hint");
+    std::fs::write(dir.join("narzedzie.py"), "print(1)\n").unwrap();
+    let out = zlom_in(&dir, "narzedzie", &[]);
+    assert_eq!(out.status.code(), Some(127));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("py2rust --run"), "{stderr}");
+}

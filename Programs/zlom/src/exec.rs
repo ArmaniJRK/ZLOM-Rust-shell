@@ -2468,6 +2468,26 @@ fn spawn_external(
                 };
             }
         };
+    // Konflikt języka: plik obcego języka (./skrypt.py, skrypt.py)
+    // uruchamia się automatycznie przez X2rust --run, zamiast
+    // kończyć błędem formatu/braku komendy. W tle nie auto-tłumaczymy
+    // (kompilacja jest synchroniczna) — wtedy normalna ścieżka.
+    if !shell.pipeline_background {
+        let mut err = io::stderr();
+        if let Some(status) =
+            crate::translate_cmd::try_auto_run(shell, name, args, &mut err)
+        {
+            drop(guard);
+            return ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: match next_read_fd {
+                    Some(fd) => PipeInput::Fd(fd),
+                    None => empty_next,
+                },
+            };
+        }
+    }
     let mut command = Command::new(name);
     command.args(args);
     command.env_clear();
@@ -2539,6 +2559,9 @@ fn spawn_external(
             }
             let status = if e.kind() == io::ErrorKind::NotFound {
                 eprintln!("zlom: {name}: nie znaleziono komendy");
+                if let Some(hint) = crate::translate_cmd::not_found_hint(shell, name) {
+                    eprintln!("{hint}");
+                }
                 127
             } else if e.kind() == io::ErrorKind::PermissionDenied {
                 eprintln!("zlom: {name}: brak uprawnień");

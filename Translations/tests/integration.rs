@@ -38,7 +38,7 @@ fn cli_list_and_version() {
     }
     let (ok, stdout, _) = run_cli(&["--version"], "");
     assert!(ok);
-    assert!(stdout.contains("translate 0.1.0"), "{stdout}");
+    assert!(stdout.contains("translate 0.2.0"), "{stdout}");
 }
 
 #[test]

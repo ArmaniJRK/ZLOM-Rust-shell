@@ -18,7 +18,8 @@ para działa, także Python -> Ruby bez udziału Rusta.
 - `src/python.rs`, `src/ruby.rs`, `src/brace.rs` — frontendy
   (brace obsługuje Rust/Kotlin/JS/C/C++).
 - `src/emit.rs` — backendy wszystkich języków.
-- `src/lib.rs` — API biblioteki, `src/main.rs` — CLI `translate`.
+- `src/lib.rs` — API biblioteki, `src/main.rs` — CLI `translate`,
+  `src/cli.rs` — wspólny CLI programów język2język, `src/bin/` — 42 programy.
 
 ## CLI
 
@@ -66,7 +67,52 @@ Rusta/C/C++/Kotlin dokładane są adnotacje i `let mut`/`var` tam,
 gdzie zmienna jest przypisywana; do języków dynamicznych typy są
 zdejmowane. Parametry bez znanego typu dostają typ całkowity.
 
-## Uczciwe limity v0.1.0
+## Programy język2język
+
+Oprócz `translate` crate buduje 42 osobne programy, po jednym na
+każdą uporządkowaną parę języków (7 języków, każdą stronę). Nazwa to
+`<z>2<na>` w krótkich nazwach: `py` = Python, `node` = JavaScript,
+reszta bez skrótów (`rust`, `kotlin`, `c`, `cpp`, `ruby`).
+Aliasów `python2rust`/`js2rust` nie ma — kanoniczne są `py` i `node`.
+
+    c2cpp c2kotlin c2node c2py c2ruby c2rust
+    cpp2c cpp2kotlin cpp2node cpp2py cpp2ruby cpp2rust
+    kotlin2c kotlin2cpp kotlin2node kotlin2py kotlin2ruby kotlin2rust
+    node2c node2cpp node2kotlin node2py node2ruby node2rust
+    py2c py2cpp py2kotlin py2node py2ruby py2rust
+    ruby2c ruby2cpp ruby2kotlin ruby2node ruby2py ruby2rust
+    rust2c rust2cpp rust2kotlin rust2node rust2py rust2ruby
+
+Każdy działa tak samo:
+
+py2rust [plik] [-o wyjście]
+py2rust [plik] --run [-- argumenty-programu...]
+cat skrypt.py | py2rust
+rust2py program.rs -o program.py
+
+Bez pliku czyta stdin, bez `-o` pisze stdout. `--help` pokazuje
+kierunek i przykład, `--version` wersję. Kody wyjścia: 0 ok,
+1 błąd tłumaczenia/uruchomienia, 2 błąd użycia.
+
+`--run` tłumaczy i od razu uruchamia wynik w języku docelowym:
+Rust przez `rustc`, Python przez `python3`, JavaScript przez `node`,
+Ruby przez `ruby`, C przez `cc`, C++ przez `c++` — brak programu
+w PATH daje jasny błąd. Dla Kotlina `--run` nie jest obsługiwane
+(brak zakładanego `kotlinc`): przetłumacz do pliku i skompiluj
+ręcznie. Kompilacja odbywa się w prywatnym katalogu tymczasowym 0700.
+
+Instalacja wszystkich programów naraz:
+
+cargo install --path Translations
+# albo:
+sh Translations/scripts/install.sh ~/.local/bin
+
+W powłoce ZLOM te komendy uruchamiają się też automatycznie przy
+konflikcie języka: `./skrypt.py`, `skrypt.py`, `zlom skrypt.py`
+i `source skrypt.py` same wołają odpowiednik `py2rust --run`
+(szczegóły w README głównym repo).
+
+## Uczciwe limity v0.2.0
 
 - Tylko powyższy podzbiór. Brak klas/OOP, importów i modułów,
   async, wskaźników i zarządzania pamięcią, makr, tablic/list

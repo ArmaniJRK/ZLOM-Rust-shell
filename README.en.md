@@ -86,6 +86,32 @@ x=$(echo substitution); echo $((6*7))
 sleep 5 & jobs; fg
 translate --run program.py
 
+## Auto-translation on language conflict
+
+The language-to-language commands (`py2rust`, `rust2py`, ... —
+42 programs from `Translations/`, every direction) run
+automatically when a language conflict occurs, i.e. when you
+directly execute a foreign-language file:
+
+./script.py
+script.py
+zlom script.py
+source script.py
+
+The shell invokes the `py2rust --run` equivalent itself:
+translates to Rust, compiles with rustc in a private temp
+directory and runs it, with arguments and exit code.
+Extensions: `.py .rb .js .kt .kts .c .cpp .cc .cxx` (also `.rs`).
+Exception: a file with a shebang for its own interpreter present
+in PATH (e.g. `#!/usr/bin/env python3`) runs natively with that
+interpreter. Disable with `ZLOM_NO_AUTOTRANSLATE=1` — then a clear
+error names the manual command. `source` of a foreign file runs
+it in a subprocess (shell variables unchanged). When a command is
+not found but a file with that name and a foreign extension exists
+in the current directory or PATH, the shell hints the exact
+command but does not auto-run — auto-run is only for an explicitly
+named file. No auto-translation in the background (`&`).
+
 ## Security
 
 The guard is a seatbelt, not a sandbox: a shell cannot isolate the
@@ -147,14 +173,6 @@ expansion — not the insides of scripts or other programs.
 - `Programs/zlom/src/shell.rs` — shell and job state.
 - `Programs/zlom/tests/integration.rs` — end-to-end binary tests.
 - `Translations/` — code translators (library + `translate` CLI).
-
-## Translations
-
-The `Translations/` directory holds bidirectional code translators
-between Rust, Python, Kotlin, JavaScript (Node.js), C, C++ and
-Ruby — a Rust library plus the `translate` CLI that programs can
-use to automatically translate scripts to Rust and back.
-Details: `Translations/README.en.md`.
 
 ## License
 

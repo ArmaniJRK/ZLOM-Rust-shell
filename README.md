@@ -86,6 +86,32 @@ x=$(echo podstawienie); echo $((6*7))
 sleep 5 & jobs; fg
 translate --run program.py
 
+## Auto-tłumaczenie przy konflikcie języka
+
+Komendy język2język (`py2rust`, `rust2py`, ... — 42 programy
+z `Translations/`, każdą stronę) uruchamiają się automatycznie,
+gdy występuje konflikt języka, to znaczy gdy bezpośrednio
+uruchamiasz plik obcego języka:
+
+./skrypt.py
+skrypt.py
+zlom skrypt.py
+source skrypt.py
+
+Powłoka sama woła odpowiednik `py2rust --run`: tłumaczy do Rusta,
+kompiluje rustc-em w prywatnym katalogu tymczasowym i uruchamia,
+z argumentami i kodem wyjścia. Rozszerzenia: `.py .rb .js .kt .kts
+.c .cpp .cc .cxx` (też `.rs`). Wyjątek: plik z shebangiem własnego
+interpretera obecnego w PATH (np. `#!/usr/bin/env python3`)
+uruchamia się natywnie tym interpreterem. Wyłączenie:
+`ZLOM_NO_AUTOTRANSLATE=1` — wtedy jasny błąd z podpowiedzią
+ręcznej komendy. `source` pliku obcego języka uruchamia go
+w podprocesie (zmienne powłoki się nie zmieniają). Gdy komendy
+nie ma, ale w bieżącym katalogu albo PATH istnieje plik o tej
+nazwie z obcym rozszerzeniem, powłoka podpowiada dokładną
+komendę, ale sama nie uruchamia — auto-uruchomienie tylko dla
+jawnie wskazanego pliku. W tle (`&`) auto-tłumaczenie nie działa.
+
 ## Bezpieczeństwo
 
 Strażnik to pas bezpieczeństwa, nie piaskownica: powłoka nie potrafi
@@ -149,14 +175,6 @@ komendę po ekspansji — nie wnętrze skryptów ani cudzych programów.
 - `Programs/zlom/src/shell.rs` — stan powłoki i zadań.
 - `Programs/zlom/tests/integration.rs` — testy end-to-end binarki.
 - `Translations/` — tłumacze kodu (biblioteka + CLI `translate`).
-
-## Translations
-
-W katalogu `Translations/` mieszkają dwukierunkowe tłumacze kodu
-między Rustem, Pythonem, Kotlinem, JavaScriptem (Node.js), C, C++
-i Ruby — biblioteka Rust plus CLI `translate`, z których programy
-mogą automatycznie tłumaczyć skrypty na Rust i odwrotnie.
-Szczegóły: `Translations/README.md`.
 
 ## Licencja
 

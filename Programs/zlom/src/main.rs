@@ -82,6 +82,17 @@ fn run_script_file(path: &str, script_args: &[String], unsafe_flag: bool) -> i32
     shell.unsafe_mode |= unsafe_flag;
     shell.arg0 = path.to_string();
     shell.positional = script_args.to_vec();
+    // zlom skrypt.py: konflikt języka — auto-tłumaczenie X2rust --run.
+    if translate_cmd::foreign_language(path).is_some()
+        && std::path::Path::new(path).is_file()
+    {
+        let mut err = std::io::stderr();
+        if let Some(status) =
+            translate_cmd::try_auto_run(&mut shell, path, script_args, &mut err)
+        {
+            return status;
+        }
+    }
     match std::fs::read_to_string(path) {
         Ok(content) => {
             exec::run_script(&mut shell, &content);
@@ -103,6 +114,8 @@ fn print_help() {
     println!("  zlom -c \"komenda\" [nazwa [argumenty]]");
     println!("                        wykonaj jedną komendę ($0=nazwa, $1... argumenty)");
     println!("  zlom skrypt.zlom [argumenty]");
+    println!("  zlom skrypt.py [argumenty]   plik obcego języka: auto-tłumaczenie");
+    println!("                        X2rust --run (wyłącz: ZLOM_NO_AUTOTRANSLATE=1)");
     println!("                        wykonaj skrypt ($0=skrypt, $1... argumenty)");
     println!("  zlom --unsafe         wyłącz strażnika destrukcyjnych komend");
     println!("  zlom --help           ta pomoc");

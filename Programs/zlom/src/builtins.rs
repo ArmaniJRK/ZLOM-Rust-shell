@@ -438,6 +438,20 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone())
     };
+    // source pliku obcego języka: nie da się go wczytać do powłoki,
+    // więc uruchamiamy go w podprocesie przez auto-tłumaczenie
+    // X2rust --run (zmienne powłoki się nie zmienią).
+    if crate::translate_cmd::foreign_language(&resolved).is_some() {
+        let _ = writeln!(
+            err,
+            "zlom: source: {path}: plik obcego języka — uruchamiam w podprocesie              przez auto-tłumaczenie, zmienne powłoki bez zmian"
+        );
+        if let Some(status) =
+            crate::translate_cmd::try_auto_run(shell, &resolved, &args[1..], err)
+        {
+            return status;
+        }
+    }
     let content = match std::fs::read_to_string(&resolved) {
         Ok(content) => content,
         Err(e) => {
