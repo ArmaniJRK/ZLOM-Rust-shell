@@ -1,16 +1,68 @@
 # Changelog
 
-## Unreleased (translations branch)
+## Unreleased
 
+- `Translations/`: 42 language-to-language programs (`py2rust`,
+  `rust2py`, `kotlin2rust`, `node2rust`, `c2rust`, `ruby2rust` and
+  every other pair of the 7 languages, every direction), shared CLI
+  in `src/cli.rs`, `--run` for rust/python/node/ruby/c/cpp targets
+  (kotlin: clear error), installer `Translations/scripts/install.sh`,
+  `translations` crate 0.2.0.
+- ZLOM: auto-translation on language conflict — `./script.py`,
+  `script.py`, `zlom script.py` and `source script.py` automatically
+  invoke the `py2rust --run` equivalent (a shebang for its own
+  interpreter in PATH runs natively; disable with
+  `ZLOM_NO_AUTOTRANSLATE=1`; hint when a missing command matches a
+  foreign-language file).
+
+## 0.2.0 — 2026-12-30
+
+Full shell language, job control, line editor, persistent history,
+Translations integration and a security layer. Zero external
+dependencies (own FFI instead of the libc crate; the only exception
+is this repo's own `translations` crate — building zlom requires
+the `Translations/` directory).
+
+- Language: functions (local/return/recursion), for/while/until/
+  select, if/case, $(...), <(...), $((...)), ((...)), arrays,
+  positional parameters, heredoc, [[ ... ]], printf, read,
+  set -e/-u/-x/pipefail, multi-line constructs with PS2, glob in
+  every path component plus **, same-line alias after `;`,
+  built-in kill (kill(2), no /bin/kill).
+- Job control: the interactive shell ignores SIGINT/SIGTSTP/
+  SIGTTIN/SIGTTOU, children get default dispositions and their own
+  process groups (setpgid), the terminal goes to the foreground
+  job (tcsetpgrp), Ctrl-Z stops a job, jobs shows
+  Running/Stopped/Done, bg/fg with SIGCONT, notifications
+  before the prompt.
+- REPL line editor (own, raw mode via termios FFI, no rustyline):
+  arrows, history, Ctrl-A/E/K/U/W/L, Home/End/Delete, Tab
+  completion (commands/PATH/paths/$variables, second Tab lists),
+  Ctrl-C cancels the line, Ctrl-D exits. Pipe behaviour unchanged.
+- Persistent history ~/.zlom_history: loaded at startup, appended
+  per command, 0600, ZLOM_HISTSIZE cap (1000).
 - New `Translations/` directory: bidirectional code translators
   between Rust, Python, Kotlin, JavaScript (Node.js), C, C++ and
-  Ruby, entirely in Rust, zero dependencies. Shared intermediate
-  representation (IR), per-language frontends and backends, library
-  API (`translate(source, from, to)`) and the `translate` CLI.
-- Supported subset: variables, expressions, prints, string
-  interpolation, if/else, while, range loops, functions, comments.
-  Unsupported constructs produce a clear error with a line number.
-- 7 unit tests, 4 integration tests and 1 doc-test.
+  Ruby (IR, `translate(source, from, to)` API, `translate` CLI)
+  plus the shell `translate` builtin, including
+  `translate --run file.py`: translate to Rust, compile with rustc
+  in a private 0700 temp dir, run with arguments and exit code.
+- Security: destructive-command guard (rm -rf /, ~, /*, mkfs*,
+  dd of=/dev/..., fork bomb, chmod -R 777 /, > /dev/sdX) — asks
+  interactively, warns in scripts, ZLOM_STRICT=1 refuses,
+  ZLOM_UNSAFE=1/--unsafe disables; ~/.zlomrc only if owned by you
+  and not group/world-writable; warning on `.`/empty PATH entry
+  and lookup never silently from the current directory; temp
+  files O_EXCL 0600. The guard is a seatbelt, not a sandbox.
+- trap EXIT/INT.
+- 45 unit and 43 integration tests (zlom) plus Translations tests.
+  GitLab CI still disabled (no compute minutes).
+
+Known limits: no associative arrays, coprocesses or extglob;
+BASH_REMATCH whole match only; trap EXIT/INT only; read -s
+without disabling echo, read -t without timeout; aliases do not
+expand after &&/||/|; Ctrl-Z does not stop a foreground compound
+construct/builtin.
 
 ## 0.1.0 — 2026-12-30
 

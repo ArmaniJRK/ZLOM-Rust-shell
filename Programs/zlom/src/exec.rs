@@ -1,17 +1,322 @@
-//! Wykonawca: listy komend, &&/||, potoki, przekierowania, tło.
+//! Wykonawca: listy komend, konstrukcje złożone (if/for/while/case/funkcje),
+//! potoki, przekierowania, tło, podstawienie komendy.
+//!
+//! Kluczowe decyzje:
+//! - Źródło dzielimy na segmenty po `;`/nowej linii/`&` na głębokości 0
+//!   konstrukcji i wykonujemy po kolei, rozwijając aliasy przed każdym
+//!   segmentem. Dzięki temu alias zdefiniowany w tej samej linii działa
+//!   po `;` (świadome odstępstwo od basha, na życzenie Armaniego).
+//! - Przekierowania i wejście/wyjście potoku realizujemy dup2(2) na
+//!   deskryptorach 0/1/2 procesu powłoki (z zapisem i przywróceniem),
+//!   więc działają tak samo dla builtinów, funkcji, konstrukcji złożonych
+//!   i komend zewnętrznych (dziedziczą fd). Własne FFI, zero zależności.
+//! - Element potoku wykonywany w procesie (builtin/funkcja/konstrukcja)
+//!   działa na migawce stanu przywracanej po elemencie — jak podpowłoka
+//!   w bashu: `echo hi | read x` nie ustawia x w powłoce, `cd / | cat`
+//!   nie zmienia katalogu. To samo dla `$(...)` i `(...)`.
+//! - Konstrukcja złożona w tle (`{ ...; } &`, funkcja &, łańcuch && &)
+//!   idzie przez fork(2); na zadania czekamy waitpid(2) z WUNTRACED,
+//!   więc zatrzymanie (Ctrl-Z/SIGSTOP) jest widoczne jako stan zadania.
+//! - Job control: interaktywna powłoka ignoruje SIGINT/SIGTSTP/
+//!   SIGTTIN/SIGTTOU, dzieci dostają domyślne dyspozycje i własne
+//!   grupy procesów (setpgid), terminal przechodzi do grupy
+//!   pierwszoplanowej (tcsetpgrp). Własne FFI, bez crate'a libc.
+//! - Strażnik bezpieczeństwa (guard.rs) sprawdza prostą komendę po
+//!   ekspansji; potoki i podstawienia komend używają pipe(2),
+//!   nie plików tymczasowych.
 
 use crate::builtins;
-use crate::expand::{expand_word, expand_word_single};
-use crate::lexer::tokenize;
-use crate::parser::{parse, AndOr, CommandList, Pipeline, SimpleCommand};
-use crate::shell::Shell;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use crate::expand::{expand_pattern, expand_word, expand_word_single, pattern_match};
+use crate::lexer::{tokenize, RedirKind, Token, Word};
+use crate::parser::{
+    parse, split_assignment, AndOr, AssignValue, Assignment, CaseTerm, CommandKind, CommandList,
+    CommandNode, CondPart, Pipeline, Redirect, SimpleCommand,
+};
+use crate::guard::{self, GuardDecision};
+use crate::shell::{Flow, Frame, Shell};
+use crate::sys::{self, WaitEvent};
+use std::io::{self, Read, Write};
+use std::process::{Command, Stdio};
 
-/// Wykonuje jedną linię (po ekspansji historii i aliasów robi to wywołujący).
+// ---------------------------------------------------------------------------
+// FFI (libc przez extern "C", bez crate'ów)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod ffi {
+    use std::os::raw::{c_char, c_int, c_void};
+    extern "C" {
+        pub fn dup(oldfd: c_int) -> c_int;
+        pub fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+        pub fn close(fd: c_int) -> c_int;
+        pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+        pub fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
+        pub fn fork() -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn _exit(code: c_int) -> !;
+        pub fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+        pub fn __errno_location() -> *mut c_int;
+    }
+    pub fn errno() -> i32 {
+        unsafe { *__errno_location() }
+    }
+}
+
+#[cfg(unix)]
+fn sys_dup(fd: i32) -> i32 {
+    // F_DUPFD_CLOEXEC: kopia nie przechodzi do dzieci przez exec,
+    // inaczej dziecko trzymałoby np. koniec zapisu własnego stdin.
+    let copy = unsafe { ffi::fcntl(fd, 1030, 10) };
+    if copy >= 0 {
+        copy
+    } else {
+        unsafe { ffi::dup(fd) }
+    }
+}
+#[cfg(not(unix))]
+fn sys_dup(_fd: i32) -> i32 {
+    -1
+}
+
+#[cfg(unix)]
+fn sys_dup2(old: i32, new: i32) -> i32 {
+    unsafe { ffi::dup2(old, new) }
+}
+#[cfg(not(unix))]
+fn sys_dup2(_old: i32, _new: i32) -> i32 {
+    -1
+}
+
+#[cfg(unix)]
+fn sys_close(fd: i32) {
+    unsafe {
+        ffi::close(fd);
+    }
+}
+#[cfg(not(unix))]
+fn sys_close(_fd: i32) {}
+
+#[cfg(unix)]
+fn sys_pipe() -> Option<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    // O_CLOEXEC: końce potoku nie wyciekają do procesów zewnętrznych;
+    // dup2 na 0/1/2 czyści flagę tam, gdzie fd ma zostać.
+    if unsafe { ffi::pipe2(fds.as_mut_ptr(), 0o2000000) } == 0 {
+        Some((fds[0], fds[1]))
+    } else {
+        None
+    }
+}
+#[cfg(not(unix))]
+fn sys_pipe() -> Option<(i32, i32)> {
+    None
+}
+
+/// kill(2) dla builtina `kill`. Błąd zwraca errno.
+pub fn sys_kill(pid: i32, sig: i32) -> Result<(), i32> {
+    sys::kill(pid, sig)
+}
+
+/// Jeden bajt z fd (bez buforowania — `read` i REPL nie kradną sobie
+/// danych z potoku). None = EOF albo błąd.
+pub fn read_fd_byte(fd: i32) -> Option<u8> {
+    #[cfg(unix)]
+    {
+        let mut byte = 0u8;
+        let n = unsafe { ffi::read(fd, &mut byte as *mut u8 as *mut std::os::raw::c_void, 1) };
+        if n == 1 {
+            Some(byte)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fd;
+        None
+    }
+}
+
+/// Linia ze stdin czytana bajt po bajcie (REPL): bez znaku nowej linii.
+/// None tylko przy EOF bez żadnych danych.
+pub fn read_stdin_line() -> Option<String> {
+    let mut bytes = Vec::new();
+    loop {
+        match read_fd_byte(0) {
+            None => {
+                if bytes.is_empty() {
+                    return None;
+                }
+                break;
+            }
+            Some(b'\n') => break,
+            Some(byte) => bytes.push(byte),
+        }
+    }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    Some(String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// waitpid(WNOHANG) dla zadań z forka. None = jeszcze działa.
+#[allow(dead_code)]
+pub fn waitpid_nohang(pid: u32) -> Option<i32> {
+    match sys::waitpid_event(pid, sys::WNOHANG) {
+        Some(WaitEvent::Exited(code)) => Some(code),
+        Some(_) => None,
+        None => {
+            if sys::kill(pid as i32, 0).is_err() {
+                Some(127)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// waitpid blokujący (fg/wait). Zatrzymanie zwraca 128+sygnał
+/// i NIE gubi zadania — wywołujący decyduje, co dalej.
+pub fn waitpid_block(pid: u32) -> i32 {
+    loop {
+        match sys::waitpid_event(pid, sys::WUNTRACED) {
+            Some(WaitEvent::Exited(code)) => return code,
+            Some(WaitEvent::Stopped(sig)) => return 128 + sig,
+            Some(WaitEvent::Continued) => continue,
+            None => return 127,
+        }
+    }
+}
+
+/// Czeka na zakończenie zadania (wszystkie pidy), obsługując
+/// zatrzymanie: zwraca (status, Option<(sygnał, pozostałe pidy)>).
+/// Używane przez fg/wait i potok pierwszoplanowy.
+pub fn wait_for_pids(pids: &[u32]) -> (i32, Option<(i32, Vec<u32>)>) {
+    let mut status = 0;
+    let mut stopped: Option<(i32, Vec<u32>)> = None;
+    for (idx, pid) in pids.iter().enumerate() {
+        loop {
+            match sys::waitpid_event(*pid, sys::WUNTRACED) {
+                Some(WaitEvent::Exited(code)) => {
+                    if idx + 1 == pids.len() {
+                        status = code;
+                    }
+                    break;
+                }
+                Some(WaitEvent::Stopped(sig)) => {
+                    status = 128 + sig;
+                    match &mut stopped {
+                        Some((_, remaining)) => remaining.push(*pid),
+                        None => stopped = Some((sig, vec![*pid])),
+                    }
+                    break;
+                }
+                Some(WaitEvent::Continued) => continue,
+                None => {
+                    if idx + 1 == pids.len() {
+                        status = 127;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    (status, stopped)
+}
+
+/// trap INT: handler ustawił flagę — uruchom treść trapa raz.
+pub fn check_int_trap(shell: &mut Shell) {
+    if shell.in_trap {
+        return;
+    }
+    if sys::take_sigint() {
+        if let Some(command) = shell.trap_int.clone() {
+            shell.in_trap = true;
+            run_source(shell, &command);
+            shell.in_trap = false;
+        }
+    }
+}
+
+/// trap EXIT: uruchamiany przy wyjściu powłoki (main).
+pub fn run_exit_trap(shell: &mut Shell) {
+    if shell.in_trap {
+        return;
+    }
+    if let Some(command) = shell.trap_exit.take() {
+        shell.in_trap = true;
+        let saved_status = shell.last_status;
+        run_source(shell, &command);
+        shell.in_trap = false;
+        // Status wyjścia bez jawnego exit w trapie zostaje bez zmian,
+        // chyba że trap sam wywołał exit.
+        if shell.should_exit.is_none() {
+            shell.last_status = saved_status;
+        }
+    }
+}
+
+fn flush_stdio() {
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+}
+
+// ---------------------------------------------------------------------------
+// Wejście publiczne: źródło -> segmenty -> listy
+// ---------------------------------------------------------------------------
+
+/// Wykonuje tekst źródła (linia REPL, -c, skrypt, source, eval, $(...)).
+/// Konstrukcje wielolinijkowe działają wszędzie tak samo.
+pub fn run_source(shell: &mut Shell, input: &str) -> i32 {
+    let segments = split_segments(input);
+    let mut status = shell.last_status;
+    for segment in segments {
+        check_int_trap(shell);
+        if shell.should_exit.is_some() || shell.flow != Flow::None {
+            break;
+        }
+        if guard::is_fork_bomb(&segment.text)
+            && !check_guard(shell, "bomba forkowa: funkcja wywołująca samą siebie w tle")
+        {
+            status = 1;
+            shell.last_status = status;
+            continue;
+        }
+        let text = segment.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let expanded = expand_aliases(shell, &segment.text);
+        let to_run = if segment.background {
+            format!("{expanded} &")
+        } else {
+            expanded
+        };
+        status = run_parsed(shell, &to_run);
+        shell.last_status = status;
+    }
+    status
+}
+
+/// Jedna linia (REPL po zebraniu kontynuacji PS2).
+#[allow(dead_code)]
 pub fn run_line(shell: &mut Shell, line: &str) -> i32 {
-    let tokens = match tokenize(line) {
+    run_source(shell, line)
+}
+
+/// Linia z ekspansją aliasów — aliasy rozwija `run_source` per segment,
+/// więc alias zdefiniowany po `;` w tej samej linii już działa.
+pub fn run_line_expanded(shell: &mut Shell, line: &str) -> i32 {
+    run_source(shell, line)
+}
+
+/// Skrypt: cała treść naraz (konstrukcje wielolinijkowe), nie linia po linii.
+pub fn run_script(shell: &mut Shell, content: &str) -> i32 {
+    run_source(shell, content)
+}
+
+fn run_parsed(shell: &mut Shell, text: &str) -> i32 {
+    let tokens = match tokenize(text) {
         Ok(tokens) => tokens,
         Err(msg) => {
             eprintln!("zlom: {msg}");
@@ -19,7 +324,10 @@ pub fn run_line(shell: &mut Shell, line: &str) -> i32 {
             return 2;
         }
     };
-    if tokens.is_empty() {
+    if tokens
+        .iter()
+        .all(|t| matches!(t, Token::Newline | Token::Semi))
+    {
         return shell.last_status;
     }
     let list = match parse(tokens) {
@@ -33,103 +341,869 @@ pub fn run_line(shell: &mut Shell, line: &str) -> i32 {
     run_list(shell, &list)
 }
 
-/// Wykonuje skrypt linia po linii (source, plik skryptu, ~/.zlomrc).
-/// v0.1 nie ma konstrukcji wielolinijkowych, więc linia = komenda.
-pub fn run_script(shell: &mut Shell, content: &str) -> i32 {
-    let mut status = shell.last_status;
-    for line in content.lines() {
-        if shell.should_exit.is_some() {
-            break;
+/// Podstawienie komendy: podpowłoka (migawka stanu) + przechwycenie stdout.
+/// Końcowe znaki nowej linii są ucinane, jak w bashu.
+pub fn run_cmdsub(shell: &mut Shell, script: &str) -> String {
+    // Idiom $(<plik): treść pliku bez uruchamiania komendy.
+    let trimmed = script.trim();
+    if let Some(target) = trimmed.strip_prefix('<') {
+        let target = target.trim();
+        if !target.is_empty()
+            && !target
+                .chars()
+                .any(|c| matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '&' | '<' | '>' | '`'))
+        {
+            let path = match crate::lexer::lex_fragment(target) {
+                Ok(word) => expand_word_single(shell, &word),
+                Err(_) => target.to_string(),
+            };
+            return match std::fs::read_to_string(&path) {
+                Ok(mut content) => {
+                    shell.last_cmdsub_status = Some(0);
+                    while content.ends_with('\n') {
+                        content.pop();
+                    }
+                    content
+                }
+                Err(e) => {
+                    eprintln!("zlom: {path}: {e}");
+                    shell.last_cmdsub_status = Some(1);
+                    String::new()
+                }
+            };
         }
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        status = run_line_expanded(shell, line);
     }
-    status
+    let snapshot = shell.snapshot();
+    let (status, bytes) = with_stdout_capture(shell, |shell| run_source(shell, script));
+    shell.restore(snapshot);
+    shell.last_cmdsub_status = Some(status);
+    let mut text = String::from_utf8_lossy(&bytes).to_string();
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    text
 }
 
-/// Linia z ekspansją aliasów przed parsowaniem. Alias rozwija się
-/// na początku każdej komendy w linii (po ; && || | &), jak w bashu
-/// dla aliasów zdefiniowanych wcześniej — także w tej samej linii,
-/// jeśli definicja stoi przed separatorem, bo segmenty wykonujemy
-/// po kolei przez run_line na całości po rozwinięciu znanych aliasów.
-/// Uwaga: alias zdefiniowany w tej samej linii rozwija się dopiero
-/// w następnej linii, dokładnie jak w bashu.
-pub fn run_line_expanded(shell: &mut Shell, line: &str) -> i32 {
-    let expanded = expand_aliases(shell, line);
-    run_line(shell, &expanded)
+/// Podstawienie procesu `<(cmd)` / `>(cmd)`: fork z potokiem,
+/// rozwija się do ścieżki /dev/fd/N. Fd zamyka wykonawca po komendzie
+/// (jak bash — przypisanie x=<(cmd) nie trzyma fd na później).
+pub fn run_procsub(shell: &mut Shell, script: &str, output: bool) -> String {
+    flush_stdio();
+    let (read_fd, write_fd) = match sys_pipe() {
+        Some(pair) => pair,
+        None => return "/dev/null".to_string(),
+    };
+    // Fd zwracany komendzie musi przetrwać exec (ścieżka /dev/fd/N).
+    let parent_fd = if output { write_fd } else { read_fd };
+    clear_cloexec(parent_fd);
+    #[cfg(unix)]
+    {
+        let pid = unsafe { ffi::fork() };
+        if pid == 0 {
+            sys::reset_child_signals();
+            shell.job_control = false;
+            if output {
+                sys_dup2(read_fd, 0);
+            } else {
+                sys_dup2(write_fd, 1);
+            }
+            sys_close(read_fd);
+            sys_close(write_fd);
+            shell.should_exit = None;
+            shell.flow = Flow::None;
+            let status = run_source(shell, script);
+            flush_stdio();
+            unsafe { ffi::_exit(status) }
+        } else if pid > 0 {
+            sys_close(if output { read_fd } else { write_fd });
+            shell.procsub_fds.push(parent_fd);
+            return format!("/dev/fd/{parent_fd}");
+        }
+    }
+    sys_close(read_fd);
+    sys_close(write_fd);
+    "/dev/null".to_string()
 }
 
+#[cfg(unix)]
+fn clear_cloexec(fd: i32) {
+    // F_SETFD = 2, FD_CLOEXEC = 1: zerujemy flagę.
+    unsafe {
+        ffi::fcntl(fd, 2, 0);
+    }
+}
+#[cfg(not(unix))]
+fn clear_cloexec(_fd: i32) {}
+
+fn close_procsub_fds(shell: &mut Shell) {
+    for fd in shell.procsub_fds.drain(..) {
+        sys_close(fd);
+    }
+}
+
+/// Uruchamia `f` z fd 1 przekierowanym do potoku czytanego w wątku
+/// (bez zakleszczenia przy wyjściu większym niż bufor potoku).
+fn with_stdout_capture<F>(shell: &mut Shell, f: F) -> (i32, Vec<u8>)
+where
+    F: FnOnce(&mut Shell) -> i32,
+{
+    flush_stdio();
+    let (read_fd, write_fd) = match sys_pipe() {
+        Some(pair) => pair,
+        None => return (f(shell), Vec::new()),
+    };
+    let reader = spawn_pipe_reader(read_fd);
+    let mut guard = FdGuard::new();
+    guard.redirect(write_fd, 1);
+    sys_close(write_fd);
+    let status = f(shell);
+    flush_stdio();
+    drop(guard);
+    let bytes = reader.join().unwrap_or_default();
+    (status, bytes)
+}
+
+fn spawn_pipe_reader(read_fd: i32) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+            let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
+            let _ = file.read_to_end(&mut bytes);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = read_fd;
+        }
+        bytes
+    })
+}
+
+fn spawn_pipe_writer(write_fd: i32, bytes: Vec<u8>) {
+    std::thread::spawn(move || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::FromRawFd;
+            let mut file = unsafe { std::fs::File::from_raw_fd(write_fd) };
+            let _ = file.write_all(&bytes);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (write_fd, bytes);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Dzielenie źródła na segmenty (alias w tej samej linii po ;)
+// ---------------------------------------------------------------------------
+
+struct Segment {
+    text: String,
+    background: bool,
+}
+
+/// Skaner współdzielony przez dzielenie na segmenty i ekspansję aliasów:
+/// pilnuje cytowania, $( ), ${ }, (( )), [[ ]], heredoców i zagnieżdżenia
+/// konstrukcji if/for/while/case, żeby separatory i słowa kluczowe
+/// rozpoznawać tylko tam, gdzie naprawdę są.
+struct Scanner {
+    chars: Vec<char>,
+    i: usize,
+    /// Stos konstrukcji: "if", "for", "while", "until", "case", "select".
+    constructs: Vec<&'static str>,
+    brace_depth: usize,
+    paren_depth: usize,
+    cond_depth: usize,
+    at_command_start: bool,
+    /// W case: następne słowo to wzorzec, nie komenda.
+    expect_case_pattern: bool,
+    prev_word: String,
+    pending_heredocs: Vec<(String, bool)>,
+}
+
+impl Scanner {
+    fn new(input: &str) -> Self {
+        Scanner {
+            chars: input.chars().collect(),
+            i: 0,
+            constructs: Vec::new(),
+            brace_depth: 0,
+            paren_depth: 0,
+            cond_depth: 0,
+            at_command_start: true,
+            expect_case_pattern: false,
+            prev_word: String::new(),
+            pending_heredocs: Vec::new(),
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.i).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.i + offset).copied()
+    }
+
+    fn depth(&self) -> usize {
+        self.constructs.len() + self.brace_depth + self.paren_depth + self.cond_depth
+    }
+
+    /// Przeskakuje cytowany fragment od znaku cudzysłowu/apostrofu/backticka.
+    fn skip_quoted(&mut self) {
+        let quote = self.chars[self.i];
+        self.i += 1;
+        while self.i < self.chars.len() {
+            let c = self.chars[self.i];
+            if quote != '\'' && c == '\\' {
+                self.i += 2;
+                continue;
+            }
+            self.i += 1;
+            if c == quote {
+                break;
+            }
+        }
+        self.at_command_start = false;
+    }
+
+    /// Przeskakuje ${...} (z zagnieżdżeniem) od znaku $.
+    fn skip_braced(&mut self) {
+        let mut depth = 0i32;
+        while self.i < self.chars.len() {
+            match self.chars[self.i] {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    self.i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            self.i += 1;
+        }
+        self.at_command_start = false;
+    }
+
+    /// Jeśli od bieżącej pozycji stoi `((...))` arytmetyczne, przeskakuje
+    /// całość i zwraca true. Zagnieżdżona podpowłoka `((cmd); ...)` daje false.
+    fn try_skip_arith(&mut self) -> bool {
+        if self.peek() != Some('(') || self.peek_at(1) != Some('(') {
+            return false;
+        }
+        let mut depth = 1i32;
+        let mut j = self.i + 2;
+        while j < self.chars.len() {
+            match self.chars[j] {
+                '\'' | '"' => {
+                    let quote = self.chars[j];
+                    j += 1;
+                    while j < self.chars.len() && self.chars[j] != quote {
+                        if quote == '"' && self.chars[j] == '\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                '(' => {
+                    depth += 1;
+                    j += 1;
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if self.chars.get(j + 1) == Some(&')') {
+                            self.i = j + 2;
+                            self.at_command_start = false;
+                            return true;
+                        }
+                        return false;
+                    }
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+        false
+    }
+
+    /// Rejestruje heredoc po `<<` (nie `<<<`): czyta delimiter.
+    /// Zwraca true, gdy to był heredoc (pozycja za delimiterem).
+    fn try_register_heredoc(&mut self) -> bool {
+        if self.peek() != Some('<') || self.peek_at(1) != Some('<') {
+            return false;
+        }
+        if self.peek_at(2) == Some('<') {
+            return false; // here-string
+        }
+        // ((x<<2)) obsługuje try_skip_arith; tu jesteśmy poza arytmetyką.
+        let mut j = self.i + 2;
+        let strip_tabs = if self.chars.get(j) == Some(&'-') {
+            j += 1;
+            true
+        } else {
+            false
+        };
+        while matches!(self.chars.get(j), Some(' ') | Some('\t')) {
+            j += 1;
+        }
+        let mut delim = String::new();
+        while j < self.chars.len() {
+            let c = self.chars[j];
+            if matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>') {
+                break;
+            }
+            if c == '\'' || c == '"' {
+                j += 1;
+                while j < self.chars.len() && self.chars[j] != c {
+                    delim.push(self.chars[j]);
+                    j += 1;
+                }
+                j += 1;
+            } else if c == '\\' && j + 1 < self.chars.len() {
+                delim.push(self.chars[j + 1]);
+                j += 2;
+            } else {
+                delim.push(c);
+                j += 1;
+            }
+        }
+        if delim.is_empty() {
+            return false;
+        }
+        self.pending_heredocs.push((delim, strip_tabs));
+        self.i = j;
+        self.at_command_start = false;
+        true
+    }
+
+    /// Po znaku nowej linii: konsumuje treści oczekujących heredoców.
+    /// Pozycja ląduje za linią delimitera (włącznie z jej \n).
+    fn consume_heredoc_bodies(&mut self) {
+        for (delim, strip_tabs) in std::mem::take(&mut self.pending_heredocs) {
+            loop {
+                if self.i >= self.chars.len() {
+                    break;
+                }
+                let start = self.i;
+                while self.i < self.chars.len() && self.chars[self.i] != '\n' {
+                    self.i += 1;
+                }
+                let mut line: String = self.chars[start..self.i].iter().collect();
+                if self.i < self.chars.len() {
+                    self.i += 1;
+                }
+                if strip_tabs {
+                    line = line.trim_start_matches('\t').to_string();
+                }
+                if line == delim {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Czyta słowo [A-Za-z0-9_-]+ od bieżącej pozycji, aktualizuje stos
+    /// konstrukcji. Zwraca słowo.
+    fn read_word(&mut self) -> String {
+        let start = self.i;
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            self.i += 1;
+        }
+        let word: String = self.chars[start..self.i].iter().collect();
+        if self.expect_case_pattern
+            && word == "esac"
+            && self.constructs.last() == Some(&"case")
+        {
+            // esac po ;; kończy case, nie jest wzorcem.
+            self.constructs.pop();
+            self.expect_case_pattern = false;
+            self.at_command_start = false;
+            self.prev_word = word.clone();
+            return word;
+        }
+        if self.cond_depth == 0 && self.at_command_start && !self.expect_case_pattern {
+            match word.as_str() {
+                "if" => self.constructs.push("if"),
+                "for" => self.constructs.push("for"),
+                "while" => self.constructs.push("while"),
+                "until" => self.constructs.push("until"),
+                "case" => self.constructs.push("case"),
+                "select" => self.constructs.push("select"),
+                "fi" => self.pop_construct(&["if"]),
+                "done" => self.pop_construct(&["for", "while", "until", "select"]),
+                "esac" => self.pop_construct(&["case"]),
+                _ => {}
+            }
+            self.at_command_start = matches!(
+                word.as_str(),
+                "then" | "do" | "else" | "elif" | "!" | "time"
+            );
+            if word == "in" && self.constructs.last() == Some(&"case") {
+                self.expect_case_pattern = true;
+            }
+        } else {
+            if word == "in"
+                && self.constructs.last() == Some(&"case")
+                && self.prev_word != "case"
+            {
+                // `case $x in` — in nie jest na początku komendy.
+                self.expect_case_pattern = true;
+            }
+            self.at_command_start = false;
+        }
+        self.prev_word = word.clone();
+        word
+    }
+
+    fn pop_construct(&mut self, kinds: &[&str]) {
+        if let Some(pos) = self
+            .constructs
+            .iter()
+            .rposition(|kind| kinds.contains(kind))
+        {
+            self.constructs.truncate(pos);
+        }
+    }
+}
+
+fn split_segments(input: &str) -> Vec<Segment> {
+    let mut scanner = Scanner::new(input);
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut seg_has_content = false;
+
+    macro_rules! push_segment {
+        ($end:expr, $background:expr) => {
+            segments.push(Segment {
+                text: scanner.chars[seg_start..$end].iter().collect(),
+                background: $background,
+            });
+        };
+    }
+
+    while scanner.i < scanner.chars.len() {
+        let c = scanner.chars[scanner.i];
+        match c {
+            '\'' | '"' | '`' => {
+                seg_has_content = true;
+                scanner.skip_quoted();
+            }
+            '\\' => {
+                seg_has_content = true;
+                scanner.i += 2;
+                scanner.at_command_start = false;
+            }
+            '$' if scanner.peek_at(1) == Some('{') => {
+                seg_has_content = true;
+                scanner.skip_braced();
+            }
+            '$' if scanner.peek_at(1) == Some('(') && scanner.peek_at(2) == Some('(') => {
+                // $((...)) przeskakujemy w całości, $(...) skanujemy normalnie
+                // (separatory w środku chroni paren_depth).
+                seg_has_content = true;
+                scanner.i += 1; // na pierwszy (
+                if !scanner.try_skip_arith() {
+                    scanner.paren_depth += 1;
+                    scanner.i += 1;
+                    scanner.at_command_start = true;
+                }
+            }
+            '#' if scanner.at_command_start
+                || matches!(
+                    scanner.chars.get(scanner.i.wrapping_sub(1)),
+                    Some(' ') | Some('\t') | Some('\n') | Some(';') | Some('&') | Some('|')
+                ) =>
+            {
+                // Komentarz do końca linii (nowa linia zostanie separatorem).
+                while scanner.i < scanner.chars.len() && scanner.chars[scanner.i] != '\n' {
+                    scanner.i += 1;
+                }
+            }
+            '<' if scanner.cond_depth == 0 && scanner.try_register_heredoc() => {
+                seg_has_content = true;
+            }
+            '(' => {
+                seg_has_content = true;
+                if scanner.cond_depth == 0 && scanner.try_skip_arith() {
+                    continue;
+                }
+                scanner.paren_depth += 1;
+                scanner.i += 1;
+                scanner.at_command_start = true;
+                if scanner.constructs.last() == Some(&"case") {
+                    scanner.expect_case_pattern = true;
+                }
+            }
+            ')' => {
+                seg_has_content = true;
+                scanner.paren_depth = scanner.paren_depth.saturating_sub(1);
+                scanner.i += 1;
+                scanner.at_command_start = true;
+                scanner.expect_case_pattern = false;
+            }
+            '{' if is_scanner_delimiter(scanner.peek_at(1)) => {
+                seg_has_content = true;
+                scanner.brace_depth += 1;
+                scanner.i += 1;
+                scanner.at_command_start = true;
+            }
+            '}' if is_scanner_delimiter(scanner.peek_at(1)) => {
+                seg_has_content = true;
+                scanner.brace_depth = scanner.brace_depth.saturating_sub(1);
+                scanner.i += 1;
+                scanner.at_command_start = false;
+            }
+            '[' if scanner.peek_at(1) == Some('[')
+                && is_scanner_delimiter(scanner.peek_at(2))
+                && scanner.at_command_start =>
+            {
+                seg_has_content = true;
+                scanner.cond_depth += 1;
+                scanner.i += 2;
+                scanner.at_command_start = false;
+            }
+            ']' if scanner.peek_at(1) == Some(']') && scanner.cond_depth > 0 => {
+                seg_has_content = true;
+                scanner.cond_depth -= 1;
+                scanner.i += 2;
+                scanner.at_command_start = false;
+            }
+            ';' if scanner.cond_depth == 0 => {
+                if scanner.peek_at(1) == Some(';') {
+                    // ;; w case: następna gałąź to wzorzec.
+                    scanner.i += 2;
+                    if scanner.peek() == Some('&') {
+                        scanner.i += 1;
+                    }
+                    scanner.at_command_start = true;
+                    if scanner.constructs.last() == Some(&"case") {
+                        scanner.expect_case_pattern = true;
+                    }
+                    continue;
+                }
+                if scanner.depth() == 0 && seg_has_content && scanner.pending_heredocs.is_empty()
+                {
+                    push_segment!(scanner.i, false);
+                    scanner.i += 1;
+                    seg_start = scanner.i;
+                    seg_has_content = false;
+                } else {
+                    scanner.i += 1;
+                }
+                scanner.at_command_start = true;
+            }
+            '\n' => {
+                scanner.i += 1;
+                if !scanner.pending_heredocs.is_empty() {
+                    scanner.consume_heredoc_bodies();
+                    // Po heredocu linia się skończyła: granica segmentu.
+                    if scanner.depth() == 0 && seg_has_content {
+                        push_segment!(scanner.i, false);
+                        seg_start = scanner.i;
+                        seg_has_content = false;
+                    }
+                } else if scanner.depth() == 0 && seg_has_content {
+                    push_segment!(scanner.i - 1, false);
+                    seg_start = scanner.i;
+                    seg_has_content = false;
+                }
+                scanner.at_command_start = true;
+            }
+            '&' if scanner.cond_depth == 0 => {
+                let prev = if scanner.i > 0 {
+                    scanner.chars.get(scanner.i - 1).copied()
+                } else {
+                    None
+                };
+                if scanner.peek_at(1) == Some('&') {
+                    scanner.i += 2;
+                    scanner.at_command_start = true;
+                } else if scanner.peek_at(1) == Some('>')
+                    || prev == Some('>')
+                    || prev == Some('<')
+                    || prev == Some('|')
+                {
+                    // &>file, 2>&1, <&0, |& — nie separator.
+                    scanner.i += 1;
+                    scanner.at_command_start = false;
+                } else if scanner.depth() == 0
+                    && seg_has_content
+                    && scanner.pending_heredocs.is_empty()
+                {
+                    push_segment!(scanner.i, true);
+                    scanner.i += 1;
+                    seg_start = scanner.i;
+                    seg_has_content = false;
+                    scanner.at_command_start = true;
+                } else {
+                    scanner.i += 1;
+                    scanner.at_command_start = true;
+                }
+            }
+            '|' if scanner.cond_depth == 0 => {
+                if scanner.peek_at(1) == Some('|') {
+                    scanner.i += 2;
+                } else {
+                    scanner.i += 1;
+                }
+                scanner.at_command_start = true;
+            }
+            ' ' | '\t' | '\r' => {
+                scanner.i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                seg_has_content = true;
+                scanner.read_word();
+            }
+            _ => {
+                seg_has_content = true;
+                scanner.i += 1;
+                if c == '!' && scanner.at_command_start {
+                    // Negacja potoku: następne słowo to komenda.
+                } else {
+                    scanner.at_command_start = false;
+                }
+            }
+        }
+    }
+    if seg_start < scanner.chars.len() {
+        let text: String = scanner.chars[seg_start..].iter().collect();
+        if !text.trim().is_empty() {
+            segments.push(Segment {
+                text,
+                background: false,
+            });
+        }
+    }
+    segments
+}
+
+fn is_scanner_delimiter(c: Option<char>) -> bool {
+    match c {
+        None => true,
+        Some(c) => matches!(
+            c,
+            ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ekspansja aliasów
+// ---------------------------------------------------------------------------
+
+/// Rozwija aliasy na początku każdej komendy w segmencie (po ; && || | &
+/// nowej linii, then/do/else/{/(). Alias wskazujący na inny alias rozwija
+/// się rekurencyjnie, alias na samego siebie (`ls='ls -l'`) raz.
+/// Nie rozwija wzorców case, treści heredoców ani [[ ]].
 fn expand_aliases(shell: &Shell, line: &str) -> String {
     if shell.aliases.is_empty() {
         return line.to_string();
     }
-    let mut current = line.to_string();
-    // Kilka przebiegów, żeby alias mógł wskazywać na inny alias.
-    for _ in 0..10 {
-        let next = expand_aliases_once(shell, &current);
-        if next == current {
-            break;
+    let mut scanner = Scanner::new(line);
+    let mut out = String::new();
+    let mut copied_until = 0usize;
+    // Alias kończący się spacją: następne słowo też jest aliasem (bash).
+    let mut expand_next_word = false;
+
+    while scanner.i < scanner.chars.len() {
+        let c = scanner.chars[scanner.i];
+        match c {
+            '\'' | '"' | '`' => scanner.skip_quoted(),
+            '\\' => {
+                scanner.i += 2;
+                scanner.at_command_start = false;
+            }
+            '$' if scanner.peek_at(1) == Some('{') => scanner.skip_braced(),
+            '<' if scanner.cond_depth == 0 && scanner.try_register_heredoc() => {}
+            '\n' => {
+                scanner.i += 1;
+                if !scanner.pending_heredocs.is_empty() {
+                    scanner.consume_heredoc_bodies();
+                }
+                scanner.at_command_start = true;
+            }
+            '(' => {
+                if scanner.cond_depth == 0 && scanner.try_skip_arith() {
+                    continue;
+                }
+                scanner.paren_depth += 1;
+                scanner.i += 1;
+                scanner.at_command_start = true;
+                if scanner.constructs.last() == Some(&"case") {
+                    scanner.expect_case_pattern = true;
+                }
+            }
+            ')' => {
+                scanner.paren_depth = scanner.paren_depth.saturating_sub(1);
+                scanner.i += 1;
+                scanner.at_command_start = true;
+                scanner.expect_case_pattern = false;
+            }
+            '{' if is_scanner_delimiter(scanner.peek_at(1)) => {
+                scanner.brace_depth += 1;
+                scanner.i += 1;
+                scanner.at_command_start = true;
+            }
+            '}' if is_scanner_delimiter(scanner.peek_at(1)) => {
+                scanner.brace_depth = scanner.brace_depth.saturating_sub(1);
+                scanner.i += 1;
+                scanner.at_command_start = false;
+            }
+            '[' if scanner.peek_at(1) == Some('[')
+                && is_scanner_delimiter(scanner.peek_at(2))
+                && scanner.at_command_start =>
+            {
+                scanner.cond_depth += 1;
+                scanner.i += 2;
+                scanner.at_command_start = false;
+            }
+            ']' if scanner.peek_at(1) == Some(']') && scanner.cond_depth > 0 => {
+                scanner.cond_depth -= 1;
+                scanner.i += 2;
+                scanner.at_command_start = false;
+            }
+            ';' | '&' | '|' if scanner.cond_depth == 0 => {
+                // ;; kończy gałąź case.
+                if c == ';' && scanner.peek_at(1) == Some(';') {
+                    scanner.i += 2;
+                    if scanner.peek() == Some('&') {
+                        scanner.i += 1;
+                    }
+                    if scanner.constructs.last() == Some(&"case") {
+                        scanner.expect_case_pattern = true;
+                    }
+                } else if (c == '&' || c == '|') && scanner.peek_at(1) == Some(c) {
+                    scanner.i += 2;
+                } else {
+                    scanner.i += 1;
+                }
+                scanner.at_command_start = true;
+            }
+            ' ' | '\t' | '\r' => {
+                scanner.i += 1;
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let word_start = scanner.i;
+                let was_command_start = scanner.at_command_start;
+                let prev_word = scanner.prev_word.clone();
+                let word = scanner.read_word();
+                let expandable = scanner.cond_depth == 0
+                    && !scanner.expect_case_pattern
+                    && (was_command_start || expand_next_word)
+                    && !matches!(
+                        word.as_str(),
+                        "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until"
+                            | "do" | "done" | "case" | "esac" | "in" | "function" | "select"
+                    )
+                    && !matches!(prev_word.as_str(), "for" | "case" | "function" | "select")
+                    && scanner.peek() != Some('=');
+                expand_next_word = false;
+                if expandable {
+                    if let Some(replacement) = expand_alias_word(shell, &word) {
+                        out.push_str(
+                            &scanner.chars[copied_until..word_start]
+                                .iter()
+                                .collect::<String>(),
+                        );
+                        out.push_str(&replacement);
+                        copied_until = scanner.i;
+                        expand_next_word = replacement.ends_with(' ');
+                        scanner.at_command_start = false;
+                    }
+                }
+            }
+            _ => {
+                scanner.i += 1;
+                if !(c == '!' && scanner.at_command_start) {
+                    scanner.at_command_start = false;
+                }
+            }
         }
-        current = next;
     }
-    current
+    out.push_str(&scanner.chars[copied_until..].iter().collect::<String>());
+    out
 }
 
-fn expand_aliases_once(shell: &Shell, line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    let mut at_command_start = true;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\'' || c == '"' {
-            // Cytowany fragment kopiujemy bez zmian.
-            out.push(c);
-            i += 1;
-            while i < chars.len() && chars[i] != c {
-                out.push(chars[i]);
-                i += 1;
-            }
-            if i < chars.len() {
-                out.push(chars[i]);
-                i += 1;
-            }
-            at_command_start = false;
+/// Rozwija alias i ewentualny alias na jego początku, z ochroną przed
+/// cyklem (`ls='ls -l'` rozwija się raz). None = brak aliasu.
+fn expand_alias_word(shell: &Shell, word: &str) -> Option<String> {
+    let mut visited: Vec<String> = Vec::new();
+    let mut current = word.to_string();
+    let mut suffix = String::new();
+    loop {
+        let value = shell.aliases.get(&current)?;
+        if visited.contains(&current) {
+            return Some(format!("{current}{suffix}"));
+        }
+        visited.push(current.clone());
+        let value = value.clone();
+        // Pierwsze słowo wartości może być kolejnym aliasem.
+        let first_end = value
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(value.len());
+        let first = &value[..first_end];
+        if !first.is_empty() && shell.aliases.contains_key(first) && !visited.contains(&first.to_string()) {
+            suffix = format!("{}{}", &value[first_end..], suffix);
+            current = first.to_string();
             continue;
         }
-        if at_command_start && (c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            let start = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '-')
-            {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            match shell.aliases.get(&word) {
-                Some(value) if !value.is_empty() => out.push_str(value),
-                _ => out.push_str(&word),
-            }
-            at_command_start = false;
-            continue;
+        return Some(format!("{value}{suffix}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Listy, &&/||, potoki
+// ---------------------------------------------------------------------------
+
+/// Strażnik bezpieczeństwa: true = wolno wykonać.
+/// Interaktywnie pyta na terminalu, nieinteraktywnie ostrzega
+/// (albo odmawia przy ZLOM_STRICT=1), ZLOM_UNSAFE=1 wyłącza.
+pub fn check_guard(shell: &Shell, danger: &str) -> bool {
+    let interactive_tty = shell.interactive && sys::isatty(0);
+    match guard::guard_decision(true, interactive_tty, shell.unsafe_mode, shell.strict_mode) {
+        GuardDecision::Allow => true,
+        GuardDecision::Warn => {
+            eprintln!("zlom: UWAGA (strażnik): {danger} — wykonuję (ZLOM_STRICT=1 odmawia, ZLOM_UNSAFE=1 wyłącza ostrzeżenia)");
+            true
         }
-        out.push(c);
-        i += 1;
-        if matches!(c, ';' | '|' | '&') {
-            at_command_start = true;
-        } else if !c.is_whitespace() {
-            at_command_start = false;
+        GuardDecision::Refuse => {
+            eprintln!("zlom: strażnik: odmowa wykonania: {danger} (ZLOM_STRICT=1)");
+            false
+        }
+        GuardDecision::Confirm => {
+            eprint!("zlom: UWAGA (strażnik): {danger}. Kontynuować? [y/N] ");
+            let _ = io::stderr().flush();
+            // Czytamy odpowiedź bajt po bajcie (terminal w trybie
+            // kanonicznym — edytor przywrócił termios po linii).
+            let mut answer = String::new();
+            while let Some(byte) = read_fd_byte(0) {
+                if byte == b'\n' {
+                    break;
+                }
+                answer.push(byte as char);
+            }
+            if guard::answer_is_yes(&answer) {
+                true
+            } else {
+                eprintln!("zlom: strażnik: anulowano");
+                false
+            }
         }
     }
-    out
 }
 
 fn run_list(shell: &mut Shell, list: &CommandList) -> i32 {
     let mut status = shell.last_status;
     for item in &list.items {
-        if shell.should_exit.is_some() {
+        if shell.should_exit.is_some() || shell.flow != Flow::None {
             break;
         }
         status = run_and_or(shell, item);
@@ -139,404 +1213,2835 @@ fn run_list(shell: &mut Shell, list: &CommandList) -> i32 {
 }
 
 fn run_and_or(shell: &mut Shell, item: &AndOr) -> i32 {
+    // Łańcuch &&/|| z & na końcu działa w tle w całości (fork), jak w bashu.
+    let background_chain = !item.rest.is_empty()
+        && item
+            .rest
+            .last()
+            .map(|(_, pipeline)| pipeline.background)
+            .unwrap_or(false);
+    if background_chain {
+        let mut foreground = item.clone();
+        if let Some((_, last)) = foreground.rest.last_mut() {
+            last.background = false;
+        }
+        let description = describe_and_or(item);
+        return fork_background(shell, description, move |shell| {
+            run_and_or(shell, &foreground)
+        });
+    }
+
+    let total = 1 + item.rest.len();
     let mut status = run_pipeline(shell, &item.first);
     shell.last_status = status;
-    for (is_and, pipeline) in &item.rest {
+    maybe_errexit(shell, &item.first, status, total == 1);
+    for (index, (is_and, pipeline)) in item.rest.iter().enumerate() {
+        if shell.should_exit.is_some() || shell.flow != Flow::None {
+            break;
+        }
         let should_run = if *is_and { status == 0 } else { status != 0 };
         if should_run {
             status = run_pipeline(shell, pipeline);
             shell.last_status = status;
+            maybe_errexit(shell, pipeline, status, index + 2 == total);
         }
     }
     status
+}
+
+/// `set -e`: wyjście przy błędzie potoku, który nie jest warunkiem,
+/// negacją ani nieostatnim ogniwem łańcucha &&/||.
+fn maybe_errexit(shell: &mut Shell, pipeline: &Pipeline, status: i32, is_last: bool) {
+    if shell.errexit
+        && status != 0
+        && is_last
+        && !pipeline.negate
+        && !pipeline.background
+        && shell.condition_depth == 0
+        && shell.flow == Flow::None
+        && shell.should_exit.is_none()
+    {
+        shell.should_exit = Some(status);
+    }
+}
+
+fn describe_and_or(item: &AndOr) -> String {
+    let mut parts = vec![describe_pipeline(&item.first)];
+    for (is_and, pipeline) in &item.rest {
+        parts.push(format!(
+            "{} {}",
+            if *is_and { "&&" } else { "||" },
+            describe_pipeline(pipeline)
+        ));
+    }
+    parts.join(" ")
+}
+
+fn describe_pipeline(pipeline: &Pipeline) -> String {
+    pipeline
+        .commands
+        .iter()
+        .map(|node| node.describe())
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Wejście dla następnej komendy w potoku.
 enum PipeInput {
     None,
-    FromChild(ChildStdout),
     Bytes(Vec<u8>),
+    Fd(i32),
+}
+
+struct ElementOutcome {
+    /// Status, gdy element wykonał się w procesie; None dla dziecka
+    /// zewnętrznego, na które czekamy na końcu potoku (waitpid).
+    status: Option<i32>,
+    child_pid: Option<u32>,
+    next_input: PipeInput,
 }
 
 fn run_pipeline(shell: &mut Shell, pipeline: &Pipeline) -> i32 {
+    if pipeline.background && pipeline_needs_fork(shell, pipeline) {
+        let foreground = {
+            let mut clone = pipeline.clone();
+            clone.background = false;
+            clone
+        };
+        let description = describe_pipeline(pipeline);
+        return fork_background(shell, description, move |shell| {
+            run_pipeline(shell, &foreground)
+        });
+    }
+
+    // Grupa procesów potoku: zagnieżdżone potoki (konstrukcja złożona
+    // jako element) dołączają do grupy zewnętrznej; zadanie w tle
+    // zawsze dostaje własną grupę.
+    let saved_pgid = shell.pipeline_pgid;
+    let saved_background = shell.pipeline_background;
+    if shell.pipeline_depth == 0 || pipeline.background {
+        shell.pipeline_pgid = 0;
+    }
+    shell.pipeline_background = pipeline.background;
+    shell.pipeline_depth += 1;
+
     let total = pipeline.commands.len();
     let mut input = PipeInput::None;
-    let mut children: Vec<Child> = Vec::new();
-    let mut last_status = 0;
-    let mut last_was_builtin = false;
+    let mut children: Vec<(usize, u32)> = Vec::new();
+    let mut statuses: Vec<Option<i32>> = vec![None; total];
 
-    for (idx, cmd) in pipeline.commands.iter().enumerate() {
+    for (idx, node) in pipeline.commands.iter().enumerate() {
         let is_last = idx + 1 == total;
-        let expanded = expand_command(shell, cmd);
-
-        // Same przypisania bez komendy: ustaw zmienne w powłoce.
-        if expanded.words.is_empty() {
-            for (name, value) in &expanded.assignments {
-                let export = shell.exported.contains(name);
-                shell.set_var(name, value, export);
-            }
-            // Przekierowania bez komendy tworzą pliki, jak w sh.
-            if let Err(msg) = apply_redirects_only(&expanded) {
-                eprintln!("zlom: {msg}");
-                last_status = 1;
-            } else {
-                last_status = 0;
-            }
-            last_was_builtin = true;
-            input = PipeInput::Bytes(Vec::new());
-            continue;
+        let pipe_both = pipeline.pipe_both.get(idx).copied().unwrap_or(false);
+        let outcome = run_element(shell, node, input, !is_last, pipe_both, total > 1);
+        close_procsub_fds(shell);
+        statuses[idx] = outcome.status;
+        if let Some(pid) = outcome.child_pid {
+            children.push((idx, pid));
         }
-
-        let name = expanded.words[0].clone();
-        let args = &expanded.words[1..];
-
-        if builtins::is_builtin(&name) {
-            // Builtin: wyjście do pliku, potoku (bufor) albo terminala.
-            let mut captured: Vec<u8> = Vec::new();
-            let status = run_builtin_with_redirects(
-                shell,
-                &name,
-                args,
-                &expanded,
-                !is_last,
-                &mut captured,
-            );
-            last_status = status;
-            last_was_builtin = true;
-            input = if is_last {
-                PipeInput::None
-            } else {
-                PipeInput::Bytes(captured)
-            };
-            continue;
+        input = outcome.next_input;
+        if shell.flow != Flow::None && total == 1 {
+            break;
         }
-
-        // Komenda zewnętrzna.
-        match spawn_external(shell, &name, args, &expanded, input, !is_last) {
-            Ok(child) => {
-                input = PipeInput::None;
-                if !is_last {
-                    // stdout dziecka jest wejściem następnej komendy;
-                    // wyjmujemy je, dziecko czeka w liście.
-                    let mut child = child;
-                    if let Some(stdout) = child.stdout.take() {
-                        input = PipeInput::FromChild(stdout);
-                    }
-                    children.push(child);
-                } else {
-                    children.push(child);
-                }
-                last_was_builtin = false;
-            }
-            Err(status) => {
-                last_status = status;
-                last_was_builtin = false;
-                input = PipeInput::Bytes(Vec::new());
-                // Reszta potoku dostaje puste wejście, jak w sh.
-                if is_last {
-                    // status zostaje
-                }
-            }
-        }
+    }
+    // Zamknij ewentualne wejście, którego nikt nie odebrał.
+    if let PipeInput::Fd(fd) = input {
+        sys_close(fd);
+    }
+    let pgid = shell.pipeline_pgid;
+    shell.pipeline_depth -= 1;
+    shell.pipeline_background = saved_background;
+    if shell.pipeline_depth == 0 || pipeline.background {
+        shell.pipeline_pgid = if shell.pipeline_depth == 0 {
+            0
+        } else {
+            saved_pgid
+        };
     }
 
     if pipeline.background {
-        if let Some(child) = children.pop() {
-            let pid = child.id();
-            let desc = describe_pipeline(pipeline);
-            let id = shell.add_job(pid, child, desc);
-            println!("[{id}] {pid}");
-            // Wcześniejsze dzieci potoku zbieramy w wątku, żeby nie wisiały zombie.
-            for mut child in children {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            return 0;
+        // Zewnętrzny potok w tle: wszystkie dzieci to jedno zadanie
+        // we własnej grupie procesów; poll_jobs zbiera ich zakończenia.
+        if !children.is_empty() {
+            let pids: Vec<u32> = children.iter().map(|(_, pid)| *pid).collect();
+            let leader = pids[0];
+            let id = shell.add_job(pids, pgid, describe_pipeline(pipeline));
+            println!("[{id}] {leader}");
         }
         return 0;
     }
 
-    // Czekamy na wszystkie dzieci; status = ostatnia komenda potoku.
-    let mut status = last_status;
-    let count = children.len();
-    for (idx, mut child) in children.into_iter().enumerate() {
-        let code = child
-            .wait()
-            .map(|s| s.code().unwrap_or(1))
-            .unwrap_or(1);
-        if idx + 1 == count && !last_was_builtin {
-            status = code;
+    // Pierwszy plan: terminal już oddany grupie przy spawnie
+    // (spawn_external), tu czekamy z WUNTRACED na zatrzymanie.
+    let pids: Vec<u32> = children.iter().map(|(_, pid)| *pid).collect();
+    let mut stopped: Option<(i32, Vec<u32>)> = None;
+    for (idx, pid) in &children {
+        loop {
+            match sys::waitpid_event(*pid, sys::WUNTRACED) {
+                Some(WaitEvent::Exited(code)) => {
+                    statuses[*idx] = Some(code);
+                    break;
+                }
+                Some(WaitEvent::Stopped(sig)) => {
+                    statuses[*idx] = Some(128 + sig);
+                    match &mut stopped {
+                        Some((_, remaining)) => remaining.push(*pid),
+                        None => stopped = Some((sig, vec![*pid])),
+                    }
+                    break;
+                }
+                Some(WaitEvent::Continued) => continue,
+                None => {
+                    statuses[*idx] = Some(127);
+                    break;
+                }
+            }
         }
     }
+    if shell.job_control && pgid > 0 {
+        // Terminal wraca do powłoki.
+        sys::tcsetpgrp(0, shell.shell_pgid);
+    }
+    check_int_trap(shell);
+    if let Some((sig, remaining)) = stopped {
+        // Ctrl-Z / SIGSTOP: zadanie wraca na listę jako Stopped,
+        // powłoka odzyskuje terminal i prompt.
+        let description = describe_pipeline(pipeline);
+        let id = shell.add_stopped_job(pids, remaining, pgid, description.clone(), sig);
+        println!("[{id}] Stopped (sygnał {sig}) {description}");
+        let status = 128 + sig;
+        shell.last_status = status;
+        return status;
+    }
+    let mut status = if shell.pipefail {
+        statuses
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                Some(code) if *code != 0 => Some(*code),
+                _ => None,
+            })
+            .unwrap_or(0)
+    } else {
+        statuses.last().copied().flatten().unwrap_or(0)
+    };
+    if pipeline.negate {
+        status = if status == 0 { 1 } else { 0 };
+    }
+    shell.last_status = status;
     status
 }
 
-struct ExpandedCommand {
-    assignments: Vec<(String, String)>,
-    words: Vec<String>,
-    redirects: Vec<(u8, bool, String)>,
+/// Kod wyjścia dziecka: kod albo 128+sygnał.
+pub fn exit_status_code(status: &std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or_else(|| signal_status(status))
 }
 
-fn expand_command(shell: &Shell, cmd: &SimpleCommand) -> ExpandedCommand {
+#[cfg(unix)]
+fn signal_status(status: &std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().map(|sig| 128 + sig).unwrap_or(1)
+}
+#[cfg(not(unix))]
+fn signal_status(_status: &std::process::ExitStatus) -> i32 {
+    1
+}
+
+/// Czy potok w tle wymaga forka (element w procesie: builtin, funkcja,
+/// konstrukcja złożona), czy wystarczą same procesy zewnętrzne.
+fn pipeline_needs_fork(shell: &Shell, pipeline: &Pipeline) -> bool {
+    pipeline.commands.iter().any(|node| match &node.kind {
+        CommandKind::Simple(cmd) => match cmd.words.first().and_then(|w| w.as_literal()) {
+            Some(name) => {
+                builtins::is_builtin(&name)
+                    || shell.functions.contains_key(&name)
+                    || matches!(
+                        name.as_str(),
+                        "local" | "declare" | "typeset" | "readonly" | "command" | "builtin"
+                            | "exec"
+                    )
+            }
+            None => true, // same przypisania/przekierowania
+        },
+        _ => true,
+    })
+}
+
+/// fork(2): dziecko wykonuje `f` i kończy się jej statusem,
+/// rodzic dostaje zadanie w tle i status 0.
+fn fork_background<F>(shell: &mut Shell, description: String, f: F) -> i32
+where
+    F: FnOnce(&mut Shell) -> i32,
+{
+    flush_stdio();
+    #[cfg(unix)]
+    {
+        let pid = unsafe { ffi::fork() };
+        if pid == 0 {
+            // Dziecko: własna grupa procesów, domyślne sygnały,
+            // własny przepływ, bez job control terminala rodzica.
+            sys::reset_child_signals();
+            sys::setpgid(0, 0);
+            shell.job_control = false;
+            shell.pipeline_pgid = 0;
+            shell.pipeline_depth = 0;
+            shell.pipeline_background = false;
+            shell.should_exit = None;
+            shell.flow = Flow::None;
+            let status = f(shell);
+            flush_stdio();
+            unsafe { ffi::_exit(status) }
+        } else if pid > 0 {
+            sys::setpgid(pid, pid);
+            let id = shell.add_job(vec![pid as u32], pid, description);
+            println!("[{id}] {pid}");
+            return 0;
+        }
+    }
+    // Brak forka: wykonaj synchronicznie (uczciwy fallback).
+    let _ = description;
+    f(shell)
+}
+
+// ---------------------------------------------------------------------------
+// Element potoku: prosta komenda albo konstrukcja złożona
+// ---------------------------------------------------------------------------
+
+fn run_element(
+    shell: &mut Shell,
+    node: &CommandNode,
+    input: PipeInput,
+    to_pipe: bool,
+    pipe_both: bool,
+    in_pipeline: bool,
+) -> ElementOutcome {
+    match &node.kind {
+        CommandKind::Simple(cmd) => {
+            let expanded = expand_simple(shell, cmd);
+            if let Some(status) = check_expand_error(shell) {
+                return ElementOutcome {
+                    status: Some(status),
+                    child_pid: None,
+                    next_input: if to_pipe {
+                        PipeInput::Bytes(Vec::new())
+                    } else {
+                        PipeInput::None
+                    },
+                };
+            }
+            run_simple_expanded(
+                shell,
+                expanded,
+                input,
+                to_pipe,
+                pipe_both,
+                in_pipeline,
+                Lookup::Normal,
+            )
+        }
+        _ => {
+            // Konstrukcja złożona w procesie; w potoku na migawce stanu.
+            let snapshot = if in_pipeline {
+                Some(shell.snapshot())
+            } else {
+                None
+            };
+            let (status, captured) =
+                run_with_io(shell, input, &node.redirects, to_pipe, pipe_both, |shell| {
+                    run_compound(shell, node)
+                });
+            if let Some(snapshot) = snapshot {
+                let flow = shell.flow;
+                shell.restore(snapshot);
+                if !in_pipeline {
+                    shell.flow = flow;
+                }
+            }
+            ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: if to_pipe {
+                    PipeInput::Bytes(captured)
+                } else {
+                    PipeInput::None
+                },
+            }
+        }
+    }
+}
+
+/// Pojedyncza komenda poza potokiem (ciało funkcji).
+fn run_command_node(shell: &mut Shell, node: &CommandNode) -> i32 {
+    let outcome = run_element(shell, node, PipeInput::None, false, false, false);
+    match (outcome.status, outcome.child_pid) {
+        (Some(status), _) => status,
+        (None, Some(pid)) => waitpid_block(pid),
+        (None, None) => 0,
+    }
+}
+
+fn check_expand_error(shell: &mut Shell) -> Option<i32> {
+    let msg = shell.expand_error.take()?;
+    eprintln!("zlom: {msg}");
+    shell.last_status = 1;
+    if !shell.interactive {
+        // Jak bash w skrypcie: błąd ekspansji kończy powłokę.
+        shell.should_exit = Some(1);
+    }
+    Some(1)
+}
+
+// ---------------------------------------------------------------------------
+// Przekierowania i wejście/wyjście elementu (dup2 + przywracanie)
+// ---------------------------------------------------------------------------
+
+struct FdGuard {
+    saved: Vec<(i32, i32)>, // (fd, zapisana kopia albo -1)
+}
+
+impl FdGuard {
+    fn new() -> Self {
+        FdGuard { saved: Vec::new() }
+    }
+
+    fn save(&mut self, fd: i32) {
+        if !self.saved.iter().any(|(saved_fd, _)| *saved_fd == fd) {
+            let copy = sys_dup(fd);
+            self.saved.push((fd, copy));
+        }
+    }
+
+    /// dup2(src, dst) z zapisem dst do przywrócenia.
+    fn redirect(&mut self, src: i32, dst: i32) {
+        self.save(dst);
+        if src != dst {
+            sys_dup2(src, dst);
+        }
+    }
+
+    fn close_fd(&mut self, fd: i32) {
+        self.save(fd);
+        sys_close(fd);
+    }
+}
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        flush_stdio();
+        for (fd, copy) in self.saved.drain(..).rev() {
+            if copy >= 0 {
+                sys_dup2(copy, fd);
+                sys_close(copy);
+            } else {
+                sys_close(fd);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ExpandedRedirect {
+    fd: u8,
+    kind: RedirKind,
+    target: Option<String>,
+}
+
+fn expand_redirects(shell: &mut Shell, redirects: &[Redirect]) -> Vec<ExpandedRedirect> {
+    redirects
+        .iter()
+        .map(|redirect| {
+            let target = match (&redirect.kind, &redirect.target) {
+                (RedirKind::Heredoc { body, expand }, _) => {
+                    if *expand {
+                        match crate::lexer::lex_heredoc_body(body) {
+                            Ok(word) => Some(expand_word_single(shell, &word)),
+                            Err(_) => Some(body.clone()),
+                        }
+                    } else {
+                        Some(body.clone())
+                    }
+                }
+                (_, Some(word)) => Some(expand_word_single(shell, word)),
+                (_, None) => None,
+            };
+            ExpandedRedirect {
+                fd: redirect.fd,
+                kind: redirect.kind.clone(),
+                target,
+            }
+        })
+        .collect()
+}
+
+/// Stosuje wejście potoku, przechwycenie wyjścia do potoku i przekierowania
+/// (w tej kolejności, przekierowania wygrywają i widzą potok przy 2>&1).
+/// Zwraca strażnika fd i wątek czytający przechwycone wyjście.
+fn apply_io(
+    input: PipeInput,
+    redirects: &[ExpandedRedirect],
+    to_pipe: bool,
+    pipe_both: bool,
+) -> Result<(FdGuard, Option<std::thread::JoinHandle<Vec<u8>>>), String> {
+    flush_stdio();
+    let mut guard = FdGuard::new();
+
+    match input {
+        PipeInput::None => {}
+        PipeInput::Fd(fd) => {
+            guard.redirect(fd, 0);
+            sys_close(fd);
+        }
+        PipeInput::Bytes(bytes) => {
+            if let Some((read_fd, write_fd)) = sys_pipe() {
+                spawn_pipe_writer(write_fd, bytes);
+                guard.redirect(read_fd, 0);
+                sys_close(read_fd);
+            }
+        }
+    }
+
+    let mut reader = None;
+    if to_pipe {
+        if let Some((read_fd, write_fd)) = sys_pipe() {
+            reader = Some(spawn_pipe_reader(read_fd));
+            guard.redirect(write_fd, 1);
+            if pipe_both {
+                guard.redirect(write_fd, 2);
+            }
+            sys_close(write_fd);
+        }
+    }
+
+    for redirect in redirects {
+        apply_redirect(&mut guard, redirect)?;
+    }
+    Ok((guard, reader))
+}
+
+fn apply_redirect(guard: &mut FdGuard, redirect: &ExpandedRedirect) -> Result<(), String> {
+    let fd = redirect.fd as i32;
+    match &redirect.kind {
+        RedirKind::Dup(target) => match target {
+            Some(src) => guard.redirect(*src as i32, fd),
+            None => guard.close_fd(fd),
+        },
+        RedirKind::Herestring | RedirKind::Heredoc { .. } => {
+            let mut text = redirect.target.clone().unwrap_or_default();
+            if matches!(redirect.kind, RedirKind::Herestring) {
+                text.push('\n');
+            }
+            if let Some((read_fd, write_fd)) = sys_pipe() {
+                spawn_pipe_writer(write_fd, text.into_bytes());
+                guard.redirect(read_fd, fd);
+                sys_close(read_fd);
+            }
+        }
+        RedirKind::WriteBoth | RedirKind::AppendBoth => {
+            let target = redirect.target.as_deref().unwrap_or("");
+            let file = open_redirect_file(
+                matches!(redirect.kind, RedirKind::AppendBoth),
+                target,
+            )?;
+            let raw = file_raw_fd(&file);
+            guard.redirect(raw, 1);
+            guard.redirect(raw, 2);
+            // Plik zamknie się po dropie; deskryptory 1/2 mają własne kopie.
+            drop(file);
+        }
+        RedirKind::Read | RedirKind::Write | RedirKind::Append | RedirKind::ReadWrite => {
+            let target = redirect.target.as_deref().unwrap_or("");
+            let file = match redirect.kind {
+                RedirKind::Read => std::fs::File::open(target)
+                    .map_err(|e| format!("{target}: {e}"))?,
+                RedirKind::ReadWrite => std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .open(target)
+                    .map_err(|e| format!("{target}: {e}"))?,
+                RedirKind::Append => open_redirect_file(true, target)?,
+                _ => open_redirect_file(false, target)?,
+            };
+            let raw = file_raw_fd(&file);
+            guard.redirect(raw, fd);
+            drop(file);
+        }
+    }
+    Ok(())
+}
+
+fn open_redirect_file(append: bool, target: &str) -> Result<std::fs::File, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    options
+        .open(target)
+        .map_err(|e| format!("{target}: {e}"))
+}
+
+#[cfg(unix)]
+fn file_raw_fd(file: &std::fs::File) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    file.as_raw_fd()
+}
+#[cfg(not(unix))]
+fn file_raw_fd(_file: &std::fs::File) -> i32 {
+    -1
+}
+
+/// Wykonuje `f` w procesie z zastosowanym IO elementu; zwraca status
+/// i przechwycone wyjście (gdy element idzie do potoku).
+fn run_with_io<F>(
+    shell: &mut Shell,
+    input: PipeInput,
+    redirects: &[Redirect],
+    to_pipe: bool,
+    pipe_both: bool,
+    f: F,
+) -> (i32, Vec<u8>)
+where
+    F: FnOnce(&mut Shell) -> i32,
+{
+    let expanded = expand_redirects(shell, redirects);
+    if let Some(status) = check_expand_error(shell) {
+        return (status, Vec::new());
+    }
+    run_with_expanded_io(shell, input, &expanded, to_pipe, pipe_both, f)
+}
+
+fn run_with_expanded_io<F>(
+    shell: &mut Shell,
+    input: PipeInput,
+    redirects: &[ExpandedRedirect],
+    to_pipe: bool,
+    pipe_both: bool,
+    f: F,
+) -> (i32, Vec<u8>)
+where
+    F: FnOnce(&mut Shell) -> i32,
+{
+    match apply_io(input, redirects, to_pipe, pipe_both) {
+        Ok((guard, reader)) => {
+            let status = f(shell);
+            flush_stdio();
+            drop(guard);
+            let captured = reader.map(|r| r.join().unwrap_or_default()).unwrap_or_default();
+            (status, captured)
+        }
+        Err(msg) => {
+            eprintln!("zlom: {msg}");
+            (1, Vec::new())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Przypisania
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum ExpandedAssignValue {
+    Scalar(String),
+    /// Elementy tablicy: (indeks tekstowy, wartość) — None = kolejny.
+    Array(Vec<(Option<i64>, String)>),
+}
+
+#[derive(Clone)]
+struct ExpandedAssignment {
+    name: String,
+    index: Option<i64>,
+    append: bool,
+    value: ExpandedAssignValue,
+}
+
+fn expand_assignment(shell: &mut Shell, assignment: &Assignment) -> ExpandedAssignment {
+    let index = assignment.index.as_ref().map(|text| {
+        crate::arith::eval(shell, text).unwrap_or_else(|msg| {
+            if shell.expand_error.is_none() {
+                shell.expand_error = Some(msg);
+            }
+            0
+        })
+    });
+    let value = match &assignment.value {
+        AssignValue::Scalar(word) => {
+            ExpandedAssignValue::Scalar(expand_word_single(shell, word))
+        }
+        AssignValue::Array(elems) => {
+            let mut entries = Vec::new();
+            for elem in elems {
+                if let Some((index_text, value_word)) = split_array_element(elem) {
+                    let idx = crate::arith::eval(shell, &index_text).unwrap_or_else(|msg| {
+                        if shell.expand_error.is_none() {
+                            shell.expand_error = Some(msg);
+                        }
+                        0
+                    });
+                    entries.push((Some(idx), expand_word_single(shell, &value_word)));
+                } else {
+                    // Element rozwija się jak argument: dzielenie i glob.
+                    for value in expand_word(shell, elem) {
+                        entries.push((None, value));
+                    }
+                }
+            }
+            ExpandedAssignValue::Array(entries)
+        }
+    };
+    ExpandedAssignment {
+        name: assignment.name.clone(),
+        index,
+        append: assignment.append,
+        value,
+    }
+}
+
+/// Element tablicy w formie `[indeks]=wartość`.
+fn split_array_element(word: &Word) -> Option<(String, Word)> {
+    let first = word.parts.first()?;
+    let text = match first {
+        crate::lexer::Part::Lit { text, quoted: false } => text,
+        _ => return None,
+    };
+    let rest = text.strip_prefix('[')?;
+    let close = rest.find("]=")?;
+    let index = rest[..close].to_string();
+    let value_rest = &rest[close + 2..];
+    let mut parts = Vec::new();
+    if !value_rest.is_empty() {
+        parts.push(crate::lexer::Part::Lit {
+            text: value_rest.to_string(),
+            quoted: false,
+        });
+    }
+    parts.extend(word.parts[1..].iter().cloned());
+    Some((index, Word { parts }))
+}
+
+fn apply_assignment(shell: &mut Shell, assignment: &ExpandedAssignment) -> Result<(), String> {
+    if shell.readonly.contains(&assignment.name) {
+        return Err(format!("{}: zmienna tylko do odczytu", assignment.name));
+    }
+    match &assignment.value {
+        ExpandedAssignValue::Scalar(value) => {
+            let value = if assignment.append {
+                let current = match assignment.index {
+                    Some(idx) => crate::arith::resolve_index(shell, &assignment.name, idx)
+                        .and_then(|i| {
+                            shell
+                                .arrays
+                                .get(&assignment.name)
+                                .and_then(|a| a.get(&i).cloned())
+                        })
+                        .unwrap_or_default(),
+                    None => shell.get_var(&assignment.name).unwrap_or("").to_string(),
+                };
+                format!("{current}{value}")
+            } else {
+                value.clone()
+            };
+            match assignment.index {
+                Some(idx) => {
+                    if let Some(resolved) =
+                        crate::arith::resolve_index(shell, &assignment.name, idx)
+                    {
+                        shell.set_array_elem(&assignment.name, resolved, &value);
+                    } else {
+                        return Err(format!("{}: indeks poza zakresem", assignment.name));
+                    }
+                }
+                None => {
+                    let export = shell.exported.contains(&assignment.name);
+                    shell.set_var(&assignment.name, &value, export);
+                }
+            }
+        }
+        ExpandedAssignValue::Array(entries) => {
+            if assignment.append {
+                let mut next = shell
+                    .arrays
+                    .get(&assignment.name)
+                    .and_then(|a| a.keys().max().copied())
+                    .map(|max| max + 1)
+                    .unwrap_or(0);
+                for (index, value) in entries {
+                    let idx = match index {
+                        Some(idx) => {
+                            crate::arith::resolve_index(shell, &assignment.name, *idx)
+                                .unwrap_or(next)
+                        }
+                        None => next,
+                    };
+                    shell.set_array_elem(&assignment.name, idx, value);
+                    next = idx + 1;
+                }
+            } else {
+                let mut array = crate::shell::Array::new();
+                let mut next = 0usize;
+                for (index, value) in entries {
+                    let idx = match index {
+                        Some(idx) if *idx >= 0 => *idx as usize,
+                        Some(_) => next,
+                        None => next,
+                    };
+                    array.insert(idx, value.clone());
+                    next = idx + 1;
+                }
+                shell.vars.remove(&assignment.name);
+                shell.arrays.insert(assignment.name.clone(), array);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Prosta komenda
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lookup {
+    Normal,
+    /// `command`: bez funkcji i aliasów.
+    NoFunction,
+    /// `builtin`: tylko builtin.
+    OnlyBuiltin,
+}
+
+struct ExpandedSimple {
+    assignments: Vec<ExpandedAssignment>,
+    words: Vec<String>,
+    redirects: Vec<ExpandedRedirect>,
+    /// Surowe słowa komendy (do local/export/declare z przypisaniami).
+    raw_words: Vec<Word>,
+}
+
+fn expand_simple(shell: &mut Shell, cmd: &SimpleCommand) -> ExpandedSimple {
+    shell.last_cmdsub_status = None;
     let assignments = cmd
         .assignments
         .iter()
-        .map(|(name, word)| (name.clone(), expand_word_single(shell, word)))
+        .map(|a| expand_assignment(shell, a))
         .collect();
     let mut words = Vec::new();
     for word in &cmd.words {
         words.extend(expand_word(shell, word));
     }
-    let redirects = cmd
-        .redirects
-        .iter()
-        .map(|r| (r.fd, r.append, expand_word_single(shell, &r.target)))
-        .collect();
-    ExpandedCommand {
+    let redirects = expand_redirects(shell, &cmd.redirects);
+    ExpandedSimple {
         assignments,
         words,
         redirects,
+        raw_words: cmd.words.clone(),
     }
 }
 
-fn open_redirect(fd: u8, append: bool, target: &str) -> Result<File, String> {
-    let result = if fd == 0 {
-        File::open(target)
-    } else if append {
-        OpenOptions::new().create(true).append(true).open(target)
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(target)
-    };
-    result.map_err(|e| format!("{target}: {e}"))
-}
-
-fn apply_redirects_only(cmd: &ExpandedCommand) -> Result<(), String> {
-    for (fd, append, target) in &cmd.redirects {
-        open_redirect(*fd, *append, target)?;
-    }
-    Ok(())
-}
-
-fn run_builtin_with_redirects(
+fn run_simple_expanded(
     shell: &mut Shell,
-    name: &str,
-    args: &[String],
-    cmd: &ExpandedCommand,
+    expanded: ExpandedSimple,
+    input: PipeInput,
     to_pipe: bool,
-    captured: &mut Vec<u8>,
-) -> i32 {
-    // Przypisania przed builtinem działają tylko na czas komendy.
-    let saved: Vec<(String, Option<String>, bool)> = cmd
-        .assignments
-        .iter()
-        .map(|(n, _)| {
-            (
-                n.clone(),
-                shell.vars.get(n).cloned(),
-                shell.exported.contains(n),
-            )
-        })
-        .collect();
-    for (n, v) in &cmd.assignments {
-        shell.set_var(n, v, true);
-    }
-
-    // Otwórz przekierowania wyjścia/błędów; wejście builtin ignoruje.
-    let mut out_file: Option<File> = None;
-    let mut err_file: Option<File> = None;
-    for (fd, append, target) in &cmd.redirects {
-        match open_redirect(*fd, *append, target) {
-            Ok(file) => match fd {
-                1 => out_file = Some(file),
-                2 => err_file = Some(file),
-                _ => {}
-            },
-            Err(msg) => {
-                eprintln!("zlom: {msg}");
-                restore_vars(shell, saved);
-                return 1;
-            }
-        }
-    }
-
-    let stdout = io::stdout();
-    let stderr = io::stderr();
-    let mut out_lock;
-    let mut err_lock;
-    let out: &mut dyn Write = if let Some(file) = out_file.as_mut() {
-        file
-    } else if to_pipe {
-        captured
+    pipe_both: bool,
+    in_pipeline: bool,
+    lookup: Lookup,
+) -> ElementOutcome {
+    let empty_next = if to_pipe {
+        PipeInput::Bytes(Vec::new())
     } else {
-        out_lock = stdout.lock();
-        &mut out_lock
-    };
-    let err: &mut dyn Write = if let Some(file) = err_file.as_mut() {
-        file
-    } else {
-        err_lock = stderr.lock();
-        &mut err_lock
+        PipeInput::None
     };
 
-    let status = builtins::run(shell, name, args, out, err).unwrap_or(127);
-    let _ = out.flush();
-    restore_vars(shell, saved);
-    status
-}
-
-fn restore_vars(shell: &mut Shell, saved: Vec<(String, Option<String>, bool)>) {
-    for (name, old, was_exported) in saved {
-        match old {
-            Some(value) => {
-                shell.vars.insert(name.clone(), value);
-                if was_exported {
-                    shell.exported.insert(name);
-                } else {
-                    shell.exported.remove(&name);
+    // Strażnik bezpieczeństwa: prosta komenda po ekspansji.
+    // ZLOM_UNSAFE=1 przed komendą wyłącza go dla tej jednej komendy.
+    {
+        let unsafe_here = expanded.assignments.iter().any(|a| {
+            a.name == "ZLOM_UNSAFE"
+                && matches!(&a.value, ExpandedAssignValue::Scalar(v) if v == "1")
+        });
+        if !unsafe_here && !shell.unsafe_mode {
+            let redirect_targets: Vec<String> = expanded
+                .redirects
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.kind,
+                        RedirKind::Write
+                            | RedirKind::Append
+                            | RedirKind::WriteBoth
+                            | RedirKind::AppendBoth
+                            | RedirKind::ReadWrite
+                    )
+                })
+                .filter_map(|r| r.target.clone())
+                .collect();
+            let home = shell.get_var("HOME").map(|s| s.to_string());
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .ok();
+            if let Some(danger) = guard::dangerous_pattern(
+                &expanded.words,
+                &redirect_targets,
+                home.as_deref(),
+                cwd.as_deref(),
+            ) {
+                if !check_guard(shell, &danger) {
+                    return ElementOutcome {
+                        status: Some(1),
+                        child_pid: None,
+                        next_input: empty_next,
+                    };
                 }
             }
-            None => shell.unset_var(&name),
         }
     }
+
+    // Same przypisania/przekierowania bez komendy.
+    if expanded.words.is_empty() {
+        let mut status = shell.last_cmdsub_status.take().unwrap_or(0);
+        for assignment in &expanded.assignments {
+            if let Err(msg) = apply_assignment(shell, assignment) {
+                eprintln!("zlom: {msg}");
+                status = 1;
+            }
+        }
+        if shell.xtrace {
+            eprintln!(
+                "+ {}",
+                expanded
+                    .assignments
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+        }
+        // Przekierowania bez komendy tworzą/sprawdzają pliki, jak w sh.
+        let (redirect_status, _) = run_with_expanded_io(
+            shell,
+            input,
+            &expanded.redirects,
+            false,
+            false,
+            |_| 0,
+        );
+        if redirect_status != 0 {
+            status = redirect_status;
+        }
+        return ElementOutcome {
+            status: Some(status),
+            child_pid: None,
+            next_input: empty_next,
+        };
+    }
+
+    let name = expanded.words[0].clone();
+    let args: Vec<String> = expanded.words[1..].to_vec();
+
+    if shell.xtrace {
+        eprintln!("+ {}", expanded.words.join(" "));
+    }
+
+    // Konstrukcje przechwytywane przez wykonawcę (potrzebują surowych słów
+    // albo zmieniają sposób wyszukiwania komendy).
+    match name.as_str() {
+        "local" | "declare" | "typeset" | "export" | "readonly" => {
+            let snapshot = if in_pipeline {
+                Some(shell.snapshot())
+            } else {
+                None
+            };
+            let raw_args: Vec<Word> = expanded.raw_words.iter().skip(1).cloned().collect();
+            let (status, captured) = run_with_expanded_io(
+                shell,
+                input,
+                &expanded.redirects,
+                to_pipe,
+                pipe_both,
+                |shell| run_declare_like(shell, &name, &raw_args),
+            );
+            if let Some(snapshot) = snapshot {
+                shell.restore(snapshot);
+            }
+            return ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: if to_pipe {
+                    PipeInput::Bytes(captured)
+                } else {
+                    PipeInput::None
+                },
+            };
+        }
+        "command" if lookup == Lookup::Normal => {
+            if matches!(args.first().map(|s| s.as_str()), Some("-v") | Some("-V")) {
+                let (status, captured) = run_with_expanded_io(
+                    shell,
+                    input,
+                    &expanded.redirects,
+                    to_pipe,
+                    pipe_both,
+                    |shell| {
+                        let stdout = io::stdout();
+                        let mut out = stdout.lock();
+                        let stderr = io::stderr();
+                        let mut err = stderr.lock();
+                        builtins::run(shell, "type", &args[1..], &mut out, &mut err)
+                            .unwrap_or(1)
+                    },
+                );
+                return ElementOutcome {
+                    status: Some(status),
+                    child_pid: None,
+                    next_input: if to_pipe {
+                        PipeInput::Bytes(captured)
+                    } else {
+                        PipeInput::None
+                    },
+                };
+            }
+            let mut shifted = expanded;
+            shifted.words.remove(0);
+            if shifted.words.is_empty() {
+                return ElementOutcome {
+                    status: Some(0),
+                    child_pid: None,
+                    next_input: empty_next,
+                };
+            }
+            return run_simple_expanded(
+                shell,
+                shifted,
+                input,
+                to_pipe,
+                pipe_both,
+                in_pipeline,
+                Lookup::NoFunction,
+            );
+        }
+        "builtin" if lookup == Lookup::Normal => {
+            let mut shifted = expanded;
+            shifted.words.remove(0);
+            if shifted.words.is_empty() {
+                eprintln!("zlom: builtin: brak komendy");
+                return ElementOutcome {
+                    status: Some(2),
+                    child_pid: None,
+                    next_input: empty_next,
+                };
+            }
+            return run_simple_expanded(
+                shell,
+                shifted,
+                input,
+                to_pipe,
+                pipe_both,
+                in_pipeline,
+                Lookup::OnlyBuiltin,
+            );
+        }
+        "time" if lookup == Lookup::Normal => {
+            let mut shifted = expanded;
+            shifted.words.remove(0);
+            if shifted.words.first().map(|s| s.as_str()) == Some("-p") {
+                shifted.words.remove(0);
+            }
+            if shifted.words.is_empty() {
+                return ElementOutcome {
+                    status: Some(0),
+                    child_pid: None,
+                    next_input: empty_next,
+                };
+            }
+            let started = std::time::Instant::now();
+            let mut outcome = run_simple_expanded(
+                shell,
+                shifted,
+                input,
+                to_pipe,
+                pipe_both,
+                in_pipeline,
+                Lookup::Normal,
+            );
+            if let Some(pid) = outcome.child_pid.take() {
+                outcome.status = Some(waitpid_block(pid));
+            }
+            let elapsed = started.elapsed().as_secs_f64();
+            eprintln!("\nreal\t{elapsed:.3}s");
+            return outcome;
+        }
+        "exec" if lookup == Lookup::Normal => {
+            let status = run_exec(shell, &expanded, &args);
+            return ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: empty_next,
+            };
+        }
+        _ => {}
+    }
+
+    // Funkcja ma pierwszeństwo przed builtinem i plikiem (jak w bashu).
+    if lookup == Lookup::Normal {
+        if let Some(body) = shell.functions.get(&name).cloned() {
+            let snapshot = if in_pipeline {
+                Some(shell.snapshot())
+            } else {
+                None
+            };
+            let saved = apply_temp_assignments(shell, &expanded.assignments);
+            let (status, captured) = run_with_expanded_io(
+                shell,
+                input,
+                &expanded.redirects,
+                to_pipe,
+                pipe_both,
+                |shell| call_function(shell, &name, &body, &args),
+            );
+            restore_temp_assignments(shell, saved);
+            if let Some(snapshot) = snapshot {
+                let flow = shell.flow;
+                shell.restore(snapshot);
+                shell.flow = if in_pipeline { Flow::None } else { flow };
+            }
+            return ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: if to_pipe {
+                    PipeInput::Bytes(captured)
+                } else {
+                    PipeInput::None
+                },
+            };
+        }
+    }
+
+    if builtins::is_builtin(&name) {
+        let snapshot = if in_pipeline {
+            Some(shell.snapshot())
+        } else {
+            None
+        };
+        let saved = apply_temp_assignments(shell, &expanded.assignments);
+        let (status, captured) = run_with_expanded_io(
+            shell,
+            input,
+            &expanded.redirects,
+            to_pipe,
+            pipe_both,
+            |shell| {
+                let stdout = io::stdout();
+                let mut out = stdout.lock();
+                let stderr = io::stderr();
+                let mut err = stderr.lock();
+                let status = builtins::run(shell, &name, &args, &mut out, &mut err)
+                    .unwrap_or(127);
+                let _ = out.flush();
+                let _ = err.flush();
+                status
+            },
+        );
+        restore_temp_assignments(shell, saved);
+        if let Some(snapshot) = snapshot {
+            shell.restore(snapshot);
+        }
+        return ElementOutcome {
+            status: Some(status),
+            child_pid: None,
+            next_input: if to_pipe {
+                PipeInput::Bytes(captured)
+            } else {
+                PipeInput::None
+            },
+        };
+    }
+
+    if lookup == Lookup::OnlyBuiltin {
+        eprintln!("zlom: builtin: {name}: nie jest builtinem");
+        return ElementOutcome {
+            status: Some(1),
+            child_pid: None,
+            next_input: empty_next,
+        };
+    }
+
+    // Komenda zewnętrzna: IO stosujemy w rodzicu, dziecko dziedziczy fd.
+    spawn_external(shell, &expanded, &name, &args, input, to_pipe, pipe_both)
+}
+
+/// Przypisania przed builtinem/funkcją: działają tylko na czas komendy,
+/// wyeksportowane na ten czas.
+fn apply_temp_assignments(
+    shell: &mut Shell,
+    assignments: &[ExpandedAssignment],
+) -> Vec<(String, crate::shell::SavedVar)> {
+    let mut saved = Vec::new();
+    for assignment in assignments {
+        saved.push((assignment.name.clone(), shell.save_var(&assignment.name)));
+        let _ = apply_assignment(shell, assignment);
+        shell.exported.insert(assignment.name.clone());
+    }
+    saved
+}
+
+fn restore_temp_assignments(
+    shell: &mut Shell,
+    saved: Vec<(String, crate::shell::SavedVar)>,
+) {
+    for (name, value) in saved.into_iter().rev() {
+        shell.restore_var(&name, value);
+    }
+}
+
+/// Jak `apply_io`, ale przechwycone wyjście zwraca jako fd do następnego
+/// elementu potoku (komenda zewnętrzna pisze prosto do potoku).
+fn apply_io_external(
+    input: PipeInput,
+    redirects: &[ExpandedRedirect],
+    to_pipe: bool,
+    pipe_both: bool,
+) -> Result<(FdGuard, Option<i32>), String> {
+    flush_stdio();
+    let mut guard = FdGuard::new();
+    match input {
+        PipeInput::None => {}
+        PipeInput::Fd(fd) => {
+            guard.redirect(fd, 0);
+            sys_close(fd);
+        }
+        PipeInput::Bytes(bytes) => {
+            if let Some((read_fd, write_fd)) = sys_pipe() {
+                spawn_pipe_writer(write_fd, bytes);
+                guard.redirect(read_fd, 0);
+                sys_close(read_fd);
+            }
+        }
+    }
+    let mut next_read_fd = None;
+    if to_pipe {
+        if let Some((read_fd, write_fd)) = sys_pipe() {
+            guard.redirect(write_fd, 1);
+            if pipe_both {
+                guard.redirect(write_fd, 2);
+            }
+            sys_close(write_fd);
+            next_read_fd = Some(read_fd);
+        }
+    }
+    for redirect in redirects {
+        if let Err(msg) = apply_redirect(&mut guard, redirect) {
+            if let Some(fd) = next_read_fd {
+                sys_close(fd);
+            }
+            return Err(msg);
+        }
+    }
+    Ok((guard, next_read_fd))
 }
 
 fn spawn_external(
-    shell: &Shell,
+    shell: &mut Shell,
+    expanded: &ExpandedSimple,
     name: &str,
     args: &[String],
-    cmd: &ExpandedCommand,
     input: PipeInput,
     to_pipe: bool,
-) -> Result<Child, i32> {
+    pipe_both: bool,
+) -> ElementOutcome {
+    let empty_next = if to_pipe {
+        PipeInput::Bytes(Vec::new())
+    } else {
+        PipeInput::None
+    };
+    let (guard, next_read_fd) =
+        match apply_io_external(input, &expanded.redirects, to_pipe, pipe_both) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                eprintln!("zlom: {msg}");
+                return ElementOutcome {
+                    status: Some(1),
+                    child_pid: None,
+                    next_input: empty_next,
+                };
+            }
+        };
+    // Konflikt języka: plik obcego języka (./skrypt.py, skrypt.py)
+    // uruchamia się automatycznie przez X2rust --run, zamiast
+    // kończyć błędem formatu/braku komendy. W tle nie auto-tłumaczymy
+    // (kompilacja jest synchroniczna) — wtedy normalna ścieżka.
+    if !shell.pipeline_background {
+        let mut err = io::stderr();
+        if let Some(status) =
+            crate::translate_cmd::try_auto_run(shell, name, args, &mut err)
+        {
+            drop(guard);
+            return ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: match next_read_fd {
+                    Some(fd) => PipeInput::Fd(fd),
+                    None => empty_next,
+                },
+            };
+        }
+    }
     let mut command = Command::new(name);
     command.args(args);
     command.env_clear();
     for (key, value) in shell.child_env() {
         command.env(key, value);
     }
-    for (key, value) in &cmd.assignments {
-        command.env(key, value);
-    }
-
-    // stdin: przekierowanie > potok > dziedziczenie.
-    let mut pending_bytes: Option<Vec<u8>> = None;
-    let mut stdin_set = false;
-    for (fd, append, target) in &cmd.redirects {
-        if *fd == 0 {
-            match open_redirect(*fd, *append, target) {
-                Ok(file) => {
-                    command.stdin(Stdio::from(file));
-                    stdin_set = true;
-                }
-                Err(msg) => {
-                    eprintln!("zlom: {msg}");
-                    return Err(1);
-                }
+    for assignment in &expanded.assignments {
+        if let ExpandedAssignValue::Scalar(value) = &assignment.value {
+            if assignment.index.is_none() {
+                command.env(&assignment.name, value);
             }
         }
     }
-    if !stdin_set {
-        match input {
-            PipeInput::None => {
-                command.stdin(Stdio::inherit());
-            }
-            PipeInput::FromChild(stdout) => {
-                command.stdin(Stdio::from(stdout));
-            }
-            PipeInput::Bytes(bytes) => {
-                command.stdin(Stdio::piped());
-                pending_bytes = Some(bytes);
-            }
+    command.stdin(Stdio::inherit());
+    command.stdout(Stdio::inherit());
+    command.stderr(Stdio::inherit());
+    // Job control: dziecko dostaje domyślne dyspozycje sygnałów
+    // (ignorowane przeżywają exec) i własną grupę procesów —
+    // pierwszoplanową tylko przy interaktywnym terminalu, w tle
+    // zawsze. Bez tego Ctrl-C nie działałby na komendę, tylko
+    // (gdyby powłoka nie ignorowała) na powłokę.
+    let want_group = shell.job_control || shell.pipeline_background;
+    let group = shell.pipeline_pgid;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(move || {
+                sys::reset_child_signals();
+                if want_group {
+                    // group=0: dziecko liderem własnej grupy.
+                    sys::setpgid(0, group);
+                }
+                Ok(())
+            });
         }
     }
-
-    // stdout: przekierowanie > potok > dziedziczenie.
-    let mut stdout_set = false;
-    for (fd, append, target) in &cmd.redirects {
-        if *fd == 1 {
-            match open_redirect(*fd, *append, target) {
-                Ok(file) => {
-                    command.stdout(Stdio::from(file));
-                    stdout_set = true;
+    let result = command.spawn();
+    drop(guard);
+    match result {
+        Ok(child) => {
+            let pid = child.id();
+            // Uchwyt Child porzucamy celowo: czekamy waitpid-em
+            // (WUNTRACED), drop nie zabija ani nie czeka.
+            drop(child);
+            if want_group {
+                if shell.pipeline_pgid == 0 {
+                    shell.pipeline_pgid = pid as i32;
                 }
-                Err(msg) => {
-                    eprintln!("zlom: {msg}");
-                    return Err(1);
-                }
-            }
-        }
-    }
-    if !stdout_set {
-        if to_pipe {
-            command.stdout(Stdio::piped());
-        } else {
-            command.stdout(Stdio::inherit());
-        }
-    }
-
-    // stderr: przekierowanie albo dziedziczenie.
-    let mut stderr_set = false;
-    for (fd, append, target) in &cmd.redirects {
-        if *fd == 2 {
-            match open_redirect(*fd, *append, target) {
-                Ok(file) => {
-                    command.stderr(Stdio::from(file));
-                    stderr_set = true;
-                }
-                Err(msg) => {
-                    eprintln!("zlom: {msg}");
-                    return Err(1);
+                sys::setpgid(pid as i32, shell.pipeline_pgid);
+                if shell.job_control && !shell.pipeline_background {
+                    // Terminal do grupy pierwszoplanowej od razu,
+                    // zanim dziecko spróbuje czytać z tty (SIGTTIN).
+                    sys::tcsetpgrp(0, shell.pipeline_pgid);
                 }
             }
-        }
-    }
-    if !stderr_set {
-        command.stderr(Stdio::inherit());
-    }
-
-    match command.spawn() {
-        Ok(mut child) => {
-            if let Some(bytes) = pending_bytes {
-                if let Some(mut stdin) = child.stdin.take() {
-                    std::thread::spawn(move || {
-                        let _ = stdin.write_all(&bytes);
-                    });
-                }
+            ElementOutcome {
+            status: None,
+            child_pid: Some(pid),
+            next_input: match next_read_fd {
+                Some(fd) => PipeInput::Fd(fd),
+                None => empty_next,
+            },
             }
-            Ok(child)
         }
         Err(e) => {
-            if e.kind() == io::ErrorKind::NotFound {
+            if let Some(fd) = next_read_fd {
+                sys_close(fd);
+            }
+            let status = if e.kind() == io::ErrorKind::NotFound {
                 eprintln!("zlom: {name}: nie znaleziono komendy");
-                Err(127)
+                if let Some(hint) = crate::translate_cmd::not_found_hint(shell, name) {
+                    eprintln!("{hint}");
+                }
+                127
             } else if e.kind() == io::ErrorKind::PermissionDenied {
                 eprintln!("zlom: {name}: brak uprawnień");
-                Err(126)
+                126
             } else {
                 eprintln!("zlom: {name}: {e}");
-                Err(126)
+                126
+            };
+            ElementOutcome {
+                status: Some(status),
+                child_pid: None,
+                next_input: empty_next,
             }
         }
     }
 }
 
-fn describe_pipeline(pipeline: &Pipeline) -> String {
-    let mut parts = Vec::new();
-    for cmd in &pipeline.commands {
-        let mut words = Vec::new();
-        for word in &cmd.words {
-            if let Some(lit) = word.as_literal() {
-                words.push(lit);
-            } else {
-                words.push("...".to_string());
+/// `exec [komenda]`: bez komendy przekierowania zostają na stałe,
+/// z komendą zastępuje proces powłoki (execvp).
+fn run_exec(shell: &mut Shell, expanded: &ExpandedSimple, args: &[String]) -> i32 {
+    if args.is_empty() {
+        // Trwałe przekierowania: strażnik celowo nie przywraca fd.
+        let mut guard = FdGuard::new();
+        for redirect in &expanded.redirects {
+            if let Err(msg) = apply_redirect(&mut guard, redirect) {
+                eprintln!("zlom: {msg}");
+                return 1;
             }
         }
-        parts.push(words.join(" "));
+        std::mem::forget(guard);
+        return 0;
     }
-    parts.join(" | ")
+    let (guard, _) = match apply_io_external(
+        PipeInput::None,
+        &expanded.redirects,
+        false,
+        false,
+    ) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            eprintln!("zlom: {msg}");
+            return 1;
+        }
+    };
+    for assignment in &expanded.assignments {
+        let _ = apply_assignment(shell, assignment);
+        shell.exported.insert(assignment.name.clone());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|a| CString::new(a.as_str()).unwrap_or_default())
+            .collect();
+        let mut argv: Vec<*const std::os::raw::c_char> =
+            c_args.iter().map(|a| a.as_ptr()).collect();
+        argv.push(std::ptr::null());
+        flush_stdio();
+        unsafe {
+            ffi::execvp(argv[0], argv.as_ptr());
+        }
+        let errno = ffi::errno();
+        drop(guard);
+        if errno == 2 {
+            eprintln!("zlom: exec: {}: nie znaleziono komendy", args[0]);
+            return 127;
+        }
+        eprintln!("zlom: exec: {}: błąd {errno}", args[0]);
+        return 126;
+    }
+    #[cfg(not(unix))]
+    {
+        drop(guard);
+        eprintln!("zlom: exec: niedostępne na tej platformie");
+        126
+    }
+}
+
+// ---------------------------------------------------------------------------
+// local / declare / typeset / export / readonly
+// ---------------------------------------------------------------------------
+
+enum DeclArg {
+    Assign(ExpandedAssignment),
+    Name(String),
+}
+
+/// Obsługuje `local`, `declare`, `typeset`, `export`, `readonly` z surowych
+/// słów, żeby przypisania tablic (`local arr=(a b)`) nie zgubiły struktury.
+fn run_declare_like(shell: &mut Shell, name: &str, raw_args: &[Word]) -> i32 {
+    let mut flags = String::new();
+    let mut print_mode = false;
+    let mut function_mode = false;
+    let mut global_mode = false;
+    let mut items: Vec<DeclArg> = Vec::new();
+
+    for word in raw_args {
+        if let Some(assignment) = split_assignment(word) {
+            items.push(DeclArg::Assign(expand_assignment(shell, &assignment)));
+            continue;
+        }
+        if let Some(literal) = word.as_unquoted_literal() {
+            if literal.len() > 1
+                && (literal.starts_with('-') || literal.starts_with('+'))
+                && literal[1..].chars().all(|c| c.is_ascii_alphabetic())
+            {
+                for flag in literal[1..].chars() {
+                    match flag {
+                        'p' => print_mode = true,
+                        'f' => function_mode = true,
+                        'g' => global_mode = true,
+                        'a' | 'i' | 'r' | 'x' => flags.push(flag),
+                        'A' => {
+                            eprintln!("zlom: {name}: tablice asocjacyjne nie są obsługiwane");
+                            return 1;
+                        }
+                        _ => {
+                            eprintln!("zlom: {name}: nieznana opcja -{flag}");
+                            return 1;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        for value in expand_word(shell, word) {
+            items.push(DeclArg::Name(value));
+        }
+    }
+    if let Some(status) = check_expand_error(shell) {
+        return status;
+    }
+
+    if print_mode || (name == "declare" && items.is_empty()) {
+        return print_declarations(shell, &items, function_mode);
+    }
+    if function_mode {
+        // declare -f [nazwa...] — wypisz funkcje.
+        let mut status = 0;
+        let names: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                DeclArg::Name(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        if names.is_empty() {
+            for fname in shell.functions.keys() {
+                println!("{fname}() {{ ...; }}");
+            }
+        } else {
+            for fname in names {
+                if shell.functions.contains_key(&fname) {
+                    println!("{fname}() {{ ...; }}");
+                } else {
+                    eprintln!("zlom: declare: {fname}: brak funkcji");
+                    status = 1;
+                }
+            }
+        }
+        return status;
+    }
+
+    let in_function = shell.in_function();
+    let make_local = match name {
+        "local" => {
+            if !in_function && !global_mode {
+                eprintln!("zlom: local: można używać tylko w funkcji");
+                return 1;
+            }
+            !global_mode
+        }
+        "declare" | "typeset" => in_function && !global_mode,
+        _ => false,
+    };
+
+    let mut status = 0;
+    for item in items {
+        match item {
+            DeclArg::Assign(mut assignment) => {
+                if make_local {
+                    register_local(shell, &assignment.name);
+                }
+                if flags.contains('i') {
+                    if let ExpandedAssignValue::Scalar(value) = &assignment.value {
+                        match crate::arith::eval(shell, value) {
+                            Ok(number) => {
+                                assignment.value =
+                                    ExpandedAssignValue::Scalar(number.to_string());
+                            }
+                            Err(msg) => {
+                                eprintln!("zlom: {name}: {msg}");
+                                status = 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if flags.contains('a') {
+                    if let ExpandedAssignValue::Scalar(value) = &assignment.value {
+                        assignment.value =
+                            ExpandedAssignValue::Array(vec![(None, value.clone())]);
+                    }
+                }
+                match apply_assignment(shell, &assignment) {
+                    Ok(()) => {
+                        if name == "export" || flags.contains('x') {
+                            shell.exported.insert(assignment.name.clone());
+                        }
+                        if name == "readonly" || flags.contains('r') {
+                            shell.readonly.insert(assignment.name.clone());
+                        }
+                    }
+                    Err(msg) => {
+                        eprintln!("zlom: {msg}");
+                        status = 1;
+                    }
+                }
+            }
+            DeclArg::Name(var_name) => {
+                if !crate::lexer::is_valid_name(&var_name) {
+                    eprintln!("zlom: {name}: {var_name}: nieprawidłowa nazwa");
+                    status = 1;
+                    continue;
+                }
+                if make_local {
+                    let already_local = shell
+                        .frames
+                        .iter()
+                        .rev()
+                        .find(|f| f.is_function)
+                        .map(|f| f.locals.contains_key(&var_name))
+                        .unwrap_or(false);
+                    register_local(shell, &var_name);
+                    if !already_local {
+                        // `local x` bez wartości: x jest lokalnie nieustawione.
+                        shell.vars.remove(&var_name);
+                        shell.arrays.remove(&var_name);
+                        if flags.contains('a') {
+                            shell.arrays.insert(var_name.clone(), Default::default());
+                        }
+                    }
+                } else if name == "export" || flags.contains('x') {
+                    if !shell.is_set(&var_name) {
+                        shell.set_var(&var_name, "", true);
+                    } else {
+                        shell.exported.insert(var_name.clone());
+                    }
+                } else if flags.contains('a') && !shell.is_set(&var_name) {
+                    shell.arrays.insert(var_name.clone(), Default::default());
+                }
+                if name == "readonly" || flags.contains('r') {
+                    if !shell.is_set(&var_name) {
+                        shell.set_var(&var_name, "", false);
+                    }
+                    shell.readonly.insert(var_name.clone());
+                }
+            }
+        }
+    }
+    status
+}
+
+/// Zapisuje bieżącą wartość zmiennej w ramce funkcji (raz), żeby
+/// przywrócić ją po wyjściu z funkcji — zakres dynamiczny jak w bashu.
+fn register_local(shell: &mut Shell, name: &str) {
+    let saved = shell.save_var(name);
+    if let Some(frame) = shell.frames.iter_mut().rev().find(|f| f.is_function) {
+        frame.locals.entry(name.to_string()).or_insert(saved);
+    }
+}
+
+fn print_declarations(shell: &Shell, items: &[DeclArg], function_mode: bool) -> i32 {
+    if function_mode {
+        for fname in shell.functions.keys() {
+            println!("declare -f {fname}");
+        }
+        return 0;
+    }
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            DeclArg::Name(n) => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut status = 0;
+    let print_one = |shell: &Shell, name: &str| -> bool {
+        if let Some(array) = shell.arrays.get(name) {
+            let elems: Vec<String> = array
+                .iter()
+                .map(|(idx, value)| format!("[{idx}]={}", crate::expand::quote_single(value)))
+                .collect();
+            println!("declare -a {name}=({})", elems.join(" "));
+            true
+        } else if let Some(value) = shell.vars.get(name) {
+            let attrs = if shell.exported.contains(name) { "-x" } else { "--" };
+            println!(
+                "declare {attrs} {name}={}",
+                crate::expand::quote_single(value)
+            );
+            true
+        } else {
+            false
+        }
+    };
+    if names.is_empty() {
+        let mut all: Vec<&String> = shell.vars.keys().chain(shell.arrays.keys()).collect();
+        all.sort();
+        all.dedup();
+        for name in all {
+            print_one(shell, name);
+        }
+    } else {
+        for name in &names {
+            if !print_one(shell, name) {
+                eprintln!("zlom: declare: {name}: nie znaleziono");
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// Funkcje i konstrukcje złożone
+// ---------------------------------------------------------------------------
+
+fn call_function(
+    shell: &mut Shell,
+    name: &str,
+    body: &std::rc::Rc<CommandNode>,
+    args: &[String],
+) -> i32 {
+    if shell.function_depth() >= 512 {
+        eprintln!("zlom: {name}: za głęboka rekurencja funkcji");
+        return 1;
+    }
+    if shell.xtrace {
+        eprintln!("+ {name} {}", args.join(" "));
+    }
+    shell.frames.push(Frame {
+        positional: args.to_vec(),
+        locals: Default::default(),
+        is_function: true,
+        name: name.to_string(),
+    });
+    // break/continue w funkcji dotyczą tylko pętli wewnątrz funkcji.
+    let saved_loop_depth = shell.loop_depth;
+    shell.loop_depth = 0;
+    let mut status = run_command_node(shell, body);
+    shell.loop_depth = saved_loop_depth;
+    let frame = shell.frames.pop().unwrap();
+    for (var_name, saved) in frame.locals {
+        shell.restore_var(&var_name, saved);
+    }
+    match shell.flow {
+        Flow::Return(code) => {
+            status = code;
+            shell.flow = Flow::None;
+        }
+        Flow::Break(_) | Flow::Continue(_) => {
+            shell.flow = Flow::None;
+        }
+        Flow::None => {}
+    }
+    shell.last_status = status;
+    status
+}
+
+/// Wykonuje konstrukcję złożoną (IO elementu już zastosowane przez
+/// wywołującego). Prosta komenda tu nie trafia poza ciałem funkcji.
+fn run_compound(shell: &mut Shell, node: &CommandNode) -> i32 {
+    match &node.kind {
+        CommandKind::Simple(_) => run_command_node(shell, node),
+        CommandKind::FunctionDef { name, body } => {
+            shell
+                .functions
+                .insert(name.clone(), std::rc::Rc::new((**body).clone()));
+            shell.last_status = 0;
+            0
+        }
+        CommandKind::Group { list, subshell } => {
+            if *subshell {
+                let snapshot = shell.snapshot();
+                let status = run_list(shell, list);
+                shell.restore(snapshot);
+                shell.last_status = status;
+                status
+            } else {
+                run_list(shell, list)
+            }
+        }
+        CommandKind::If {
+            cond,
+            then,
+            elifs,
+            else_,
+        } => {
+            if run_condition(shell, cond) == 0 {
+                return run_list(shell, then);
+            }
+            for (elif_cond, elif_body) in elifs {
+                if shell.flow != Flow::None || shell.should_exit.is_some() {
+                    return shell.last_status;
+                }
+                if run_condition(shell, elif_cond) == 0 {
+                    return run_list(shell, elif_body);
+                }
+            }
+            match else_ {
+                Some(body) => run_list(shell, body),
+                None => {
+                    shell.last_status = 0;
+                    0
+                }
+            }
+        }
+        CommandKind::For { name, words, body } => {
+            let values = match words {
+                Some(words) => {
+                    let mut values = Vec::new();
+                    for word in words {
+                        values.extend(expand_word(shell, word));
+                    }
+                    values
+                }
+                None => shell.positional().to_vec(),
+            };
+            if let Some(status) = check_expand_error(shell) {
+                return status;
+            }
+            run_for_values(shell, name, values, body)
+        }
+        CommandKind::Select { name, words, body } => {
+            let values = match words {
+                Some(words) => {
+                    let mut values = Vec::new();
+                    for word in words {
+                        values.extend(expand_word(shell, word));
+                    }
+                    values
+                }
+                None => shell.positional().to_vec(),
+            };
+            if let Some(status) = check_expand_error(shell) {
+                return status;
+            }
+            run_select(shell, name, values, body)
+        }
+        CommandKind::ArithFor {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            if !init.trim().is_empty() {
+                if let Err(msg) = crate::arith::eval(shell, init) {
+                    eprintln!("zlom: {msg}");
+                    shell.last_status = 1;
+                    return 1;
+                }
+            }
+            let mut status = 0;
+            shell.loop_depth += 1;
+            loop {
+                if shell.should_exit.is_some() {
+                    break;
+                }
+                if !cond.trim().is_empty() {
+                    match crate::arith::eval(shell, cond) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(msg) => {
+                            eprintln!("zlom: {msg}");
+                            status = 1;
+                            break;
+                        }
+                    }
+                }
+                status = run_list(shell, body);
+                match shell.flow {
+                    Flow::Break(levels) => {
+                        shell.flow = if levels > 1 {
+                            Flow::Break(levels - 1)
+                        } else {
+                            Flow::None
+                        };
+                        break;
+                    }
+                    Flow::Continue(levels) => {
+                        if levels > 1 {
+                            shell.flow = Flow::Continue(levels - 1);
+                            break;
+                        }
+                        shell.flow = Flow::None;
+                    }
+                    Flow::Return(_) => break,
+                    Flow::None => {}
+                }
+                if !step.trim().is_empty() {
+                    if let Err(msg) = crate::arith::eval(shell, step) {
+                        eprintln!("zlom: {msg}");
+                        status = 1;
+                        break;
+                    }
+                }
+            }
+            shell.loop_depth -= 1;
+            shell.last_status = status;
+            status
+        }
+        CommandKind::While { cond, body, until } => {
+            let mut status = 0;
+            shell.loop_depth += 1;
+            loop {
+                if shell.should_exit.is_some() {
+                    break;
+                }
+                let cond_status = run_condition(shell, cond);
+                if shell.flow != Flow::None {
+                    break;
+                }
+                let enter = if *until {
+                    cond_status != 0
+                } else {
+                    cond_status == 0
+                };
+                if !enter {
+                    break;
+                }
+                status = run_list(shell, body);
+                match shell.flow {
+                    Flow::Break(levels) => {
+                        shell.flow = if levels > 1 {
+                            Flow::Break(levels - 1)
+                        } else {
+                            Flow::None
+                        };
+                        break;
+                    }
+                    Flow::Continue(levels) => {
+                        if levels > 1 {
+                            shell.flow = Flow::Continue(levels - 1);
+                            break;
+                        }
+                        shell.flow = Flow::None;
+                    }
+                    Flow::Return(_) => break,
+                    Flow::None => {}
+                }
+            }
+            shell.loop_depth -= 1;
+            shell.last_status = status;
+            status
+        }
+        CommandKind::Case { word, arms } => {
+            let value = expand_word_single(shell, word);
+            if let Some(status) = check_expand_error(shell) {
+                return status;
+            }
+            let mut status = 0;
+            let mut fall_through = false;
+            for arm in arms {
+                if shell.flow != Flow::None || shell.should_exit.is_some() {
+                    break;
+                }
+                let matched = fall_through
+                    || arm.patterns.iter().any(|pattern| {
+                        let expanded = expand_pattern(shell, pattern);
+                        pattern_match(&expanded, &value)
+                    });
+                if !matched {
+                    continue;
+                }
+                fall_through = false;
+                if !arm.body.items.is_empty() {
+                    status = run_list(shell, &arm.body);
+                }
+                match arm.term {
+                    CaseTerm::Break => break,
+                    CaseTerm::FallThrough => fall_through = true,
+                    CaseTerm::Resume => {}
+                }
+            }
+            shell.last_status = status;
+            status
+        }
+        CommandKind::ArithCmd { expr } => match crate::arith::eval(shell, expr) {
+            Ok(value) => {
+                let status = if value != 0 { 0 } else { 1 };
+                shell.last_status = status;
+                status
+            }
+            Err(msg) => {
+                eprintln!("zlom: {msg}");
+                shell.last_status = 1;
+                1
+            }
+        },
+        CommandKind::Cond { parts } => {
+            let status = eval_cond(shell, parts);
+            shell.last_status = status;
+            status
+        }
+    }
+}
+
+fn run_condition(shell: &mut Shell, cond: &CommandList) -> i32 {
+    shell.condition_depth += 1;
+    let status = run_list(shell, cond);
+    shell.condition_depth -= 1;
+    status
+}
+
+fn run_for_values(
+    shell: &mut Shell,
+    name: &str,
+    values: Vec<String>,
+    body: &CommandList,
+) -> i32 {
+    let mut status = 0;
+    shell.loop_depth += 1;
+    for value in values {
+        if shell.should_exit.is_some() {
+            break;
+        }
+        if shell.readonly.contains(name) {
+            eprintln!("zlom: {name}: zmienna tylko do odczytu");
+            status = 1;
+            break;
+        }
+        let export = shell.exported.contains(name);
+        shell.set_var(name, &value, export);
+        status = run_list(shell, body);
+        match shell.flow {
+            Flow::Break(levels) => {
+                shell.flow = if levels > 1 {
+                    Flow::Break(levels - 1)
+                } else {
+                    Flow::None
+                };
+                break;
+            }
+            Flow::Continue(levels) => {
+                if levels > 1 {
+                    shell.flow = Flow::Continue(levels - 1);
+                    break;
+                }
+                shell.flow = Flow::None;
+            }
+            Flow::Return(_) => break,
+            Flow::None => {}
+        }
+    }
+    shell.loop_depth -= 1;
+    shell.last_status = status;
+    status
+}
+
+fn run_select(
+    shell: &mut Shell,
+    name: &str,
+    values: Vec<String>,
+    body: &CommandList,
+) -> i32 {
+    let mut status = 0;
+    shell.loop_depth += 1;
+    let mut show_menu = true;
+    loop {
+        if shell.should_exit.is_some() {
+            break;
+        }
+        if show_menu {
+            for (idx, value) in values.iter().enumerate() {
+                eprintln!("{}) {}", idx + 1, value);
+            }
+        }
+        let prompt = shell
+            .get_var("PS3")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "#? ".to_string());
+        eprint!("{prompt}");
+        let _ = io::stderr().flush();
+        let line = match read_stdin_line() {
+            Some(line) => line,
+            None => {
+                status = 1;
+                break;
+            }
+        };
+        if line.trim().is_empty() {
+            show_menu = true;
+            continue;
+        }
+        show_menu = false;
+        shell.set_var("REPLY", &line, false);
+        let chosen = line
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| values.get(n.wrapping_sub(1)).cloned())
+            .unwrap_or_default();
+        let export = shell.exported.contains(name);
+        shell.set_var(name, &chosen, export);
+        status = run_list(shell, body);
+        match shell.flow {
+            Flow::Break(levels) => {
+                shell.flow = if levels > 1 {
+                    Flow::Break(levels - 1)
+                } else {
+                    Flow::None
+                };
+                break;
+            }
+            Flow::Continue(levels) => {
+                if levels > 1 {
+                    shell.flow = Flow::Continue(levels - 1);
+                    break;
+                }
+                shell.flow = Flow::None;
+            }
+            Flow::Return(_) => break,
+            Flow::None => {}
+        }
+    }
+    shell.loop_depth -= 1;
+    shell.last_status = status;
+    status
+}
+
+// ---------------------------------------------------------------------------
+// [[ ... ]]
+// ---------------------------------------------------------------------------
+
+struct CondEval<'a> {
+    shell: &'a mut Shell,
+    parts: &'a [CondPart],
+    pos: usize,
+}
+
+fn eval_cond(shell: &mut Shell, parts: &[CondPart]) -> i32 {
+    let mut eval = CondEval {
+        shell,
+        parts,
+        pos: 0,
+    };
+    match eval.parse_or() {
+        Ok(value) => {
+            if eval.pos != parts.len() {
+                eprintln!("zlom: błąd składni w [[ ]]");
+                2
+            } else if value {
+                0
+            } else {
+                1
+            }
+        }
+        Err(msg) => {
+            eprintln!("zlom: [[ ]]: {msg}");
+            2
+        }
+    }
+}
+
+impl<'a> CondEval<'a> {
+    fn peek(&self) -> Option<&CondPart> {
+        self.parts.get(self.pos)
+    }
+
+    fn parse_or(&mut self) -> Result<bool, String> {
+        let mut value = self.parse_and()?;
+        while matches!(self.peek(), Some(CondPart::Or)) {
+            self.pos += 1;
+            let rhs = self.parse_and()?;
+            value = value || rhs;
+        }
+        Ok(value)
+    }
+
+    fn parse_and(&mut self) -> Result<bool, String> {
+        let mut value = self.parse_unary()?;
+        while matches!(self.peek(), Some(CondPart::And)) {
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            value = value && rhs;
+        }
+        Ok(value)
+    }
+
+    fn parse_unary(&mut self) -> Result<bool, String> {
+        if let Some(CondPart::Word(word)) = self.peek() {
+            if word.as_unquoted_literal().as_deref() == Some("!") {
+                self.pos += 1;
+                return Ok(!self.parse_unary()?);
+            }
+        }
+        if matches!(self.peek(), Some(CondPart::LParen)) {
+            self.pos += 1;
+            let value = self.parse_or()?;
+            if matches!(self.peek(), Some(CondPart::RParen)) {
+                self.pos += 1;
+                Ok(value)
+            } else {
+                Err("brak )".to_string())
+            }
+        } else {
+            self.parse_primary()
+        }
+    }
+
+    fn next_word(&mut self) -> Option<Word> {
+        match self.parts.get(self.pos) {
+            Some(CondPart::Word(word)) => {
+                self.pos += 1;
+                Some(word.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<bool, String> {
+        let left_word = self
+            .next_word()
+            .ok_or_else(|| "brak wyrażenia".to_string())?;
+        let left_literal = left_word.as_unquoted_literal();
+
+        // Operator jednoargumentowy: -e plik, -z tekst, -v nazwa, -o opcja.
+        if let Some(op) = left_literal.as_deref() {
+            if is_unary_test_op(op) {
+                if let Some(operand_word) = self.next_word() {
+                    let operand = expand_word_single(self.shell, &operand_word);
+                    return match op {
+                        "-v" => Ok(is_set_operand(self.shell, &operand)),
+                        "-o" => Ok(match operand.as_str() {
+                            "errexit" => self.shell.errexit,
+                            "nounset" => self.shell.nounset,
+                            "xtrace" => self.shell.xtrace,
+                            "pipefail" => self.shell.pipefail,
+                            _ => false,
+                        }),
+                        _ => builtins::eval_test(&[op.to_string(), operand]),
+                    };
+                }
+            }
+        }
+
+        let left = expand_word_single(self.shell, &left_word);
+
+        // Operator dwuargumentowy.
+        let op: Option<String> = match self.peek() {
+            Some(CondPart::Lt) => {
+                self.pos += 1;
+                Some("<".to_string())
+            }
+            Some(CondPart::Gt) => {
+                self.pos += 1;
+                Some(">".to_string())
+            }
+            Some(CondPart::Word(word)) => match word.as_unquoted_literal() {
+                Some(op) if is_binary_test_op(&op) => {
+                    self.pos += 1;
+                    Some(op)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let op = match op {
+            Some(op) => op,
+            None => return Ok(!left.is_empty()),
+        };
+        let right_word = self
+            .next_word()
+            .ok_or_else(|| format!("brak operandu po {op}"))?;
+        match op.as_str() {
+            "==" | "=" => {
+                let pattern = expand_pattern(self.shell, &right_word);
+                Ok(pattern_match(&pattern, &left))
+            }
+            "!=" => {
+                let pattern = expand_pattern(self.shell, &right_word);
+                Ok(!pattern_match(&pattern, &left))
+            }
+            "=~" => {
+                let regex = expand_word_single(self.shell, &right_word);
+                match regex_search(&regex, &left) {
+                    Ok(Some(matched)) => {
+                        self.shell
+                            .set_array("BASH_REMATCH", vec![matched]);
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(msg) => Err(msg),
+                }
+            }
+            "<" => Ok(left < expand_word_single(self.shell, &right_word)),
+            ">" => Ok(left > expand_word_single(self.shell, &right_word)),
+            _ => {
+                let right = expand_word_single(self.shell, &right_word);
+                builtins::eval_test(&[left, op, right])
+            }
+        }
+    }
+}
+
+fn is_set_operand(shell: &mut Shell, operand: &str) -> bool {
+    if let Some(open) = operand.find('[') {
+        if operand.ends_with(']') {
+            let name = &operand[..open];
+            let index_text = &operand[open + 1..operand.len() - 1];
+            if index_text == "@" || index_text == "*" {
+                return shell.arrays.get(name).map(|a| !a.is_empty()).unwrap_or(false);
+            }
+            if let Ok(index) = crate::arith::eval(shell, index_text) {
+                if let Some(resolved) = crate::arith::resolve_index(shell, name, index) {
+                    return shell
+                        .arrays
+                        .get(name)
+                        .map(|a| a.contains_key(&resolved))
+                        .unwrap_or(false);
+                }
+            }
+            return false;
+        }
+    }
+    shell.is_set(operand)
+}
+
+fn is_unary_test_op(op: &str) -> bool {
+    matches!(
+        op,
+        "-e" | "-f" | "-d" | "-z" | "-n" | "-r" | "-w" | "-x" | "-s" | "-L" | "-h" | "-b"
+            | "-c" | "-p" | "-S" | "-g" | "-u" | "-k" | "-O" | "-G" | "-N" | "-v" | "-o"
+            | "-a" | "-t"
+    )
+}
+
+fn is_binary_test_op(op: &str) -> bool {
+    matches!(
+        op,
+        "==" | "=" | "!=" | "=~" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" | "-nt"
+            | "-ot" | "-ef"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Prosty silnik wyrażeń regularnych ERE dla [[ =~ ]] (NFA Thompsona,
+// bez grup przechwytujących — BASH_REMATCH ma tylko całe dopasowanie)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum RegexPred {
+    Exact(char),
+    Any,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        posix: Vec<String>,
+    },
+}
+
+#[derive(Clone)]
+enum RegexState {
+    Char(RegexPred, usize),
+    Split(usize, usize),
+    Jump(usize),
+    AssertStart(usize),
+    AssertEnd(usize),
+    Match,
+}
+
+struct RegexCompiler {
+    states: Vec<RegexState>,
+}
+
+impl RegexCompiler {
+    fn emit(&mut self, state: RegexState) -> usize {
+        self.states.push(state);
+        self.states.len() - 1
+    }
+
+    fn patch(&mut self, outs: &[usize], target: usize) {
+        for &out in outs {
+            match &mut self.states[out] {
+                RegexState::Char(_, next)
+                | RegexState::Jump(next)
+                | RegexState::AssertStart(next)
+                | RegexState::AssertEnd(next) => *next = target,
+                RegexState::Split(_, second) => *second = target,
+                RegexState::Match => {}
+            }
+        }
+    }
+}
+
+/// Fragment NFA: stan początkowy i wiszące wyjścia do podpięcia.
+struct Frag {
+    start: usize,
+    outs: Vec<usize>,
+}
+
+fn regex_search(pattern: &str, text: &str) -> Result<Option<String>, String> {
+    let mut parser = RegexParser {
+        chars: pattern.chars().collect(),
+        pos: 0,
+    };
+    let ast = parser.parse_alt()?;
+    if parser.pos != parser.chars.len() {
+        return Err(format!("złe wyrażenie regularne: {pattern}"));
+    }
+    let mut compiler = RegexCompiler { states: Vec::new() };
+    let frag = compile_regex(&mut compiler, &ast);
+    let match_state = compiler.emit(RegexState::Match);
+    compiler.patch(&frag.outs, match_state);
+    let states = compiler.states;
+
+    let text_chars: Vec<char> = text.chars().collect();
+    // Najwcześniejszy start, najdłuższe dopasowanie z tego startu.
+    for start in 0..=text_chars.len() {
+        let mut current = regex_closure(&states, vec![frag.start], &text_chars, start);
+        let mut best: Option<usize> = None;
+        let mut pos = start;
+        loop {
+            if current
+                .iter()
+                .any(|&s| matches!(states[s], RegexState::Match))
+            {
+                best = Some(pos);
+            }
+            if pos >= text_chars.len() {
+                break;
+            }
+            let c = text_chars[pos];
+            let mut next = Vec::new();
+            for &state in &current {
+                if let RegexState::Char(pred, target) = &states[state] {
+                    if regex_pred_match(pred, c) {
+                        next.push(*target);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            pos += 1;
+            current = regex_closure(&states, next, &text_chars, pos);
+        }
+        if let Some(end) = best {
+            return Ok(Some(text_chars[start..end].iter().collect()));
+        }
+    }
+    Ok(None)
+}
+
+fn regex_closure(
+    states: &[RegexState],
+    seeds: Vec<usize>,
+    text: &[char],
+    pos: usize,
+) -> Vec<usize> {
+    let mut result = Vec::new();
+    let mut stack = seeds;
+    while let Some(state) = stack.pop() {
+        if result.contains(&state) {
+            continue;
+        }
+        match &states[state] {
+            RegexState::Split(a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            RegexState::Jump(target) => stack.push(*target),
+            RegexState::AssertStart(target) => {
+                if pos == 0 {
+                    stack.push(*target);
+                }
+            }
+            RegexState::AssertEnd(target) => {
+                if pos == text.len() {
+                    stack.push(*target);
+                }
+            }
+            _ => result.push(state),
+        }
+    }
+    result
+}
+
+fn regex_pred_match(pred: &RegexPred, c: char) -> bool {
+    match pred {
+        RegexPred::Exact(expected) => c == *expected,
+        RegexPred::Any => true,
+        RegexPred::Class {
+            negated,
+            ranges,
+            posix,
+        } => {
+            let inside = ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi)
+                || posix.iter().any(|name| match name.as_str() {
+                    "alpha" => c.is_ascii_alphabetic(),
+                    "digit" => c.is_ascii_digit(),
+                    "alnum" => c.is_ascii_alphanumeric(),
+                    "upper" => c.is_ascii_uppercase(),
+                    "lower" => c.is_ascii_lowercase(),
+                    "space" => c.is_whitespace(),
+                    "blank" => c == ' ' || c == '\t',
+                    "punct" => c.is_ascii_punctuation(),
+                    "xdigit" => c.is_ascii_hexdigit(),
+                    _ => false,
+                });
+            inside != *negated
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RegexAst {
+    Empty,
+    Pred(RegexPred),
+    AssertStart,
+    AssertEnd,
+    Concat(Vec<RegexAst>),
+    Alt(Vec<RegexAst>),
+    Repeat {
+        inner: Box<RegexAst>,
+        min: usize,
+        max: Option<usize>,
+    },
+}
+
+fn compile_regex(compiler: &mut RegexCompiler, ast: &RegexAst) -> Frag {
+    match ast {
+        RegexAst::Empty => {
+            let state = compiler.emit(RegexState::Jump(usize::MAX));
+            Frag {
+                start: state,
+                outs: vec![state],
+            }
+        }
+        RegexAst::Pred(pred) => {
+            let state = compiler.emit(RegexState::Char(pred.clone(), usize::MAX));
+            Frag {
+                start: state,
+                outs: vec![state],
+            }
+        }
+        RegexAst::AssertStart => {
+            let state = compiler.emit(RegexState::AssertStart(usize::MAX));
+            Frag {
+                start: state,
+                outs: vec![state],
+            }
+        }
+        RegexAst::AssertEnd => {
+            let state = compiler.emit(RegexState::AssertEnd(usize::MAX));
+            Frag {
+                start: state,
+                outs: vec![state],
+            }
+        }
+        RegexAst::Concat(items) => {
+            let mut result: Option<Frag> = None;
+            for item in items {
+                let frag = compile_regex(compiler, item);
+                result = Some(match result {
+                    None => frag,
+                    Some(prev) => {
+                        compiler.patch(&prev.outs, frag.start);
+                        Frag {
+                            start: prev.start,
+                            outs: frag.outs,
+                        }
+                    }
+                });
+            }
+            result.unwrap_or_else(|| compile_regex(compiler, &RegexAst::Empty))
+        }
+        RegexAst::Alt(alternatives) => {
+            let mut frags: Vec<Frag> = alternatives
+                .iter()
+                .map(|alt| compile_regex(compiler, alt))
+                .collect();
+            if frags.is_empty() {
+                return compile_regex(compiler, &RegexAst::Empty);
+            }
+            let mut result = frags.remove(0);
+            for frag in frags {
+                let split = compiler.emit(RegexState::Split(result.start, frag.start));
+                let mut outs = result.outs;
+                outs.extend(frag.outs);
+                result = Frag {
+                    start: split,
+                    outs,
+                };
+            }
+            result
+        }
+        RegexAst::Repeat { inner, min, max } => {
+            // Rozwiń: min kopii obowiązkowych, potem opcjonalne/gwiazdka.
+            let mut parts: Vec<RegexAst> = Vec::new();
+            for _ in 0..*min {
+                parts.push((**inner).clone());
+            }
+            match max {
+                None => {
+                    if *min == 0 {
+                        // Gwiazdka wprost, bez obowiązkowej kopii.
+                        let frag = compile_regex(compiler, inner);
+                        let split =
+                            compiler.emit(RegexState::Split(frag.start, usize::MAX));
+                        compiler.patch(&frag.outs, split);
+                        return Frag {
+                            start: split,
+                            outs: vec![split],
+                        };
+                    }
+                    parts.push(RegexAst::Repeat {
+                        inner: inner.clone(),
+                        min: 0,
+                        max: None,
+                    });
+                }
+                Some(max) => {
+                    for _ in *min..*max {
+                        parts.push(RegexAst::Alt(vec![
+                            (**inner).clone(),
+                            RegexAst::Empty,
+                        ]));
+                    }
+                }
+            }
+            compile_regex(compiler, &RegexAst::Concat(parts))
+        }
+    }
+}
+
+struct RegexParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl RegexParser {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn parse_alt(&mut self) -> Result<RegexAst, String> {
+        let mut alternatives = vec![self.parse_concat()?];
+        while self.peek() == Some('|') {
+            self.pos += 1;
+            alternatives.push(self.parse_concat()?);
+        }
+        if alternatives.len() == 1 {
+            Ok(alternatives.pop().unwrap())
+        } else {
+            Ok(RegexAst::Alt(alternatives))
+        }
+    }
+
+    fn parse_concat(&mut self) -> Result<RegexAst, String> {
+        let mut items = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            items.push(self.parse_repeat()?);
+        }
+        Ok(RegexAst::Concat(items))
+    }
+
+    fn parse_repeat(&mut self) -> Result<RegexAst, String> {
+        let mut atom = self.parse_atom()?;
+        loop {
+            match self.peek() {
+                Some('*') => {
+                    self.pos += 1;
+                    atom = RegexAst::Repeat {
+                        inner: Box::new(atom),
+                        min: 0,
+                        max: None,
+                    };
+                }
+                Some('+') => {
+                    self.pos += 1;
+                    atom = RegexAst::Repeat {
+                        inner: Box::new(atom),
+                        min: 1,
+                        max: None,
+                    };
+                }
+                Some('?') => {
+                    self.pos += 1;
+                    atom = RegexAst::Repeat {
+                        inner: Box::new(atom),
+                        min: 0,
+                        max: Some(1),
+                    };
+                }
+                Some('{') => {
+                    // {m} {m,} {m,n} — jak nie pasuje, { jest literalne.
+                    let save = self.pos;
+                    match self.parse_brace_repeat() {
+                        Some((min, max)) => {
+                            atom = RegexAst::Repeat {
+                                inner: Box::new(atom),
+                                min,
+                                max,
+                            };
+                        }
+                        None => {
+                            self.pos = save;
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+            // Leniwy kwantyfikator *? +? — traktujemy jak zachłanny.
+            if self.peek() == Some('?') {
+                self.pos += 1;
+            }
+        }
+        Ok(atom)
+    }
+
+    fn parse_brace_repeat(&mut self) -> Option<(usize, Option<usize>)> {
+        // self.chars[self.pos] == '{'
+        let mut j = self.pos + 1;
+        let mut min_text = String::new();
+        while j < self.chars.len() && self.chars[j].is_ascii_digit() {
+            min_text.push(self.chars[j]);
+            j += 1;
+        }
+        if min_text.is_empty() {
+            return None;
+        }
+        let min: usize = min_text.parse().ok()?;
+        if j < self.chars.len() && self.chars[j] == '}' {
+            self.pos = j + 1;
+            return Some((min, Some(min)));
+        }
+        if j < self.chars.len() && self.chars[j] == ',' {
+            j += 1;
+            let mut max_text = String::new();
+            while j < self.chars.len() && self.chars[j].is_ascii_digit() {
+                max_text.push(self.chars[j]);
+                j += 1;
+            }
+            if j < self.chars.len() && self.chars[j] == '}' {
+                self.pos = j + 1;
+                if max_text.is_empty() {
+                    return Some((min, None));
+                }
+                let max: usize = max_text.parse().ok()?;
+                return Some((min, Some(max.min(min + 1000))));
+            }
+        }
+        None
+    }
+
+    fn parse_atom(&mut self) -> Result<RegexAst, String> {
+        let c = self.peek().ok_or("koniec wyrażenia regularnego")?;
+        self.pos += 1;
+        Ok(match c {
+            '.' => RegexAst::Pred(RegexPred::Any),
+            '^' => RegexAst::AssertStart,
+            '$' => RegexAst::AssertEnd,
+            '(' => {
+                let inner = self.parse_alt()?;
+                if self.peek() == Some(')') {
+                    self.pos += 1;
+                    inner
+                } else {
+                    return Err("brak ) w wyrażeniu regularnym".to_string());
+                }
+            }
+            '[' => RegexAst::Pred(self.parse_class()?),
+            '\\' => {
+                let escaped = self.peek().ok_or("ukośnik na końcu regexa")?;
+                self.pos += 1;
+                match escaped {
+                    'd' => RegexAst::Pred(RegexPred::Class {
+                        negated: false,
+                        ranges: vec![],
+                        posix: vec!["digit".to_string()],
+                    }),
+                    's' => RegexAst::Pred(RegexPred::Class {
+                        negated: false,
+                        ranges: vec![],
+                        posix: vec!["space".to_string()],
+                    }),
+                    'w' => RegexAst::Pred(RegexPred::Class {
+                        negated: false,
+                        ranges: vec![('_', '_')],
+                        posix: vec!["alnum".to_string()],
+                    }),
+                    'D' => RegexAst::Pred(RegexPred::Class {
+                        negated: true,
+                        ranges: vec![],
+                        posix: vec!["digit".to_string()],
+                    }),
+                    'S' => RegexAst::Pred(RegexPred::Class {
+                        negated: true,
+                        ranges: vec![],
+                        posix: vec!["space".to_string()],
+                    }),
+                    'W' => RegexAst::Pred(RegexPred::Class {
+                        negated: true,
+                        ranges: vec![('_', '_')],
+                        posix: vec!["alnum".to_string()],
+                    }),
+                    other => RegexAst::Pred(RegexPred::Exact(other)),
+                }
+            }
+            other => RegexAst::Pred(RegexPred::Exact(other)),
+        })
+    }
+
+    fn parse_class(&mut self) -> Result<RegexPred, String> {
+        // Po '['.
+        let mut negated = false;
+        if self.peek() == Some('^') {
+            negated = true;
+            self.pos += 1;
+        }
+        let mut ranges = Vec::new();
+        let mut posix = Vec::new();
+        let mut first = true;
+        loop {
+            let c = self.peek().ok_or("brak ] w klasie regexa")?;
+            if c == ']' && !first {
+                self.pos += 1;
+                break;
+            }
+            first = false;
+            // Klasa POSIX [:alpha:]
+            if c == '[' && self.chars.get(self.pos + 1) == Some(&':') {
+                let mut j = self.pos + 2;
+                let mut name = String::new();
+                while j + 1 < self.chars.len()
+                    && !(self.chars[j] == ':' && self.chars[j + 1] == ']')
+                {
+                    name.push(self.chars[j]);
+                    j += 1;
+                }
+                if j + 1 < self.chars.len() {
+                    posix.push(name);
+                    self.pos = j + 2;
+                    continue;
+                }
+            }
+            self.pos += 1;
+            let lo = if c == '\\' {
+                let escaped = self.peek().ok_or("ukośnik w klasie regexa")?;
+                self.pos += 1;
+                escaped
+            } else {
+                c
+            };
+            if self.peek() == Some('-')
+                && self.chars.get(self.pos + 1).map(|c| *c != ']').unwrap_or(false)
+            {
+                self.pos += 1;
+                let mut hi = self.chars[self.pos];
+                self.pos += 1;
+                if hi == '\\' {
+                    hi = self.peek().ok_or("ukośnik w klasie regexa")?;
+                    self.pos += 1;
+                }
+                ranges.push((lo, hi));
+            } else {
+                ranges.push((lo, lo));
+            }
+        }
+        Ok(RegexPred::Class {
+            negated,
+            ranges,
+            posix,
+        })
+    }
 }

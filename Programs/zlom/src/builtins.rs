@@ -8,26 +8,53 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const BUILTINS: &[(&str, &str)] = &[
+    (":", ": — nic nie rób, status 0"),
     ("alias", "alias [nazwa='wartość'] — pokaż lub ustaw aliasy"),
+    ("bg", "bg [%id] — wznów zadanie w tle (SIGCONT)"),
+    ("break", "break [n] — przerwij pętlę (n poziomów)"),
+    ("builtin", "builtin komenda [argumenty] — wymuś builtin"),
     ("cd", "cd [katalog|-|~] — zmień katalog (domyślnie $HOME)"),
+    ("command", "command [-v] komenda — pomiń funkcję/alias"),
+    ("continue", "continue [n] — następna iteracja pętli (n poziomów)"),
+    ("declare", "declare [-a|-i|-r|-x|-p|-f] [nazwa[=wartość]...] — deklaracje zmiennych/funkcji"),
+    ("dirs", "dirs — stos katalogów (pushd/popd)"),
+    ("disown", "disown [%id...] — usuń zadanie z listy zadań"),
     ("echo", "echo [-n] [-e] [tekst...] — wypisz tekst"),
-    ("env", "env — wypisz wyeksportowane zmienne"),
+    ("env", "env [NAZWA=wartość...] [komenda] — środowisko / uruchom z środowiskiem"),
+    ("eval", "eval tekst... — wykonaj tekst jako komendy"),
+    ("exec", "exec [komenda] — zastąp powłokę komendą / trwałe przekierowania"),
     ("exit", "exit [kod] — zakończ powłokę"),
     ("export", "export [NAZWA[=wartość]...] — eksportuj zmienne do procesów potomnych"),
     ("false", "false — zwróć status 1"),
-    ("fg", "fg [%id] — czekaj na zadanie z tła"),
+    ("fg", "fg [%id] — zadanie na pierwszy plan (SIGCONT + terminal)"),
+    ("hash", "hash — brak tablicy haszującej, zawsze status 0"),
     ("help", "help [komenda] — pomoc"),
-    ("history", "history — historia komend tej sesji (!! i !n rozwijają)"),
-    ("jobs", "jobs — zadania w tle"),
-    ("kill", "kill [-SYGNAŁ] pid... — wyślij sygnał (przez zewnętrzny kill)"),
-    ("pwd", "pwd — bieżący katalog"),
-    ("set", "set — wszystkie zmienne powłoki"),
-    ("source", "source plik — wykonaj plik w bieżącej powłoce (też: .)"),
-    ("test", "test wyrażenie / [ wyrażenie ] — -e -f -d -z -n = != -eq -ne -lt -gt !"),
+    ("history", "history [-c] — historia komend (~/.zlom_history, !! i !n rozwijają)"),
+    ("jobs", "jobs [-l|-p] — zadania: Running/Stopped/Done"),
+    ("kill", "kill [-s SYGNAŁ|-SYGNAŁ] pid|%id... — wyślij sygnał (wbudowany, kill(2)); kill -l lista"),
+    ("let", "let wyrażenie... — arytmetyka, status 0 gdy wynik != 0"),
+    ("local", "local [nazwa[=wartość]...] — zmienne lokalne funkcji"),
+    ("mapfile", "mapfile [-t] [tablica] — wczytaj linie stdin do tablicy (też readarray)"),
+    ("popd", "popd — wróć do katalogu ze stosu"),
+    ("printf", "printf format [argumenty] — formatowane wyjście %s %d %x %f %c %%"),
+    ("pushd", "pushd [katalog] — odłóż katalog na stos i przejdź"),
+    ("pwd", "pwd [-L|-P] — bieżący katalog"),
+    ("read", "read [-r] [-p prompt] [-a tablica] [nazwa...] — wczytaj linię ze stdin"),
+    ("readonly", "readonly [nazwa[=wartość]...] — zmienne tylko do odczytu"),
+    ("return", "return [kod] — wróć z funkcji/source"),
+    ("set", "set [-- argumenty] / set -e -u -x -o pipefail — parametry i opcje powłoki"),
+    ("shift", "shift [n] — przesuń parametry pozycyjne"),
+    ("source", "source plik [argumenty] — wykonaj plik w bieżącej powłoce (też: .)"),
+    ("test", "test wyrażenie / [ wyrażenie ] — -e -f -d -z -n = != -eq -lt ! -a -o"),
+    ("time", "time komenda — zmierz czas wykonania (real)"),
+    ("translate", "translate [--from J] [--to J] [-o plik] [plik] / translate --run plik.py [args] — tłumacz kodu (translate --help)"),
+    ("trap", "trap ['komenda' EXIT|INT] / trap - EXIT|INT / trap — obsługa wyjścia i Ctrl-C"),
     ("true", "true — zwróć status 0"),
-    ("type", "type nazwa... — czym jest nazwa (builtin/alias/plik)"),
-    ("unalias", "unalias nazwa... — usuń aliasy"),
-    ("unset", "unset NAZWA... — usuń zmienne"),
+    ("type", "type nazwa... — czym jest nazwa (funkcja/builtin/alias/plik)"),
+    ("typeset", "typeset — jak declare"),
+    ("unalias", "unalias [-a] nazwa... — usuń aliasy"),
+    ("umask", "umask [maska] — maska uprawnień plików"),
+    ("unset", "unset [-f|-v] NAZWA... — usuń zmienne/funkcje (też arr[i])"),
     ("wait", "wait [%id|pid] — czekaj na zadania w tle"),
     ("which", "which nazwa... — ścieżka komendy w PATH"),
 ];
@@ -48,32 +75,30 @@ pub fn run(
     let status = match name {
         "cd" => cmd_cd(shell, args, err),
         "pwd" => {
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let physical = args.iter().any(|a| a == "-P");
+            let cwd = if physical {
+                std::env::current_dir()
+                    .and_then(|p| std::fs::canonicalize(p))
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            } else {
+                shell
+                    .get_var("PWD")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        std::env::current_dir()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    })
+            };
             let _ = writeln!(out, "{cwd}");
             0
         }
         "echo" => cmd_echo(args, out),
         "export" => cmd_export(shell, args, out, err),
-        "unset" => {
-            for name in args {
-                shell.unset_var(name);
-            }
-            0
-        }
-        "env" => {
-            for (key, value) in shell.child_env() {
-                let _ = writeln!(out, "{key}={value}");
-            }
-            0
-        }
-        "set" => {
-            for (key, value) in &shell.vars {
-                let _ = writeln!(out, "{key}={value}");
-            }
-            0
-        }
+        "unset" => cmd_unset(shell, args, err),
+        "env" => cmd_env(shell, args, out, err),
+        "set" => cmd_set(shell, args, out, err),
         "exit" => {
             let code = match args.first() {
                 Some(arg) => match arg.parse::<i32>() {
@@ -90,21 +115,31 @@ pub fn run(
         }
         "help" => cmd_help(args, out, err),
         "history" => {
-            for (idx, entry) in shell.history.iter().enumerate() {
-                let _ = writeln!(out, "{:5}  {}", idx + 1, entry);
+            if args.first().map(|s| s.as_str()) == Some("-c") {
+                shell.history.clear();
+                0
+            } else {
+                for (idx, entry) in shell.history.iter().enumerate() {
+                    let _ = writeln!(out, "{:5}  {}", idx + 1, entry);
+                }
+                0
             }
-            0
         }
         "alias" => cmd_alias(shell, args, out, err),
         "unalias" => {
-            let mut status = 0;
-            for name in args {
-                if shell.aliases.remove(name).is_none() {
-                    let _ = writeln!(err, "zlom: unalias: {name}: brak aliasu");
-                    status = 1;
+            if args.first().map(|s| s.as_str()) == Some("-a") {
+                shell.aliases.clear();
+                0
+            } else {
+                let mut status = 0;
+                for name in args {
+                    if shell.aliases.remove(name).is_none() {
+                        let _ = writeln!(err, "zlom: unalias: {name}: brak aliasu");
+                        status = 1;
+                    }
                 }
+                status
             }
-            status
         }
         "source" | "." => cmd_source(shell, args, err),
         "true" => 0,
@@ -120,16 +155,68 @@ pub fn run(
         }
         "which" => cmd_which(shell, args, out, err, false),
         "type" => cmd_which(shell, args, out, err, true),
-        "jobs" => cmd_jobs(shell, out),
+        "jobs" => cmd_jobs(shell, args, out),
         "fg" => cmd_fg(shell, args, out, err),
         "wait" => cmd_wait(shell, args, err),
-        "kill" => cmd_kill(args, err),
+        "kill" => cmd_kill(shell, args, out, err),
+        ":" => 0,
+        "eval" => crate::exec::run_source(shell, &args.join(" ")),
+        "shift" => cmd_shift(shell, args, err),
+        "return" => cmd_return(shell, args, err),
+        "break" => cmd_break_continue(shell, args, err, true),
+        "continue" => cmd_break_continue(shell, args, err, false),
+        "let" => cmd_let(shell, args, err),
+        "read" => cmd_read(shell, args, err),
+        "printf" => cmd_printf(shell, args, out, err),
+        "mapfile" | "readarray" => cmd_mapfile(shell, args, err),
+        "hash" => 0,
+        "bg" => cmd_bg(shell, args, out, err),
+        "disown" => cmd_disown(shell, args, err),
+        "pushd" => cmd_pushd(shell, args, out, err),
+        "popd" => cmd_popd(shell, args, out, err),
+        "dirs" => {
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let mut parts = vec![cwd];
+            parts.extend(shell.dir_stack.iter().rev().cloned());
+            let _ = writeln!(out, "{}", parts.join(" "));
+            0
+        }
+        "umask" => cmd_umask(args, out, err),
+        "translate" => crate::translate_cmd::cmd_translate(shell, args, out, err),
+        "trap" => cmd_trap(shell, args, out, err),
         _ => return None,
     };
     Some(status)
 }
 
+fn change_dir(shell: &mut Shell, target: &str, err: &mut dyn Write) -> bool {
+    let old = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    match std::env::set_current_dir(target) {
+        Ok(()) => {
+            let new = std::env::current_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| target.to_string());
+            shell.set_var("OLDPWD", &old, true);
+            shell.set_var("PWD", &new, true);
+            true
+        }
+        Err(e) => {
+            let _ = writeln!(err, "zlom: cd: {target}: {e}");
+            false
+        }
+    }
+}
+
 fn cmd_cd(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    if args.len() > 1 {
+        let _ = writeln!(err, "zlom: cd: za dużo argumentów");
+        return 1;
+    }
+    let print_target = args.first().map(|s| s.as_str()) == Some("-");
     let target = match args.first().map(|s| s.as_str()) {
         None | Some("~") => match shell.get_var("HOME") {
             Some(home) => home.to_string(),
@@ -147,20 +234,70 @@ fn cmd_cd(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         },
         Some(dir) => dir.to_string(),
     };
-    let old = std::env::current_dir()
+    if change_dir(shell, &target, err) {
+        if print_target {
+            // bash wypisuje nowy katalog po `cd -`.
+            println!("{}", shell.get_var("PWD").unwrap_or(&target));
+        }
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_pushd(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    match std::env::set_current_dir(&target) {
-        Ok(()) => {
-            let new = std::env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| target.clone());
-            shell.set_var("OLDPWD", &old, true);
-            shell.set_var("PWD", &new, true);
-            0
+    match args.first() {
+        None => {
+            // Zamień bieżący z wierzchem stosu.
+            match shell.dir_stack.pop() {
+                Some(top) => {
+                    shell.dir_stack.push(cwd);
+                    if change_dir(shell, &top, err) {
+                        let _ = writeln!(out, "{} {}", top, shell.dir_stack.join(" "));
+                        0
+                    } else {
+                        1
+                    }
+                }
+                None => {
+                    let _ = writeln!(err, "zlom: pushd: pusty stos katalogów");
+                    1
+                }
+            }
         }
-        Err(e) => {
-            let _ = writeln!(err, "zlom: cd: {target}: {e}");
+        Some(dir) => {
+            if change_dir(shell, dir, err) {
+                shell.dir_stack.push(cwd);
+                let new_cwd = shell.get_var("PWD").unwrap_or(dir).to_string();
+                let mut parts = vec![new_cwd];
+                parts.extend(shell.dir_stack.iter().rev().cloned());
+                let _ = writeln!(out, "{}", parts.join(" "));
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn cmd_popd(shell: &mut Shell, _args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    match shell.dir_stack.pop() {
+        Some(dir) => {
+            if change_dir(shell, &dir, err) {
+                let cwd = shell.get_var("PWD").unwrap_or(&dir).to_string();
+                let mut parts = vec![cwd];
+                parts.extend(shell.dir_stack.iter().rev().cloned());
+                let _ = writeln!(out, "{}", parts.join(" "));
+                0
+            } else {
+                1
+            }
+        }
+        None => {
+            let _ = writeln!(err, "zlom: popd: pusty stos katalogów");
             1
         }
     }
@@ -174,6 +311,7 @@ fn cmd_echo(args: &[String], out: &mut dyn Write) -> i32 {
         match first.as_str() {
             "-n" => newline = false,
             "-e" => escapes = true,
+            "-E" => escapes = false,
             "-ne" | "-en" => {
                 newline = false;
                 escapes = true;
@@ -238,7 +376,7 @@ fn cmd_help(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             for (_, desc) in BUILTINS {
                 let _ = writeln!(out, "  {desc}");
             }
-            let _ = writeln!(out, "Składnia: | potok, > >> < 2> 2>> przekierowania, ; && || &, $VAR ${{VAR}} $? $$, ~, glob * ? [...]");
+            let _ = writeln!(out, "Składnia: | potok, > >> < 2> 2>&1 <<< <<EOF przekierowania, ; && || & !, $VAR ${{VAR}} $@ $# $? $$, $(...) $((...)), ~, glob * ? [...] **, {{a,b}}");
             0
         }
         Some(name) => {
@@ -286,18 +424,66 @@ fn cmd_alias(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut 
 
 fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     let path = match args.first() {
-        Some(p) => p,
+        Some(p) => p.clone(),
         None => {
             let _ = writeln!(err, "zlom: source: brak pliku");
             return 2;
         }
     };
-    match std::fs::read_to_string(path) {
-        Ok(content) => crate::exec::run_script(shell, &content),
+    // Bez / szukamy najpierw w PATH, potem w bieżącym katalogu (jak bash).
+    let resolved = if path.contains('/') || Path::new(&path).exists() {
+        path.clone()
+    } else {
+        find_in_path(shell, &path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone())
+    };
+    // source pliku obcego języka: nie da się go wczytać do powłoki,
+    // więc uruchamiamy go w podprocesie przez auto-tłumaczenie
+    // X2rust --run (zmienne powłoki się nie zmienią).
+    if crate::translate_cmd::foreign_language(&resolved).is_some() {
+        let _ = writeln!(
+            err,
+            "zlom: source: {path}: plik obcego języka — uruchamiam w podprocesie              przez auto-tłumaczenie, zmienne powłoki bez zmian"
+        );
+        if let Some(status) =
+            crate::translate_cmd::try_auto_run(shell, &resolved, &args[1..], err)
+        {
+            return status;
+        }
+    }
+    let content = match std::fs::read_to_string(&resolved) {
+        Ok(content) => content,
         Err(e) => {
             let _ = writeln!(err, "zlom: source: {path}: {e}");
-            1
+            return 1;
         }
+    };
+    let extra_args = &args[1..];
+    if extra_args.is_empty() {
+        let status = crate::exec::run_script(shell, &content);
+        consume_return(shell, status)
+    } else {
+        shell.frames.push(crate::shell::Frame {
+            positional: extra_args.to_vec(),
+            locals: Default::default(),
+            is_function: false,
+            name: path.clone(),
+        });
+        let status = crate::exec::run_script(shell, &content);
+        shell.frames.pop();
+        consume_return(shell, status)
+    }
+}
+
+/// `return` w source kończy source, nie powłokę.
+fn consume_return(shell: &mut Shell, status: i32) -> i32 {
+    if let crate::shell::Flow::Return(code) = shell.flow {
+        shell.flow = crate::shell::Flow::None;
+        shell.last_status = code;
+        code
+    } else {
+        status
     }
 }
 
@@ -312,47 +498,243 @@ fn cmd_test(args: &[String], err: &mut dyn Write) -> i32 {
     }
 }
 
-fn eval_test(args: &[String]) -> Result<bool, String> {
-    match args.len() {
-        0 => Ok(false),
-        1 => Ok(!args[0].is_empty()),
-        2 => {
-            let (op, arg) = (args[0].as_str(), args[1].as_str());
-            match op {
-                "!" => Ok(args[1].is_empty()),
-                "-e" => Ok(Path::new(arg).exists()),
-                "-f" => Ok(Path::new(arg).is_file()),
-                "-d" => Ok(Path::new(arg).is_dir()),
-                "-z" => Ok(arg.is_empty()),
-                "-n" => Ok(!arg.is_empty()),
-                _ => Err(format!("nieznany operator: {op}")),
-            }
-        }
-        3 => {
-            if args[0] == "!" {
-                return Ok(!eval_test(&args[1..])?);
-            }
-            let (a, op, b) = (args[0].as_str(), args[1].as_str(), args[2].as_str());
-            match op {
-                "=" | "==" => Ok(a == b),
-                "!=" => Ok(a != b),
-                "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
-                    let x: i64 = a.parse().map_err(|_| format!("nie liczba: {a}"))?;
-                    let y: i64 = b.parse().map_err(|_| format!("nie liczba: {b}"))?;
-                    Ok(match op {
-                        "-eq" => x == y,
-                        "-ne" => x != y,
-                        "-lt" => x < y,
-                        "-le" => x <= y,
-                        "-gt" => x > y,
-                        _ => x >= y,
-                    })
-                }
-                _ => Err(format!("nieznany operator: {op}")),
-            }
-        }
-        _ => Err("za dużo argumentów (v0.1 bez -a/-o)".to_string()),
+/// Ocena wyrażenia `test`/`[ ]` (też używana przez `[[ ]]`).
+/// Obsługuje !, -a, -o, nawiasy, operatory plikowe/tekstowe/liczbowe.
+pub fn eval_test(args: &[String]) -> Result<bool, String> {
+    let mut pos = 0usize;
+    let value = eval_test_or(args, &mut pos)?;
+    if pos != args.len() {
+        return Err("za dużo argumentów".to_string());
     }
+    Ok(value)
+}
+
+fn eval_test_or(args: &[String], pos: &mut usize) -> Result<bool, String> {
+    let mut value = eval_test_and(args, pos)?;
+    while args.get(*pos).map(|s| s.as_str()) == Some("-o") {
+        *pos += 1;
+        let rhs = eval_test_and(args, pos)?;
+        value = value || rhs;
+    }
+    Ok(value)
+}
+
+fn eval_test_and(args: &[String], pos: &mut usize) -> Result<bool, String> {
+    let mut value = eval_test_unary(args, pos)?;
+    while args.get(*pos).map(|s| s.as_str()) == Some("-a") {
+        // -a jako operator AND tylko gdy po nim stoi wyrażenie;
+        // na początku primary -a znaczy "plik istnieje".
+        *pos += 1;
+        let rhs = eval_test_unary(args, pos)?;
+        value = value && rhs;
+    }
+    Ok(value)
+}
+
+fn eval_test_unary(args: &[String], pos: &mut usize) -> Result<bool, String> {
+    match args.get(*pos).map(|s| s.as_str()) {
+        Some("!") => {
+            *pos += 1;
+            Ok(!eval_test_unary(args, pos)?)
+        }
+        Some("(") => {
+            *pos += 1;
+            let value = eval_test_or(args, pos)?;
+            if args.get(*pos).map(|s| s.as_str()) == Some(")") {
+                *pos += 1;
+                Ok(value)
+            } else {
+                Err("brak )".to_string())
+            }
+        }
+        _ => eval_test_primary(args, pos),
+    }
+}
+
+fn eval_test_primary(args: &[String], pos: &mut usize) -> Result<bool, String> {
+    let first = match args.get(*pos) {
+        Some(arg) => arg.clone(),
+        None => return Ok(false),
+    };
+    // Operator jednoargumentowy.
+    if is_unary_file_op(&first) {
+        if let Some(operand) = args.get(*pos + 1) {
+            *pos += 2;
+            return Ok(eval_unary_test(&first, operand));
+        }
+    }
+    // Operator dwuargumentowy.
+    if let (Some(op), Some(right)) = (args.get(*pos + 1), args.get(*pos + 2)) {
+        if is_binary_test_op_str(op) {
+            let (left, op, right) = (first, op.clone(), right.clone());
+            *pos += 3;
+            return eval_binary_test(&left, &op, &right);
+        }
+    }
+    // Sam tekst: niepusty = prawda.
+    *pos += 1;
+    Ok(!first.is_empty())
+}
+
+fn is_unary_file_op(op: &str) -> bool {
+    matches!(
+        op,
+        "-e" | "-f" | "-d" | "-z" | "-n" | "-r" | "-w" | "-x" | "-s" | "-L" | "-h" | "-b"
+            | "-c" | "-p" | "-S" | "-g" | "-u" | "-k" | "-O" | "-G" | "-N" | "-a" | "-t"
+    )
+}
+
+fn is_binary_test_op_str(op: &str) -> bool {
+    matches!(
+        op,
+        "=" | "==" | "!=" | "<" | ">" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+            | "-nt" | "-ot" | "-ef"
+    )
+}
+
+fn eval_unary_test(op: &str, arg: &str) -> bool {
+    let path = Path::new(arg);
+    match op {
+        "-z" => arg.is_empty(),
+        "-n" => !arg.is_empty(),
+        "-e" | "-a" => path.exists(),
+        "-f" => path.is_file(),
+        "-d" => path.is_dir(),
+        "-s" => std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false),
+        "-L" | "-h" => std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false),
+        "-r" | "-w" | "-x" => access_ok(path, op),
+        "-t" => {
+            let fd: i32 = arg.parse().unwrap_or(-1);
+            is_terminal_fd(fd)
+        }
+        #[cfg(unix)]
+        "-b" | "-c" | "-p" | "-S" | "-g" | "-u" | "-k" | "-O" | "-G" | "-N" => {
+            unix_file_test(op, path)
+        }
+        #[cfg(not(unix))]
+        "-b" | "-c" | "-p" | "-S" | "-g" | "-u" | "-k" | "-O" | "-G" | "-N" => false,
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn access_ok(path: &Path, op: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    // Uproszczenie: bity uprawnień właściciela/grupy/innych bez ACL.
+    // Dla roota wszystko jest czytelne/zapisywalne.
+    let metadata = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if unsafe { libc_geteuid() } == 0 {
+        return op != "-x" || metadata.permissions().mode() & 0o111 != 0;
+    }
+    let mode = metadata.permissions().mode();
+    match op {
+        "-r" => mode & 0o444 != 0,
+        "-w" => mode & 0o222 != 0,
+        "-x" => mode & 0o111 != 0,
+        _ => false,
+    }
+}
+#[cfg(not(unix))]
+fn access_ok(path: &Path, _op: &str) -> bool {
+    path.exists()
+}
+
+#[cfg(unix)]
+extern "C" {
+    #[link_name = "geteuid"]
+    fn libc_geteuid() -> u32;
+    #[link_name = "getegid"]
+    fn libc_getegid() -> u32;
+    #[link_name = "isatty"]
+    fn libc_isatty(fd: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn is_terminal_fd(fd: i32) -> bool {
+    unsafe { libc_isatty(fd) == 1 }
+}
+#[cfg(not(unix))]
+fn is_terminal_fd(_fd: i32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn unix_file_test(op: &str, path: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let metadata = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    let file_type = metadata.file_type();
+    match op {
+        "-b" => file_type.is_block_device(),
+        "-c" => file_type.is_char_device(),
+        "-p" => file_type.is_fifo(),
+        "-S" => file_type.is_socket(),
+        "-g" => metadata.permissions().mode() & 0o2000 != 0,
+        "-u" => metadata.permissions().mode() & 0o4000 != 0,
+        "-k" => metadata.permissions().mode() & 0o1000 != 0,
+        "-O" => metadata.uid() == unsafe { libc_geteuid() },
+        "-G" => metadata.gid() == unsafe { libc_getegid() },
+        "-N" => metadata.mtime() > metadata.atime(),
+        _ => false,
+    }
+}
+
+fn eval_binary_test(a: &str, op: &str, b: &str) -> Result<bool, String> {
+    Ok(match op {
+        "=" | "==" => a == b,
+        "!=" => a != b,
+        "<" => a < b,
+        ">" => a > b,
+        "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+            let x: i64 = a.parse().map_err(|_| format!("nie liczba: {a}"))?;
+            let y: i64 = b.parse().map_err(|_| format!("nie liczba: {b}"))?;
+            match op {
+                "-eq" => x == y,
+                "-ne" => x != y,
+                "-lt" => x < y,
+                "-le" => x <= y,
+                "-gt" => x > y,
+                _ => x >= y,
+            }
+        }
+        "-nt" | "-ot" => {
+            let time_a = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+            let time_b = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+            match (time_a, time_b) {
+                (Some(ta), Some(tb)) => {
+                    if op == "-nt" {
+                        ta > tb
+                    } else {
+                        ta < tb
+                    }
+                }
+                (Some(_), None) => op == "-nt",
+                _ => false,
+            }
+        }
+        "-ef" => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                match (std::fs::metadata(a), std::fs::metadata(b)) {
+                    (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+                    _ => false,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                a == b
+            }
+        }
+        _ => return Err(format!("nieznany operator: {op}")),
+    })
 }
 
 /// Szuka wykonywalnego pliku w PATH powłoki.
@@ -363,7 +745,11 @@ pub fn find_in_path(shell: &Shell, name: &str) -> Option<PathBuf> {
     }
     let path_var = shell.get_var("PATH").unwrap_or("");
     for dir in path_var.split(':') {
-        let dir = if dir.is_empty() { "." } else { dir };
+        // Bezpieczeństwo: pusty wpis i `.` w PATH pomijamy — wyszukiwanie
+        // nigdy nie bierze komendy z bieżącego katalogu po cichu.
+        if dir.is_empty() || dir == "." {
+            continue;
+        }
         let candidate = Path::new(dir).join(name);
         if is_executable(&candidate) {
             return Some(candidate);
@@ -393,8 +779,85 @@ fn cmd_which(
     type_mode: bool,
 ) -> i32 {
     let mut status = 0;
-    for name in args {
+    let mut names: Vec<&String> = Vec::new();
+    let mut terse = false;
+    let mut all = false;
+    let mut path_only = false;
+    if type_mode {
+        for arg in args {
+            match arg.as_str() {
+                "-t" => terse = true,
+                "-a" => all = true,
+                "-p" | "-P" => path_only = true,
+                _ => names.push(arg),
+            }
+        }
+    } else {
+        names = args.iter().collect();
+    }
+    for name in names {
+        if type_mode && (terse || all || path_only) {
+            let mut found = false;
+            if shell.aliases.contains_key(name) && !path_only {
+                let _ = writeln!(out, "alias");
+                found = true;
+                if !all {
+                    continue;
+                }
+            }
+            if shell.functions.contains_key(name) && !path_only {
+                let _ = writeln!(out, "function");
+                found = true;
+                if !all {
+                    continue;
+                }
+            }
+            if is_builtin(name) && !path_only {
+                let _ = writeln!(out, "builtin");
+                found = true;
+                if !all {
+                    continue;
+                }
+            }
+            if matches!(
+                name.as_str(),
+                "if" | "then" | "else" | "fi" | "for" | "while" | "until" | "do" | "done"
+                    | "case" | "esac" | "function" | "select" | "in"
+            ) && !path_only
+            {
+                let _ = writeln!(out, "keyword");
+                found = true;
+                if !all {
+                    continue;
+                }
+            }
+            if let Some(path) = find_in_path(shell, name) {
+                if terse && !path_only {
+                    let _ = writeln!(out, "file");
+                } else {
+                    let _ = writeln!(out, "{}", path.display());
+                }
+                found = true;
+            }
+            if !found {
+                status = 1;
+            }
+            continue;
+        }
         if type_mode {
+            if shell.functions.contains_key(name) {
+                let _ = writeln!(out, "{name} jest funkcją");
+                continue;
+            }
+            if matches!(
+                name.as_str(),
+                "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until" | "do"
+                    | "done" | "case" | "esac" | "in" | "function" | "select" | "{" | "}"
+                    | "!" | "[[" | "]]"
+            ) {
+                let _ = writeln!(out, "{name} jest słowem kluczowym powłoki");
+                continue;
+            }
             if let Some(value) = shell.aliases.get(name) {
                 let _ = writeln!(out, "{name} jest aliasem dla '{value}'");
                 continue;
@@ -421,22 +884,48 @@ fn cmd_which(
     status
 }
 
-fn cmd_jobs(shell: &mut Shell, out: &mut dyn Write) -> i32 {
-    for note in shell.reap_jobs() {
-        let _ = writeln!(out, "{note}");
+fn cmd_jobs(shell: &mut Shell, args: &[String], out: &mut dyn Write) -> i32 {
+    // Powiadomienia o zakończeniu pokazujemy raz (Done znika z listy,
+    // jak w bashu); Stopped/Running listujemy ze stanem.
+    for note in shell.poll_jobs() {
+        if note.contains("] Done") {
+            let _ = writeln!(out, "{note}");
+        }
     }
+    let pids_only = args.iter().any(|a| a == "-p");
     for job in &shell.jobs {
-        let _ = writeln!(out, "[{}] {} Running {}", job.id, job.pid, job.command);
+        if pids_only {
+            let _ = writeln!(out, "{}", job.pid);
+        } else {
+            let _ = writeln!(
+                out,
+                "[{}] {} {} {}",
+                job.id,
+                job.pid,
+                job.state.label(),
+                job.command
+            );
+        }
     }
     0
 }
 
-fn find_job<'a>(shell: &'a mut Shell, arg: Option<&String>) -> Option<usize> {
+fn find_job(shell: &mut Shell, arg: Option<&String>) -> Option<usize> {
     match arg {
         None => shell.jobs.last().map(|j| j.id),
         Some(a) => {
             if let Some(id) = a.strip_prefix('%') {
-                id.parse().ok()
+                match id {
+                    "" | "+" | "%" => shell.jobs.last().map(|j| j.id),
+                    "-" => shell.jobs.iter().rev().nth(1).map(|j| j.id),
+                    _ => id.parse().ok().or_else(|| {
+                        shell
+                            .jobs
+                            .iter()
+                            .find(|j| j.command.starts_with(id))
+                            .map(|j| j.id)
+                    }),
+                }
             } else {
                 // goły pid
                 a.parse::<u32>()
@@ -447,7 +936,10 @@ fn find_job<'a>(shell: &'a mut Shell, arg: Option<&String>) -> Option<usize> {
     }
 }
 
+/// fg: terminal do grupy zadania, SIGCONT, czekaj z WUNTRACED.
+/// Ponowne zatrzymanie (Ctrl-Z) zwraca zadanie na listę jako Stopped.
 fn cmd_fg(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let _ = shell.poll_jobs();
     let id = match find_job(shell, args.first()) {
         Some(id) => id,
         None => {
@@ -462,63 +954,1454 @@ fn cmd_fg(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn
             return 1;
         }
     };
-    let mut job = shell.jobs.remove(pos);
+    let job = shell.jobs.remove(pos);
     let _ = writeln!(out, "{}", job.command);
-    match job.child.as_mut() {
-        Some(child) => child
-            .wait()
-            .map(|s| s.code().unwrap_or(1))
-            .unwrap_or(1),
-        None => 0,
+    let _ = out.flush();
+    if shell.job_control && job.pgid > 0 {
+        crate::sys::tcsetpgrp(0, job.pgid);
     }
+    // Wznów całą grupę, gdyby zadanie było zatrzymane.
+    let _ = crate::exec::sys_kill(job.signal_target(shell.shell_pgid), crate::sys::SIGCONT);
+    let (status, stopped) = crate::exec::wait_for_pids(&job.remaining);
+    if shell.job_control && job.pgid > 0 {
+        crate::sys::tcsetpgrp(0, shell.shell_pgid);
+    }
+    if let Some((sig, remaining)) = stopped {
+        let new_id = shell.add_stopped_job(
+            job.pids.clone(),
+            remaining,
+            job.pgid,
+            job.command.clone(),
+            sig,
+        );
+        let _ = writeln!(out, "[{new_id}] Stopped (sygnał {sig}) {}", job.command);
+        return 128 + sig;
+    }
+    status
 }
 
 fn cmd_wait(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     if args.is_empty() {
         let mut status = 0;
-        for mut job in shell.jobs.drain(..) {
-            if let Some(child) = job.child.as_mut() {
-                status = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+        let jobs: Vec<_> = shell.jobs.drain(..).collect();
+        for job in jobs {
+            let (code, stopped) = crate::exec::wait_for_pids(&job.remaining);
+            status = code;
+            if let Some((sig, remaining)) = stopped {
+                // Zatrzymane zadanie wraca na listę, wait nie wisi.
+                shell.add_stopped_job(job.pids, remaining, job.pgid, job.command, sig);
             }
         }
         return status;
     }
-    let id = match find_job(shell, args.first()) {
-        Some(id) => id,
-        None => {
-            let _ = writeln!(err, "zlom: wait: brak zadania");
-            return 127;
-        }
-    };
-    match shell.jobs.iter().position(|j| j.id == id) {
-        Some(pos) => {
-            let mut job = shell.jobs.remove(pos);
-            match job.child.as_mut() {
-                Some(child) => child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1),
-                None => 0,
+    let mut status = 0;
+    for arg in args {
+        if let Some(id) = find_job(shell, Some(arg)) {
+            if let Some(pos) = shell.jobs.iter().position(|j| j.id == id) {
+                let job = shell.jobs.remove(pos);
+                let (code, stopped) = crate::exec::wait_for_pids(&job.remaining);
+                status = code;
+                if let Some((sig, remaining)) = stopped {
+                    shell.add_stopped_job(job.pids, remaining, job.pgid, job.command, sig);
+                }
+                continue;
             }
         }
-        None => 127,
+        // Goły pid dziecka spoza listy zadań.
+        match arg.parse::<u32>() {
+            Ok(pid) => status = crate::exec::waitpid_block(pid),
+            Err(_) => {
+                let _ = writeln!(err, "zlom: wait: {arg}: brak zadania");
+                status = 127;
+            }
+        }
+    }
+    status
+}
+
+/// trap: tylko EXIT i INT (uczciwy podzbiór).
+/// trap 'komenda' EXIT|INT, trap - EXIT|INT (usuń), trap (lista).
+fn cmd_trap(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.is_empty() {
+        if let Some(command) = &shell.trap_exit {
+            let _ = writeln!(out, "trap -- '{command}' EXIT");
+        }
+        if let Some(command) = &shell.trap_int {
+            let _ = writeln!(out, "trap -- '{command}' INT");
+        }
+        return 0;
+    }
+    if args.len() < 2 {
+        let _ = writeln!(err, "zlom: trap: użycie: trap 'komenda' EXIT|INT albo trap - EXIT|INT");
+        return 2;
+    }
+    let action = &args[0];
+    let mut status = 0;
+    for signal in &args[1..] {
+        let name = signal
+            .to_ascii_uppercase()
+            .strip_prefix("SIG")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| signal.to_ascii_uppercase());
+        match name.as_str() {
+            "EXIT" | "0" => {
+                shell.trap_exit = if action == "-" {
+                    None
+                } else {
+                    Some(action.clone())
+                };
+            }
+            "INT" | "2" => {
+                if action == "-" {
+                    shell.trap_int = None;
+                    if shell.interactive {
+                        crate::sys::ignore_signal(crate::sys::SIGINT);
+                    } else {
+                        crate::sys::default_signal(crate::sys::SIGINT);
+                    }
+                } else {
+                    shell.trap_int = Some(action.clone());
+                    crate::sys::install_sigint_trap();
+                }
+            }
+            _ => {
+                let _ = writeln!(err, "zlom: trap: {signal}: obsługiwane tylko EXIT i INT");
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+/// Sygnały Linux (x86_64/ARM64): numer -> nazwa bez SIG.
+const SIGNALS: &[(i32, &str)] = &[
+    (1, "HUP"), (2, "INT"), (3, "QUIT"), (4, "ILL"), (5, "TRAP"),
+    (6, "ABRT"), (7, "BUS"), (8, "FPE"), (9, "KILL"), (10, "USR1"),
+    (11, "SEGV"), (12, "USR2"), (13, "PIPE"), (14, "ALRM"), (15, "TERM"),
+    (16, "STKFLT"), (17, "CHLD"), (18, "CONT"), (19, "STOP"), (20, "TSTP"),
+    (21, "TTIN"), (22, "TTOU"), (23, "URG"), (24, "XCPU"), (25, "XFSZ"),
+    (26, "VTALRM"), (27, "PROF"), (28, "WINCH"), (29, "IO"), (30, "PWR"),
+    (31, "SYS"),
+];
+
+fn signal_number(name: &str) -> Option<i32> {
+    let upper = name.to_ascii_uppercase();
+    let stripped = upper.strip_prefix("SIG").unwrap_or(&upper);
+    if let Ok(number) = stripped.parse::<i32>() {
+        return Some(number);
+    }
+    let canonical = match stripped {
+        "IOT" => "ABRT",
+        "CLD" => "CHLD",
+        "POLL" | "LOST" => "IO",
+        "UNUSED" => "SYS",
+        other => other,
+    };
+    SIGNALS
+        .iter()
+        .find(|(_, n)| *n == canonical)
+        .map(|(number, _)| *number)
+}
+
+fn signal_name(number: i32) -> Option<&'static str> {
+    // Status wyjścia 128+n też rozpoznajemy, jak bash `kill -l 137`.
+    let number = if number > 128 { number - 128 } else { number };
+    SIGNALS
+        .iter()
+        .find(|(n, _)| *n == number)
+        .map(|(_, name)| *name)
+}
+
+/// Prawdziwy builtin kill: kill(2) przez własne FFI, bez /bin/kill.
+/// Obsługuje -9, -KILL, -SIGKILL, -s TERM, -n 9, -l, %zadanie, ujemny pid
+/// (grupa procesów).
+fn cmd_kill(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut signal: i32 = 15; // TERM
+    let mut targets: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-l" | "--list" => {
+                return match args.get(i + 1) {
+                    None => {
+                        for (number, name) in SIGNALS {
+                            let _ = writeln!(out, "{number}) SIG{name}");
+                        }
+                        0
+                    }
+                    Some(value) => {
+                        if let Ok(number) = value.parse::<i32>() {
+                            match signal_name(number) {
+                                Some(name) => {
+                                    let _ = writeln!(out, "{name}");
+                                    0
+                                }
+                                None => {
+                                    let _ = writeln!(err, "zlom: kill: {value}: zły sygnał");
+                                    1
+                                }
+                            }
+                        } else {
+                            match signal_number(value) {
+                                Some(number) => {
+                                    let _ = writeln!(out, "{number}");
+                                    0
+                                }
+                                None => {
+                                    let _ = writeln!(err, "zlom: kill: {value}: zły sygnał");
+                                    1
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+            "-s" | "--signal" => {
+                match args.get(i + 1).and_then(|v| signal_number(v)) {
+                    Some(number) => signal = number,
+                    None => {
+                        let _ = writeln!(err, "zlom: kill: brak/zły sygnał po -s");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "-n" => {
+                match args.get(i + 1).and_then(|v| v.parse::<i32>().ok()) {
+                    Some(number) => signal = number,
+                    None => {
+                        let _ = writeln!(err, "zlom: kill: brak numeru sygnału po -n");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--" => {
+                targets.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 && targets.is_empty() => {
+                match signal_number(&arg[1..]) {
+                    Some(number) => signal = number,
+                    None => {
+                        let _ = writeln!(err, "zlom: kill: {arg}: zły sygnał");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                targets.push(arg.clone());
+                i += 1;
+            }
+        }
+    }
+    if targets.is_empty() {
+        let _ = writeln!(err, "zlom: kill: brak pid (użycie: kill [-sygnał] pid|%id...)");
+        return 2;
+    }
+    let mut status = 0;
+    for target in &targets {
+        let pid: i32 = if let Some(job_spec) = target.strip_prefix('%') {
+            match resolve_job_target(shell, job_spec) {
+                Some(pid) => pid,
+                None => {
+                    let _ = writeln!(err, "zlom: kill: {target}: brak zadania");
+                    status = 1;
+                    continue;
+                }
+            }
+        } else {
+            match target.parse::<i32>() {
+                Ok(pid) => pid,
+                Err(_) => {
+                    let _ = writeln!(err, "zlom: kill: {target}: zły pid");
+                    status = 1;
+                    continue;
+                }
+            }
+        };
+        if let Err(errno) = crate::exec::sys_kill(pid, signal) {
+            let reason = match errno {
+                1 => "brak uprawnień",
+                3 => "nie ma takiego procesu",
+                22 => "zły sygnał",
+                _ => "błąd kill(2)",
+            };
+            let _ = writeln!(err, "zlom: kill: {target}: {reason}");
+            status = 1;
+        }
+    }
+    status
+}
+
+fn resolve_job_pid(shell: &Shell, spec: &str) -> Option<u32> {
+    match spec {
+        "" | "+" | "%" => shell.jobs.last().map(|j| j.pid),
+        "-" => shell.jobs.iter().rev().nth(1).map(|j| j.pid),
+        _ => {
+            if let Ok(id) = spec.parse::<usize>() {
+                shell.jobs.iter().find(|j| j.id == id).map(|j| j.pid)
+            } else {
+                // %tekst — zadanie, którego komenda zaczyna się od tekstu.
+                shell
+                    .jobs
+                    .iter()
+                    .find(|j| j.command.starts_with(spec))
+                    .map(|j| j.pid)
+            }
+        }
     }
 }
 
-fn cmd_kill(args: &[String], err: &mut dyn Write) -> i32 {
-    if args.is_empty() {
-        let _ = writeln!(err, "zlom: kill: brak pid");
-        return 2;
-    }
-    // Bez crate'a libc nie wyślemy sygnału sami — delegujemy do /bin/kill
-    // albo kill z PATH. Uczciwy limit v0.1, udokumentowany w README.
-    let program = if Path::new("/bin/kill").exists() {
-        "/bin/kill"
-    } else {
-        "kill"
-    };
-    match std::process::Command::new(program).args(args).status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(e) => {
-            let _ = writeln!(err, "zlom: kill: {e}");
+/// Cel kill %id: cała grupa procesów zadania (-pgid), gdy własna.
+fn resolve_job_target(shell: &Shell, spec: &str) -> Option<i32> {
+    let pid = resolve_job_pid(shell, spec)?;
+    shell
+        .jobs
+        .iter()
+        .find(|j| j.pid == pid)
+        .map(|job| job.signal_target(shell.shell_pgid))
+}
+
+fn cmd_bg(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let _ = shell.poll_jobs();
+    let spec = args
+        .first()
+        .map(|a| a.strip_prefix('%').unwrap_or(a))
+        .unwrap_or("+");
+    match resolve_job_pid(shell, spec) {
+        Some(pid) => {
+            if let Some(job) = shell.jobs.iter_mut().find(|j| j.pid == pid) {
+                let target = job.signal_target(shell.shell_pgid);
+                let _ = crate::exec::sys_kill(target, crate::sys::SIGCONT);
+                job.state = crate::shell::JobState::Running;
+                job.notified = true;
+                let _ = writeln!(out, "[{}] {} &", job.id, job.command);
+            }
+            0
+        }
+        None => {
+            let _ = writeln!(err, "zlom: bg: brak zadania");
             1
         }
     }
+}
+
+fn cmd_disown(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    if args.is_empty() || args.iter().any(|a| a == "-a") {
+        shell.jobs.clear();
+        return 0;
+    }
+    let mut status = 0;
+    for arg in args {
+        let spec = arg.strip_prefix('%').unwrap_or(arg);
+        match resolve_job_pid(shell, spec) {
+            Some(pid) => shell.jobs.retain(|j| j.pid != pid),
+            None => {
+                let _ = writeln!(err, "zlom: disown: {arg}: brak zadania");
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// set / unset / shift / return / break / continue / let
+// ---------------------------------------------------------------------------
+
+fn cmd_set(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.is_empty() {
+        for (key, value) in &shell.vars {
+            let _ = writeln!(out, "{key}={value}");
+        }
+        for (name, array) in &shell.arrays {
+            let elems: Vec<String> = array.values().cloned().collect();
+            let _ = writeln!(out, "{name}=({})", elems.join(" "));
+        }
+        return 0;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            let positional: Vec<String> = args[i + 1..].to_vec();
+            *shell.positional_mut() = positional;
+            return 0;
+        }
+        if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+            let enable = arg.starts_with('-');
+            let flags = &arg[1..];
+            if flags == "o" {
+                match args.get(i + 1) {
+                    None => {
+                        // Lista opcji.
+                        for (name, value) in [
+                            ("errexit", shell.errexit),
+                            ("nounset", shell.nounset),
+                            ("xtrace", shell.xtrace),
+                            ("pipefail", shell.pipefail),
+                        ] {
+                            if enable {
+                                let _ = writeln!(out, "{name}\t{}", if value { "on" } else { "off" });
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "set {}o {name}",
+                                    if value { "-" } else { "+" }
+                                );
+                            }
+                        }
+                        return 0;
+                    }
+                    Some(option) => {
+                        match option.as_str() {
+                            "errexit" => shell.errexit = enable,
+                            "nounset" => shell.nounset = enable,
+                            "xtrace" => shell.xtrace = enable,
+                            "pipefail" => shell.pipefail = enable,
+                            _ => {
+                                let _ = writeln!(err, "zlom: set: {option}: nieznana opcja");
+                                return 2;
+                            }
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            for flag in flags.chars() {
+                match flag {
+                    'e' => shell.errexit = enable,
+                    'u' => shell.nounset = enable,
+                    'x' => shell.xtrace = enable,
+                    _ => {
+                        let _ = writeln!(err, "zlom: set: -{flag}: nieznana opcja");
+                        return 2;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Gołe argumenty ustawiają parametry pozycyjne, jak w bashu.
+        *shell.positional_mut() = args[i..].to_vec();
+        return 0;
+    }
+    0
+}
+
+fn cmd_unset(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    let mut function_mode = false;
+    let mut status = 0;
+    for arg in args {
+        match arg.as_str() {
+            "-f" => function_mode = true,
+            "-v" => function_mode = false,
+            "-n" => {}
+            name => {
+                if function_mode {
+                    shell.functions.remove(name);
+                    continue;
+                }
+                // unset arr[i]
+                if let Some(open) = name.find('[') {
+                    if name.ends_with(']') {
+                        let var = &name[..open];
+                        let index_text = &name[open + 1..name.len() - 1];
+                        if index_text == "@" || index_text == "*" {
+                            shell.unset_var(var);
+                            continue;
+                        }
+                        match crate::arith::eval(shell, index_text) {
+                            Ok(index) => {
+                                if let Some(resolved) =
+                                    crate::arith::resolve_index(shell, var, index)
+                                {
+                                    if let Some(array) = shell.arrays.get_mut(var) {
+                                        array.remove(&resolved);
+                                    }
+                                }
+                            }
+                            Err(msg) => {
+                                let _ = writeln!(err, "zlom: unset: {msg}");
+                                status = 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if shell.readonly.contains(name) {
+                    let _ = writeln!(err, "zlom: unset: {name}: zmienna tylko do odczytu");
+                    status = 1;
+                    continue;
+                }
+                shell.unset_var(name);
+                // Bez -f/-v bash usuwa też funkcję o tej nazwie, gdy
+                // nie ma zmiennej.
+                if !shell.is_set(name) {
+                    shell.functions.remove(name);
+                }
+            }
+        }
+    }
+    status
+}
+
+fn cmd_shift(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    let count: usize = match args.first() {
+        None => 1,
+        Some(arg) => match arg.parse() {
+            Ok(n) => n,
+            Err(_) => {
+                let _ = writeln!(err, "zlom: shift: {arg}: nieprawidłowa liczba");
+                return 1;
+            }
+        },
+    };
+    let positional = shell.positional_mut();
+    if count > positional.len() {
+        let _ = writeln!(err, "zlom: shift: za dużo do przesunięcia");
+        return 1;
+    }
+    positional.drain(..count);
+    0
+}
+
+fn cmd_return(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    if shell.frames.is_empty() {
+        let _ = writeln!(
+            err,
+            "zlom: return: można wracać tylko z funkcji albo source"
+        );
+        return 2;
+    }
+    let code = match args.first() {
+        None => shell.last_status,
+        Some(arg) => match arg.parse::<i32>() {
+            Ok(code) => code,
+            Err(_) => {
+                let _ = writeln!(err, "zlom: return: {arg}: nieprawidłowy kod");
+                return 2;
+            }
+        },
+    };
+    shell.flow = crate::shell::Flow::Return(code);
+    code
+}
+
+fn cmd_break_continue(
+    shell: &mut Shell,
+    args: &[String],
+    err: &mut dyn Write,
+    is_break: bool,
+) -> i32 {
+    let name = if is_break { "break" } else { "continue" };
+    if shell.loop_depth == 0 {
+        let _ = writeln!(
+            err,
+            "zlom: {name}: ma sens tylko w pętli for/while/until"
+        );
+        return 0;
+    }
+    let levels: usize = match args.first() {
+        None => 1,
+        Some(arg) => match arg.parse::<usize>() {
+            Ok(n) if n >= 1 => n,
+            _ => {
+                let _ = writeln!(err, "zlom: {name}: {arg}: nieprawidłowa liczba");
+                return 1;
+            }
+        },
+    };
+    shell.flow = if is_break {
+        crate::shell::Flow::Break(levels)
+    } else {
+        crate::shell::Flow::Continue(levels)
+    };
+    0
+}
+
+fn cmd_let(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    if args.is_empty() {
+        let _ = writeln!(err, "zlom: let: brak wyrażenia");
+        return 1;
+    }
+    let mut last = 0;
+    for arg in args {
+        match crate::arith::eval(shell, arg) {
+            Ok(value) => last = value,
+            Err(msg) => {
+                let _ = writeln!(err, "zlom: let: {msg}");
+                return 1;
+            }
+        }
+    }
+    if last != 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn cmd_env(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let mut env: Vec<(String, String)> = shell.child_env();
+    let mut i = 0;
+    if args.get(i).map(|s| s.as_str()) == Some("-i") {
+        env.clear();
+        i += 1;
+    }
+    while i < args.len() {
+        match args[i].split_once('=') {
+            Some((name, value)) if crate::lexer::is_valid_name(name) => {
+                env.retain(|(k, _)| k != name);
+                env.push((name.to_string(), value.to_string()));
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if i >= args.len() {
+        for (key, value) in &env {
+            let _ = writeln!(out, "{key}={value}");
+        }
+        return 0;
+    }
+    let mut command = std::process::Command::new(&args[i]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            command.pre_exec(|| {
+                crate::sys::reset_child_signals();
+                Ok(())
+            });
+        }
+    }
+    command.args(&args[i + 1..]);
+    command.env_clear();
+    for (key, value) in &env {
+        command.env(key, value);
+    }
+    match command.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) => {
+            let _ = writeln!(err, "zlom: env: {}: {e}", args[i]);
+            127
+        }
+    }
+}
+
+fn cmd_umask(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn umask(mask: u32) -> u32;
+        }
+        match args.first() {
+            None => {
+                let current = unsafe { umask(0) };
+                unsafe { umask(current) };
+                let _ = writeln!(out, "{current:04o}");
+                0
+            }
+            Some(arg) => match u32::from_str_radix(arg, 8) {
+                Ok(mask) => {
+                    unsafe { umask(mask) };
+                    0
+                }
+                Err(_) => {
+                    let _ = writeln!(err, "zlom: umask: {arg}: nieprawidłowa maska");
+                    1
+                }
+            },
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (args, out, err);
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// read
+// ---------------------------------------------------------------------------
+
+/// `read [-r] [-p prompt] [-a tablica] [-d delim] [-n|-N liczba] [-u fd]
+/// [nazwa...]` — czyta ze stdin (fd 0, więc działa z przekierowaniem,
+/// here-stringiem i w pętli `while read x; do ...; done < plik`).
+///
+/// W potoku (`echo hi | read x`) builtin działa na migawce stanu jak
+/// podpowłoka w bashu, więc x nie zostaje w powłoce — użyj
+/// `read x <<< "hi"` albo `{ read x; ...; }` w potoku, gdy wartość
+/// ma zostać. Prompt `-p` idzie na stderr zawsze (bash tylko na tty;
+/// tu świadomie zawsze, żeby działał też w skryptach i testach).
+fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    let mut raw = false;
+    let mut prompt: Option<String> = None;
+    let mut array_name: Option<String> = None;
+    let mut delimiter = b'\n';
+    let mut max_chars: Option<usize> = None;
+    let mut fd: i32 = 0;
+    let mut names: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if names.is_empty() && arg.starts_with('-') && arg.len() > 1 && arg != "-" {
+            let flags: Vec<char> = arg[1..].chars().collect();
+            let mut j = 0;
+            let mut consumed_next = false;
+            while j < flags.len() {
+                match flags[j] {
+                    'r' => raw = true,
+                    's' => {} // ciche czytanie: bez termios, przyjmujemy flagę
+                    'p' | 'a' | 'd' | 'n' | 'N' | 'u' | 't' => {
+                        // Wartość: reszta tego argumentu albo następny.
+                        let rest: String = flags[j + 1..].iter().collect();
+                        let value = if !rest.is_empty() {
+                            rest
+                        } else {
+                            match args.get(i + 1) {
+                                Some(value) => {
+                                    consumed_next = true;
+                                    value.clone()
+                                }
+                                None => {
+                                    let _ = writeln!(
+                                        err,
+                                        "zlom: read: -{} wymaga argumentu",
+                                        flags[j]
+                                    );
+                                    return 2;
+                                }
+                            }
+                        };
+                        match flags[j] {
+                            'p' => prompt = Some(value),
+                            'a' => array_name = Some(value),
+                            'd' => {
+                                delimiter = value.bytes().next().unwrap_or(0);
+                            }
+                            'n' | 'N' => match value.parse::<usize>() {
+                                Ok(n) => max_chars = Some(n),
+                                Err(_) => {
+                                    let _ = writeln!(
+                                        err,
+                                        "zlom: read: {value}: nieprawidłowa liczba"
+                                    );
+                                    return 2;
+                                }
+                            },
+                            'u' => match value.parse::<i32>() {
+                                Ok(n) => fd = n,
+                                Err(_) => {
+                                    let _ = writeln!(
+                                        err,
+                                        "zlom: read: {value}: nieprawidłowy fd"
+                                    );
+                                    return 2;
+                                }
+                            },
+                            't' => {
+                                let _ = writeln!(
+                                    err,
+                                    "zlom: read: -t (timeout) nie jest obsługiwane"
+                                );
+                                return 2;
+                            }
+                            _ => unreachable!(),
+                        }
+                        break;
+                    }
+                    other => {
+                        let _ = writeln!(err, "zlom: read: -{other}: nieznana opcja");
+                        return 2;
+                    }
+                }
+                j += 1;
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        names.push(arg.clone());
+        i += 1;
+    }
+
+    if let Some(prompt) = &prompt {
+        let _ = write!(err, "{prompt}");
+        let _ = err.flush();
+    }
+
+    // Czytaj bajt po bajcie do delimitera / EOF / limitu znaków.
+    // Bez -r ukośnik chroni następny znak (i łączy linie przez \<newline>).
+    let mut chars: Vec<(char, bool)> = Vec::new(); // (znak, chroniony)
+    let mut got_delimiter = false;
+    let mut pending_bytes: Vec<u8> = Vec::new();
+    loop {
+        if let Some(max) = max_chars {
+            if chars.len() >= max {
+                got_delimiter = true;
+                break;
+            }
+        }
+        let byte = match crate::exec::read_fd_byte(fd) {
+            Some(byte) => byte,
+            None => break,
+        };
+        if byte == delimiter && pending_bytes.is_empty() {
+            got_delimiter = true;
+            break;
+        }
+        if !raw && byte == b'\\' && pending_bytes.is_empty() {
+            match crate::exec::read_fd_byte(fd) {
+                None => {
+                    chars.push(('\\', false));
+                    break;
+                }
+                Some(b'\n') if delimiter == b'\n' => {
+                    // Kontynuacja linii: nic nie dopisujemy.
+                    continue;
+                }
+                Some(escaped) => {
+                    // Chroniony znak (też bajt UTF-8 — uproszczenie:
+                    // chronimy tylko ASCII, reszta idzie normalnie).
+                    if escaped < 0x80 {
+                        chars.push((escaped as char, true));
+                        continue;
+                    }
+                    pending_bytes.push(escaped);
+                    continue;
+                }
+            }
+        }
+        pending_bytes.push(byte);
+        // Dekoduj kompletne znaki UTF-8 z bufora.
+        match std::str::from_utf8(&pending_bytes) {
+            Ok(text) => {
+                for c in text.chars() {
+                    chars.push((c, false));
+                }
+                pending_bytes.clear();
+            }
+            Err(e) if e.error_len().is_some() => {
+                // Nieprawidłowy bajt: zachowaj jako znak zastępczy.
+                chars.push(('\u{fffd}', false));
+                pending_bytes.clear();
+            }
+            Err(_) => {
+                // Niekompletna sekwencja: czekaj na kolejne bajty.
+                if pending_bytes.len() > 4 {
+                    chars.push(('\u{fffd}', false));
+                    pending_bytes.clear();
+                }
+            }
+        }
+    }
+    if !pending_bytes.is_empty() {
+        for c in String::from_utf8_lossy(&pending_bytes).chars() {
+            chars.push((c, false));
+        }
+    }
+
+    let status = if got_delimiter { 0 } else { 1 };
+    let ifs = crate::expand::ifs_chars(shell);
+
+    if let Some(array_name) = array_name {
+        if !crate::lexer::is_valid_name(&array_name) {
+            let _ = writeln!(err, "zlom: read: {array_name}: nieprawidłowa nazwa");
+            return 2;
+        }
+        let fields = split_read_fields(&chars, &ifs, usize::MAX);
+        shell.set_array(&array_name, fields);
+        return status;
+    }
+
+    if names.is_empty() {
+        // REPLY: cała linia bez przycinania, jak w bashu.
+        let line: String = chars.iter().map(|(c, _)| *c).collect();
+        shell.set_var("REPLY", &line, false);
+        return status;
+    }
+
+    for name in &names {
+        if !crate::lexer::is_valid_name(name) {
+            let _ = writeln!(err, "zlom: read: {name}: nieprawidłowa nazwa");
+            return 2;
+        }
+    }
+    let fields = split_read_fields(&chars, &ifs, names.len());
+    for (idx, name) in names.iter().enumerate() {
+        let value = fields.get(idx).cloned().unwrap_or_default();
+        let export = shell.exported.contains(name);
+        shell.set_var(name, &value, export);
+    }
+    status
+}
+
+/// Dzieli wczytaną linię po IFS na co najwyżej `max_fields` pól:
+/// ostatnie pole dostaje resztę linii (z wewnętrznymi separatorami),
+/// brzegowy biały IFS jest przycinany. Znaki chronione `\` nie dzielą.
+fn split_read_fields(chars: &[(char, bool)], ifs: &[char], max_fields: usize) -> Vec<String> {
+    let is_ifs = |c: char, escaped: bool| !escaped && ifs.contains(&c);
+    let is_ifs_ws = |c: char, escaped: bool| {
+        !escaped && ifs.contains(&c) && matches!(c, ' ' | '\t' | '\n')
+    };
+    let mut fields = Vec::new();
+    let mut i = 0;
+    // Pomiń wiodący biały IFS.
+    while i < chars.len() && is_ifs_ws(chars[i].0, chars[i].1) {
+        i += 1;
+    }
+    while i < chars.len() && fields.len() + 1 < max_fields {
+        let mut field = String::new();
+        while i < chars.len() && !is_ifs(chars[i].0, chars[i].1) {
+            field.push(chars[i].0);
+            i += 1;
+        }
+        fields.push(field);
+        // Separator: biały IFS zwija się; jeden twardy znak IFS też zjada
+        // otaczający biały IFS. Kolejne twarde separatory dają puste pola.
+        let mut saw_hard = false;
+        while i < chars.len() && is_ifs(chars[i].0, chars[i].1) {
+            if is_ifs_ws(chars[i].0, chars[i].1) {
+                i += 1;
+            } else if !saw_hard {
+                saw_hard = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i >= chars.len() {
+            return fields;
+        }
+    }
+    if i < chars.len() || fields.len() < max_fields {
+        // Ostatnie pole: reszta bez końcowego białego IFS.
+        let mut end = chars.len();
+        while end > i && is_ifs_ws(chars[end - 1].0, chars[end - 1].1) {
+            end -= 1;
+        }
+        let field: String = chars[i..end].iter().map(|(c, _)| *c).collect();
+        if !field.is_empty() || fields.is_empty() {
+            fields.push(field);
+        }
+    }
+    fields
+}
+
+// ---------------------------------------------------------------------------
+// printf
+// ---------------------------------------------------------------------------
+
+/// `printf format [argumenty]` — %s %d %i %x %X %o %c %f %e %g %b %q %%,
+/// szerokość/precyzja (%-10s, %05d, %.2f), format powtarza się dla
+/// kolejnych argumentów, sekwencje \n \t itd. w formacie.
+fn cmd_printf(
+    shell: &mut Shell,
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (target_var, args) = if args.first().map(|s| s.as_str()) == Some("-v") {
+        match args.get(1) {
+            Some(name) => (Some(name.clone()), &args[2..]),
+            None => {
+                let _ = writeln!(err, "zlom: printf: -v wymaga nazwy zmiennej");
+                return 2;
+            }
+        }
+    } else {
+        (None, args)
+    };
+    let format = match args.first() {
+        Some(format) => format.clone(),
+        None => {
+            let _ = writeln!(err, "zlom: printf: brak formatu");
+            return 2;
+        }
+    };
+    let values = &args[1..];
+    let mut arg_index = 0usize;
+    let mut status = 0;
+    let mut result = String::new();
+    loop {
+        let (text, consumed, cycle_status) =
+            printf_cycle(&format, values, &mut arg_index, err);
+        result.push_str(&text);
+        if cycle_status != 0 {
+            status = cycle_status;
+        }
+        if arg_index >= values.len() || consumed == 0 {
+            break;
+        }
+    }
+    match target_var {
+        Some(name) => {
+            let export = shell.exported.contains(&name);
+            shell.set_var(&name, &result, export);
+        }
+        None => {
+            let _ = write!(out, "{result}");
+            let _ = out.flush();
+        }
+    }
+    status
+}
+
+fn printf_cycle(
+    format: &str,
+    values: &[String],
+    arg_index: &mut usize,
+    err: &mut dyn Write,
+) -> (String, usize, i32) {
+    let chars: Vec<char> = format.chars().collect();
+    let mut out = String::new();
+    let mut consumed = 0usize;
+    let mut status = 0;
+    let mut i = 0;
+    let next_arg = |arg_index: &mut usize, consumed: &mut usize| -> String {
+        let value = values.get(*arg_index).cloned().unwrap_or_default();
+        if *arg_index < values.len() {
+            *arg_index += 1;
+            *consumed += 1;
+        }
+        value
+    };
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                let (text, next) = printf_escape(&chars, i);
+                out.push_str(&text);
+                i = next;
+            }
+            '%' => {
+                if chars.get(i + 1) == Some(&'%') {
+                    out.push('%');
+                    i += 2;
+                    continue;
+                }
+                // Specyfikacja: %[flagi][szerokość][.precyzja]konwersja
+                let mut j = i + 1;
+                let mut flags = String::new();
+                while j < chars.len() && matches!(chars[j], '-' | '+' | ' ' | '#' | '0') {
+                    flags.push(chars[j]);
+                    j += 1;
+                }
+                let mut width_text = String::new();
+                if j < chars.len() && chars[j] == '*' {
+                    let width_arg = next_arg(arg_index, &mut consumed);
+                    width_text = width_arg.trim().to_string();
+                    j += 1;
+                } else {
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        width_text.push(chars[j]);
+                        j += 1;
+                    }
+                }
+                let mut precision: Option<usize> = None;
+                if j < chars.len() && chars[j] == '.' {
+                    j += 1;
+                    if j < chars.len() && chars[j] == '*' {
+                        let precision_arg = next_arg(arg_index, &mut consumed);
+                        precision = precision_arg.trim().parse().ok();
+                        j += 1;
+                    } else {
+                        let mut precision_text = String::new();
+                        while j < chars.len() && chars[j].is_ascii_digit() {
+                            precision_text.push(chars[j]);
+                            j += 1;
+                        }
+                        precision = precision_text.parse().ok().or(Some(0));
+                    }
+                }
+                let conversion = match chars.get(j) {
+                    Some(&c) => c,
+                    None => {
+                        out.push('%');
+                        break;
+                    }
+                };
+                j += 1;
+                let arg = next_arg(arg_index, &mut consumed);
+                let formatted = format_printf_arg(
+                    conversion,
+                    &arg,
+                    &flags,
+                    width_text.parse::<i64>().unwrap_or(0),
+                    precision,
+                    err,
+                    &mut status,
+                );
+                out.push_str(&formatted);
+                i = j;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    (out, consumed, status)
+}
+
+fn printf_escape(chars: &[char], i: usize) -> (String, usize) {
+    // chars[i] == '\\'
+    match chars.get(i + 1) {
+        None => ("\\".to_string(), i + 1),
+        Some(&c) => {
+            let simple = match c {
+                'n' => Some("\n"),
+                't' => Some("\t"),
+                'r' => Some("\r"),
+                'a' => Some("\x07"),
+                'b' => Some("\x08"),
+                'e' => Some("\x1b"),
+                'f' => Some("\x0c"),
+                'v' => Some("\x0b"),
+                '\\' => Some("\\"),
+                '\'' => Some("'"),
+                '"' => Some("\""),
+                '?' => Some("?"),
+                _ => None,
+            };
+            if let Some(text) = simple {
+                return (text.to_string(), i + 2);
+            }
+            if c == 'x' {
+                let mut j = i + 2;
+                let mut value = 0u32;
+                let mut digits = 0;
+                while j < chars.len() && digits < 2 {
+                    match chars[j].to_digit(16) {
+                        Some(d) => {
+                            value = value * 16 + d;
+                            digits += 1;
+                            j += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if digits > 0 {
+                    return (
+                        char::from_u32(value).unwrap_or('\u{fffd}').to_string(),
+                        j,
+                    );
+                }
+            }
+            if c.is_ascii_digit() && c != '8' && c != '9' {
+                // \0ooo albo \ooo
+                let mut j = i + 1;
+                let mut value = 0u32;
+                let mut digits = 0;
+                while j < chars.len() && digits < 4 {
+                    match chars[j].to_digit(8) {
+                        Some(d) => {
+                            value = value * 8 + d;
+                            digits += 1;
+                            j += 1;
+                        }
+                        None => break,
+                    }
+                }
+                return (
+                    char::from_u32(value).unwrap_or('\u{fffd}').to_string(),
+                    j,
+                );
+            }
+            (format!("\\{c}"), i + 2)
+        }
+    }
+}
+
+fn format_printf_arg(
+    conversion: char,
+    arg: &str,
+    flags: &str,
+    width: i64,
+    precision: Option<usize>,
+    err: &mut dyn Write,
+    status: &mut i32,
+) -> String {
+    let left_align = flags.contains('-') || width < 0;
+    let width = width.unsigned_abs() as usize;
+    let zero_pad = flags.contains('0') && !left_align;
+
+    let body: String = match conversion {
+        's' => {
+            let mut text = arg.to_string();
+            if let Some(precision) = precision {
+                text = text.chars().take(precision).collect();
+            }
+            text
+        }
+        'b' => {
+            // Jak %s, ale sekwencje ucieczki w argumencie działają;
+            // \c kończy wyjście (uproszczenie: ucina resztę argumentu).
+            let chars: Vec<char> = arg.chars().collect();
+            let mut text = String::new();
+            let mut i = 0;
+            while i < chars.len() {
+                if chars[i] == '\\' && chars.get(i + 1) == Some(&'c') {
+                    break;
+                }
+                if chars[i] == '\\' {
+                    let (escaped, next) = printf_escape(&chars, i);
+                    text.push_str(&escaped);
+                    i = next;
+                } else {
+                    text.push(chars[i]);
+                    i += 1;
+                }
+            }
+            text
+        }
+        'q' => crate::expand::quote_single(arg),
+        'c' => arg.chars().next().map(|c| c.to_string()).unwrap_or_default(),
+        'd' | 'i' => {
+            let number = parse_printf_int(arg, err, status);
+            let mut text = number.abs().to_string();
+            if let Some(precision) = precision {
+                while text.len() < precision {
+                    text = format!("0{text}");
+                }
+            }
+            let sign = if number < 0 {
+                "-"
+            } else if flags.contains('+') {
+                "+"
+            } else if flags.contains(' ') {
+                " "
+            } else {
+                ""
+            };
+            format!("{sign}{text}")
+        }
+        'x' | 'X' | 'o' | 'u' => {
+            let number = parse_printf_int(arg, err, status) as u64;
+            let text = match conversion {
+                'x' => format!("{number:x}"),
+                'X' => format!("{number:X}"),
+                'o' => format!("{number:o}"),
+                _ => format!("{number}"),
+            };
+            let prefix = if flags.contains('#') {
+                match conversion {
+                    'x' if number != 0 => "0x",
+                    'X' if number != 0 => "0X",
+                    'o' => "0",
+                    _ => "",
+                }
+            } else {
+                ""
+            };
+            format!("{prefix}{text}")
+        }
+        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+            let number: f64 = if arg.is_empty() {
+                0.0
+            } else {
+                match arg.trim().replace(',', ".").parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        let _ = writeln!(err, "zlom: printf: {arg}: nieprawidłowa liczba");
+                        *status = 1;
+                        0.0
+                    }
+                }
+            };
+            let precision = precision.unwrap_or(6);
+            let text = match conversion {
+                'f' | 'F' => format!("{number:.precision$}"),
+                'e' => format!("{number:.precision$e}"),
+                'E' => format!("{number:.precision$E}"),
+                _ => {
+                    // %g: precyzja = cyfry znaczące, bez końcowych zer.
+                    let text = format!("{number:.precision$e}");
+                    text
+                }
+            };
+            if flags.contains('+') && !text.starts_with('-') {
+                format!("+{text}")
+            } else {
+                text
+            }
+        }
+        other => {
+            let _ = writeln!(err, "zlom: printf: %{other}: nieznana konwersja");
+            *status = 1;
+            format!("%{other}")
+        }
+    };
+
+    // Wyrównanie do szerokości.
+    let len = body.chars().count();
+    if len >= width {
+        return body;
+    }
+    let padding = width - len;
+    if left_align {
+        format!("{body}{}", " ".repeat(padding))
+    } else if zero_pad && matches!(conversion, 'd' | 'i' | 'x' | 'X' | 'o' | 'u' | 'f' | 'e' | 'g') {
+        // Zera po znaku/prefiksie.
+        let (prefix, rest) = if let Some(rest) = body.strip_prefix('-') {
+            ("-", rest)
+        } else if let Some(rest) = body.strip_prefix('+') {
+            ("+", rest)
+        } else if let Some(rest) = body.strip_prefix("0x") {
+            ("0x", rest)
+        } else if let Some(rest) = body.strip_prefix("0X") {
+            ("0X", rest)
+        } else {
+            ("", body.as_str())
+        };
+        format!("{prefix}{}{rest}", "0".repeat(padding))
+    } else {
+        format!("{}{body}", " ".repeat(padding))
+    }
+}
+
+fn parse_printf_int(arg: &str, err: &mut dyn Write, status: &mut i32) -> i64 {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return 0;
+    }
+    // 'a albo "a = kod znaku, jak w bashu.
+    if (arg.starts_with('\'') || arg.starts_with('"')) && arg.len() > 1 {
+        return arg.chars().nth(1).map(|c| c as i64).unwrap_or(0);
+    }
+    let parsed = if let Some(hex) = arg.strip_prefix("0x").or_else(|| arg.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16)
+    } else if arg.len() > 1 && arg.starts_with('0') && arg[1..].chars().all(|c| c.is_ascii_digit()) {
+        i64::from_str_radix(arg, 8)
+    } else {
+        arg.parse::<i64>()
+    };
+    match parsed {
+        Ok(number) => number,
+        Err(_) => {
+            let _ = writeln!(err, "zlom: printf: {arg}: nieprawidłowa liczba");
+            *status = 1;
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mapfile / readarray
+// ---------------------------------------------------------------------------
+
+/// `mapfile [-t] [-n liczba] [-s pomiń] [-O indeks] [-d delim] [-u fd]
+/// [tablica]` — linie stdin do tablicy (domyślnie MAPFILE).
+fn cmd_mapfile(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
+    let mut strip_delimiter = false;
+    let mut max_count: Option<usize> = None;
+    let mut skip: usize = 0;
+    let mut origin: usize = 0;
+    let mut delimiter = b'\n';
+    let mut fd: i32 = 0;
+    let mut array_name = "MAPFILE".to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg.starts_with('-') && arg.len() > 1 {
+            let flags: Vec<char> = arg[1..].chars().collect();
+            let mut j = 0;
+            let mut consumed_next = false;
+            while j < flags.len() {
+                match flags[j] {
+                    't' => strip_delimiter = true,
+                    'n' | 's' | 'O' | 'd' | 'u' => {
+                        let rest: String = flags[j + 1..].iter().collect();
+                        let value = if !rest.is_empty() {
+                            rest
+                        } else {
+                            match args.get(i + 1) {
+                                Some(value) => {
+                                    consumed_next = true;
+                                    value.clone()
+                                }
+                                None => {
+                                    let _ = writeln!(
+                                        err,
+                                        "zlom: mapfile: -{} wymaga argumentu",
+                                        flags[j]
+                                    );
+                                    return 2;
+                                }
+                            }
+                        };
+                        match flags[j] {
+                            'n' => max_count = value.parse().ok(),
+                            's' => skip = value.parse().unwrap_or(0),
+                            'O' => origin = value.parse().unwrap_or(0),
+                            'd' => delimiter = value.bytes().next().unwrap_or(0),
+                            'u' => fd = value.parse().unwrap_or(0),
+                            _ => unreachable!(),
+                        }
+                        break;
+                    }
+                    other => {
+                        let _ = writeln!(err, "zlom: mapfile: -{other}: nieznana opcja");
+                        return 2;
+                    }
+                }
+                j += 1;
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        array_name = arg.clone();
+        i += 1;
+    }
+    if !crate::lexer::is_valid_name(&array_name) {
+        let _ = writeln!(err, "zlom: mapfile: {array_name}: nieprawidłowa nazwa");
+        return 2;
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut skipped = 0usize;
+    loop {
+        if let Some(max) = max_count {
+            if max > 0 && lines.len() >= max {
+                break;
+            }
+        }
+        match crate::exec::read_fd_byte(fd) {
+            None => {
+                if !current.is_empty() && skipped >= skip {
+                    lines.push(String::from_utf8_lossy(&current).to_string());
+                }
+                break;
+            }
+            Some(byte) if byte == delimiter => {
+                if skipped < skip {
+                    skipped += 1;
+                } else {
+                    let mut line = String::from_utf8_lossy(&current).to_string();
+                    if !strip_delimiter {
+                        line.push(delimiter as char);
+                    }
+                    lines.push(line);
+                }
+                current.clear();
+            }
+            Some(byte) => current.push(byte),
+        }
+    }
+
+    if origin == 0 {
+        shell.set_array(&array_name, lines);
+    } else {
+        for (offset, line) in lines.into_iter().enumerate() {
+            shell.set_array_elem(&array_name, origin + offset, &line);
+        }
+    }
+    0
 }

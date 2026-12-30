@@ -1,17 +1,25 @@
 //! ZLOM — powłoka w stylu bash/sh, w całości napisana w Rust.
-//! Zero zależności zewnętrznych: tylko biblioteka standardowa.
+//! Zero zależności zewnętrznych; jedyny wyjątek to własny crate
+//! `translations` z tego repozytorium (builtin `translate`).
+//! Job control, edytor linii i termios przez własne FFI (sys.rs).
 //!
 //! Tryby: interaktywny REPL, `zlom -c "komenda"`, `zlom skrypt.zlom`.
 
+mod arith;
 mod builtins;
+mod editor;
 mod exec;
 mod expand;
+mod guard;
+mod history_file;
 mod lexer;
 mod parser;
 mod shell;
+mod sys;
+mod translate_cmd;
 
 use shell::Shell;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::IsTerminal;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -22,8 +30,15 @@ fn main() {
 }
 
 fn real_main(args: &[String]) -> i32 {
+    // --unsafe może stać przed trybem: zlom --unsafe / -c / skrypt.
+    let mut unsafe_flag = false;
+    let mut args = args;
+    while args.first().map(|s| s.as_str()) == Some("--unsafe") {
+        unsafe_flag = true;
+        args = &args[1..];
+    }
     match args.first().map(|s| s.as_str()) {
-        None => repl(),
+        None => repl(unsafe_flag),
         Some("--help") | Some("-h") => {
             print_help();
             0
@@ -34,8 +49,15 @@ fn real_main(args: &[String]) -> i32 {
         }
         Some("-c") => match args.get(1) {
             Some(command) => {
+                // zlom -c 'komenda' [nazwa [$1...]] — jak bash.
                 let mut shell = Shell::new(false);
+                shell.unsafe_mode |= unsafe_flag;
+                if let Some(name) = args.get(2) {
+                    shell.arg0 = name.clone();
+                    shell.positional = args[3..].to_vec();
+                }
                 exec::run_line_expanded(&mut shell, command);
+                exec::run_exit_trap(&mut shell);
                 shell.should_exit.unwrap_or(shell.last_status)
             }
             None => {
@@ -43,22 +65,43 @@ fn real_main(args: &[String]) -> i32 {
                 2
             }
         },
-        Some(flag) if flag.starts_with('-') => {
+        Some("--") => match args.get(1) {
+            Some(path) => run_script_file(path, &args[2..], unsafe_flag),
+            None => repl(unsafe_flag),
+        },
+        Some(flag) if flag.starts_with('-') && flag.len() > 1 => {
             eprintln!("zlom: nieznana opcja: {flag} (zobacz --help)");
             2
         }
-        Some(path) => {
-            let mut shell = Shell::new(false);
-            match std::fs::read_to_string(path) {
-                Ok(content) => {
-                    exec::run_script(&mut shell, &content);
-                    shell.should_exit.unwrap_or(shell.last_status)
-                }
-                Err(e) => {
-                    eprintln!("zlom: {path}: {e}");
-                    127
-                }
-            }
+        Some(path) => run_script_file(path, &args[1..], unsafe_flag),
+    }
+}
+
+fn run_script_file(path: &str, script_args: &[String], unsafe_flag: bool) -> i32 {
+    let mut shell = Shell::new(false);
+    shell.unsafe_mode |= unsafe_flag;
+    shell.arg0 = path.to_string();
+    shell.positional = script_args.to_vec();
+    // zlom skrypt.py: konflikt języka — auto-tłumaczenie X2rust --run.
+    if translate_cmd::foreign_language(path).is_some()
+        && std::path::Path::new(path).is_file()
+    {
+        let mut err = std::io::stderr();
+        if let Some(status) =
+            translate_cmd::try_auto_run(&mut shell, path, script_args, &mut err)
+        {
+            return status;
+        }
+    }
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            exec::run_script(&mut shell, &content);
+            exec::run_exit_trap(&mut shell);
+            shell.should_exit.unwrap_or(shell.last_status)
+        }
+        Err(e) => {
+            eprintln!("zlom: {path}: {e}");
+            127
         }
     }
 }
@@ -68,59 +111,174 @@ fn print_help() {
     println!();
     println!("Użycie:");
     println!("  zlom                  tryb interaktywny (REPL)");
-    println!("  zlom -c \"komenda\"     wykonaj jedną komendę");
-    println!("  zlom skrypt.zlom      wykonaj skrypt");
+    println!("  zlom -c \"komenda\" [nazwa [argumenty]]");
+    println!("                        wykonaj jedną komendę ($0=nazwa, $1... argumenty)");
+    println!("  zlom skrypt.zlom [argumenty]");
+    println!("  zlom skrypt.py [argumenty]   plik obcego języka: auto-tłumaczenie");
+    println!("                        X2rust --run (wyłącz: ZLOM_NO_AUTOTRANSLATE=1)");
+    println!("                        wykonaj skrypt ($0=skrypt, $1... argumenty)");
+    println!("  zlom --unsafe         wyłącz strażnika destrukcyjnych komend");
     println!("  zlom --help           ta pomoc");
     println!("  zlom --version        wersja");
     println!();
-    println!("W trybie interaktywnym wczytuje ~/.zlomrc, jeśli istnieje.");
+    println!("W trybie interaktywnym wczytuje ~/.zlomrc (tylko własny,");
+    println!("bez zapisu dla grupy/innych), historia w ~/.zlom_history (0600).");
+    println!("Strażnik: ZLOM_STRICT=1 odmawia groźnych komend w skryptach,");
+    println!("ZLOM_UNSAFE=1 wyłącza go całkowicie.");
     println!("W powłoce wpisz `help`, żeby zobaczyć komendy wbudowane.");
 }
 
-fn repl() -> i32 {
+fn repl(unsafe_flag: bool) -> i32 {
     let interactive = std::io::stdin().is_terminal();
     let mut shell = Shell::new(interactive);
+    shell.unsafe_mode |= unsafe_flag;
 
     if interactive {
+        // Job control: powłoka ignoruje sygnały terminala, dzieci
+        // dostają domyślne dyspozycje i własne grupy procesów.
+        sys::ignore_job_signals();
+        if sys::getpgrp() != sys::getpid() {
+            sys::setpgid(0, 0);
+        }
+        shell.shell_pgid = sys::getpgrp();
+        if sys::tcgetpgrp(0) != shell.shell_pgid {
+            sys::tcsetpgrp(0, shell.shell_pgid);
+        }
+        shell.job_control = true;
+        // Bezpieczeństwo PATH: pusty wpis albo `.` = bieżący katalog.
+        if let Some(path) = shell.get_var("PATH") {
+            if guard::path_has_unsafe_entry(path) {
+                eprintln!(
+                    "zlom: UWAGA: PATH zawiera pusty wpis albo '.' (bieżący katalog) — \
+                     wyszukiwanie komend go pomija, ale inne programy mogą nie"
+                );
+            }
+        }
         if let Some(home) = shell.get_var("HOME").map(|s| s.to_string()) {
             let rc = format!("{home}/.zlomrc");
-            if let Ok(content) = std::fs::read_to_string(&rc) {
-                exec::run_script(&mut shell, &content);
+            if std::path::Path::new(&rc).exists() {
+                if rc_is_trusted(&rc) {
+                    if let Ok(content) = std::fs::read_to_string(&rc) {
+                        exec::run_script(&mut shell, &content);
+                    }
+                } else {
+                    eprintln!(
+                        "zlom: UWAGA: pomijam {rc}: właściciel inny niż Ty albo \
+                         zapis dla grupy/innych (chmod 600 ~/.zlomrc)"
+                    );
+                }
             }
         }
     }
 
-    let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
+    // Trwała historia: wczytaj przy starcie REPL, dopisuj po każdej
+    // komendzie (0600, limit ZLOM_HISTSIZE).
+    let history_cap = history_file::histsize(shell.get_var("ZLOM_HISTSIZE"));
+    let history_path = shell
+        .get_var("HOME")
+        .map(|home| history_file::history_path(home));
+    if let Some(path) = &history_path {
+        shell.history = history_file::load(path, history_cap);
+    }
+    let record_history = |shell: &mut Shell, entry: &str| {
+        shell.history.push(entry.to_string());
+        if shell.history.len() > history_cap {
+            shell.history.drain(..shell.history.len() - history_cap);
+        }
+        if let Some(path) = &history_path {
+            history_file::append(path, entry, history_cap);
+        }
+    };
+
+    // REPL zbiera kontynuacje wielolinijkowe: dopóki wejście jest
+    // niekompletne (parser::is_complete), dokłada linie z promptem PS2.
+    // Na terminalu działa własny edytor linii (raw mode, Tab, historia);
+    // na potoku czytamy bajt po bajcie, żeby builtin `read` mógł
+    // dzielić stdin z REPL bez buforowania kradnącego dane.
+    let mut buffer = String::new();
     loop {
         if let Some(code) = shell.should_exit {
-            return code;
+            exec::run_exit_trap(&mut shell);
+            return shell.should_exit.unwrap_or(code);
         }
-        if interactive {
-            for note in shell.reap_jobs() {
-                println!("{note}");
+        let prompt_text = if buffer.is_empty() {
+            if interactive {
+                for note in shell.reap_jobs() {
+                    println!("{note}");
+                }
             }
-            print!("{}", prompt(&shell));
-            let _ = std::io::stdout().flush();
-        }
-        match lines.next() {
+            prompt(&shell)
+        } else {
+            "> ".to_string()
+        };
+        let line = if interactive {
+            match editor::read_line_raw(&prompt_text, &shell) {
+                editor::ReadResult::Line(line) => Some(line),
+                editor::ReadResult::Cancelled => {
+                    // Ctrl-C anuluje linię (i kontynuację), nie powłokę.
+                    buffer.clear();
+                    shell.last_status = 130;
+                    continue;
+                }
+                editor::ReadResult::Eof => None,
+            }
+        } else {
+            exec::read_stdin_line()
+        };
+        match line {
             None => {
                 if interactive {
                     println!();
                 }
+                if !buffer.trim().is_empty() {
+                    // Urwane wejście na EOF: wykonaj, parser zgłosi błąd.
+                    let line = std::mem::take(&mut buffer);
+                    record_history(&mut shell, &line.clone());
+                    exec::run_line_expanded(&mut shell, &line);
+                }
+                exec::run_exit_trap(&mut shell);
                 return shell.should_exit.unwrap_or(shell.last_status);
             }
-            Some(Err(_)) => return shell.last_status,
-            Some(Ok(line)) => {
-                let line = line.trim().to_string();
-                if line.is_empty() {
+            Some(line) => {
+                if buffer.is_empty() && line.trim().is_empty() {
                     continue;
                 }
-                let expanded = expand_history(&shell, &line);
-                shell.history.push(expanded.clone());
+                if !buffer.is_empty() {
+                    buffer.push('\n');
+                }
+                buffer.push_str(&line);
+                if !parser::is_complete(&buffer) {
+                    continue;
+                }
+                let input = std::mem::take(&mut buffer);
+                // Ekspansja historii tylko dla jednolinijkowych wpisów.
+                let expanded = if input.contains('\n') {
+                    input
+                } else {
+                    expand_history(&shell, &input)
+                };
+                record_history(&mut shell, &expanded.clone());
                 exec::run_line_expanded(&mut shell, &expanded);
             }
         }
+    }
+}
+
+/// ~/.zlomrc wykonujemy tylko, gdy należy do bieżącego użytkownika
+/// i nie jest zapisywalny dla grupy/innych.
+fn rc_is_trusted(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(path) {
+            Ok(meta) => guard::rc_trusted(meta.uid(), meta.mode(), sys::getuid()),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
     }
 }
 

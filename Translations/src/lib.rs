@@ -13,6 +13,8 @@
 //! assert!(rust.contains("println!"));
 //! ```
 
+pub mod cli;
+
 mod brace;
 mod emit;
 mod ir;

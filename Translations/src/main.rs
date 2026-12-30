@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use translations::{translate, Language};
 
 const HELP: &str = "\
-translate 0.1.0 — tłumacz kodu między Rust, Python, Kotlin, JavaScript, C, C++ i Ruby
+translate 0.2.0 — tłumacz kodu między Rust, Python, Kotlin, JavaScript, C, C++ i Ruby
 
 Użycie:
   translate --from <język> --to <język> [plik] [-o plik-wyjściowy]
@@ -37,7 +37,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--version" | "-V" => {
-                println!("translate 0.1.0");
+                println!("translate 0.2.0");
                 return ExitCode::SUCCESS;
             }
             "--list" | "--languages" => {
