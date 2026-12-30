@@ -136,3 +136,652 @@ fn background_and_wait() {
     assert_eq!(out.status.code(), Some(0));
     assert!(stdout(&out).contains("po-czekaniu"));
 }
+
+// ---------------------------------------------------------------------------
+// Język: funkcje, pętle, warunki, tablice, arytmetyka, podstawienia
+// ---------------------------------------------------------------------------
+
+fn zlom_stdin(command: &str, input: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("nie udało się uruchomić zlom");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "zlom-it-{tag}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn functions_local_return_shift() {
+    let out = zlom(
+        "x=outer; f() { local x=$1; echo \"f:$x $# $@\"; shift; echo \"po-shift:$1\"; return 3; }; \
+         f a b c; echo \"rc=$? x=$x\"",
+    );
+    assert_eq!(stdout(&out), "f:a 3 a b c\npo-shift:b\nrc=3 x=outer\n");
+    // Forma z `function`, zakres dynamiczny local.
+    let out = zlom(
+        "function g { echo \"g:$x\"; }; f() { local x=inner; g; }; x=outer; f; echo \"x=$x\"",
+    );
+    assert_eq!(stdout(&out), "g:inner\nx=outer\n");
+}
+
+#[test]
+fn function_recursion_and_pipeline() {
+    let out = zlom(
+        "fib() { if (( $1 < 2 )); then echo $1; \
+         else echo $(( $(fib $(($1-1))) + $(fib $(($1-2))) )); fi; }; fib 10",
+    );
+    assert_eq!(stdout(&out), "55\n");
+    let out = zlom("f() { echo hello; }; f | tr a-z A-Z");
+    assert_eq!(stdout(&out), "HELLO\n");
+}
+
+#[test]
+fn loops_break_continue_levels() {
+    let out = zlom(
+        "for i in 1 2 3; do echo \"i=$i\"; done; \
+         x=0; while ((x < 2)); do echo \"w=$x\"; ((x++)); done; \
+         until ((x >= 4)); do echo \"u=$x\"; ((x++)); done",
+    );
+    assert_eq!(stdout(&out), "i=1\ni=2\ni=3\nw=0\nw=1\nu=2\nu=3\n");
+    let out = zlom(
+        "for i in 1 2 3; do for j in a b c; do \
+           if [[ $j == b ]]; then break 2; fi; echo \"$i$j\"; done; \
+           echo inner; done; echo outer",
+    );
+    assert_eq!(stdout(&out), "1a\nouter\n");
+    let out = zlom(
+        "for i in 1 2 3 4; do if ((i % 2 == 0)); then continue; fi; echo $i; done",
+    );
+    assert_eq!(stdout(&out), "1\n3\n");
+}
+
+#[test]
+fn arith_for_let_and_arith_cmd() {
+    let out = zlom("for ((i=0; i<3; i++)); do echo $i; done");
+    assert_eq!(stdout(&out), "0\n1\n2\n");
+    let out = zlom("let x=2+3; echo $x; ((x *= 4)); echo $x; ((x > 10)) && echo duze");
+    assert_eq!(stdout(&out), "5\n20\nduze\n");
+    assert_eq!(zlom("let x=0").status.code(), Some(1));
+    assert_eq!(zlom("((0))").status.code(), Some(1));
+    assert_eq!(zlom("((1))").status.code(), Some(0));
+}
+
+#[test]
+fn if_elif_else_and_case() {
+    let out = zlom(
+        "x=2; if ((x == 1)); then echo jeden; elif ((x == 2)); then echo dwa; \
+         else echo inne; fi; if false; then echo nie; fi; echo \"rc=$?\"",
+    );
+    assert_eq!(stdout(&out), "dwa\nrc=0\n");
+    let out = zlom(
+        "for w in apple banana cherry; do case $w in \
+           a*|b*) echo \"ab:$w\";; *) echo \"inne:$w\";; esac; done",
+    );
+    assert_eq!(stdout(&out), "ab:apple\nab:banana\ninne:cherry\n");
+    // ;& wykonuje następną gałąź, ;;& sprawdza następne wzorce.
+    let out = zlom("case a in a) echo A;& b) echo B;; c) echo C;; esac");
+    assert_eq!(stdout(&out), "A\nB\n");
+    let out = zlom("case x in a) echo A;;& x) echo X;; esac");
+    assert_eq!(stdout(&out), "X\n");
+}
+
+#[test]
+fn command_substitution() {
+    let out = zlom("echo \"nested=$(echo \"a $(echo b) c\")\"; echo `echo backtick`");
+    assert_eq!(stdout(&out), "nested=a b c\nbacktick\n");
+    // Końcowe nowe linie ucinane, przypisanie dostaje status podstawienia.
+    let out = zlom("x=$(printf 'a\\n\\n\\n'); echo \"[$x]\"; y=$(false); echo \"rc=$?\"");
+    assert_eq!(stdout(&out), "[a]\nrc=1\n");
+    // Podstawienie działa w podpowłoce: zmienne nie wyciekają.
+    let out = zlom("x=outer; y=$(x=inner; echo $x); echo \"$x/$y\"");
+    assert_eq!(stdout(&out), "outer/inner\n");
+}
+
+#[test]
+fn arithmetic_expansion() {
+    let out = zlom(
+        "echo $((2 + 3 * 4)) $(((2 + 3) * 4)) $((2 ** 10)) $((10 % 3)) \
+         $((1 ? 10 : 20)) $((5 > 3)) $((-2 ** 2))",
+    );
+    assert_eq!(stdout(&out), "14 20 1024 1 10 1 4\n");
+    let out = zlom("x=5; echo $((x++)) $((++x)) $((x += 10)) $x");
+    assert_eq!(stdout(&out), "5 7 17 17\n");
+}
+
+#[test]
+fn arrays() {
+    let out = zlom(
+        "arr=(a \"b c\" d); arr[3]=e; arr+=(f); \
+         echo \"${arr[0]}|${arr[1]}|${#arr[@]}|${#arr[1]}\"; \
+         echo \"${arr[@]}\"; echo \"${arr[*]}\"; \
+         for x in \"${arr[@]}\"; do echo \"elem:$x\"; done",
+    );
+    assert_eq!(
+        stdout(&out),
+        "a|b c|5|3\na b c d e f\na b c d e f\nelem:a\nelem:b c\nelem:d\nelem:e\nelem:f\n"
+    );
+    let out = zlom("arr=(1 2 3); unset arr[1]; echo \"${arr[@]} ${#arr[@]} ${!arr[@]}\"");
+    assert_eq!(stdout(&out), "1 3 2 0 2\n");
+    let out = zlom("arr=([2]=c [0]=a); echo \"${arr[@]} ${!arr[@]}\"");
+    assert_eq!(stdout(&out), "a c 0 2\n");
+}
+
+#[test]
+fn positional_params() {
+    let dir = temp_dir("pos");
+    let script = dir.join("skrypt.zlom");
+    std::fs::write(&script, "echo \"$0|$1|$2|$#\"; shift; echo \"$1 $#\"\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg(&script)
+        .arg("aa")
+        .arg("bb")
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout(&out),
+        format!("{}|aa|bb|2\nbb 1\n", script.display())
+    );
+    std::fs::remove_dir_all(&dir).ok();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .args(["-c", "echo \"$0|$1|$#\"", "nazwa", "arg1"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "nazwa|arg1|1\n");
+
+    let out = zlom("set -- x \"y z\"; echo \"$1|$2|$#\"; echo \"$@\"");
+    assert_eq!(stdout(&out), "x|y z|2\nx y z\n");
+}
+
+#[test]
+fn multiline_constructs() {
+    let out = zlom("if true\nthen\necho tak\nfi\nfor i in 1 2\ndo\necho $i\ndone");
+    assert_eq!(stdout(&out), "tak\n1\n2\n");
+    let dir = temp_dir("multi");
+    let script = dir.join("multi.zlom");
+    std::fs::write(
+        &script,
+        "f() {\n  local x=$1\n  if ((x > 1)); then\n    echo duze\n  else\n    echo male\n  fi\n}\nf 5\nf 1\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg(&script)
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "duze\nmale\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn repl_continuation_via_pipe() {
+    // REPL na potoku: konstrukcje wielolinijkowe i `read` dzielą stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            b"if true\nthen\necho repl-if\nfi\nfor i in 1 2\ndo\necho repl-$i\ndone\nread v\nhello\necho \"read:$v\"\n",
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(stdout(&out), "repl-if\nrepl-1\nrepl-2\nread:hello\n");
+}
+
+#[test]
+fn glob_components_recursive() {
+    let dir = temp_dir("glob2");
+    std::fs::create_dir_all(dir.join("src/a")).unwrap();
+    std::fs::create_dir_all(dir.join("src/b/deep")).unwrap();
+    for name in [
+        "src/a/mod.rs",
+        "src/b/mod.rs",
+        "src/b/deep/x.rs",
+        "src/top.rs",
+        ".hidden.txt",
+        "visible.txt",
+    ] {
+        std::fs::write(dir.join(name), "").unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("-c")
+        .arg("echo src/*/mod.rs; echo src/**/*.rs; echo *.txt; echo .*.txt; echo *.brak")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout(&out),
+        "src/a/mod.rs src/b/mod.rs\n\
+         src/a/mod.rs src/b/deep/x.rs src/b/mod.rs src/top.rs\n\
+         visible.txt\n.hidden.txt\n*.brak\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn read_builtin() {
+    let out = zlom("read x <<< \"hello\"; echo \"hs:$x\"");
+    assert_eq!(stdout(&out), "hs:hello\n");
+    // W potoku read działa w podpowłoce jak w bashu: x nie zostaje.
+    let out = zlom("echo hi | read x; echo \"pipe:[$x]\"");
+    assert_eq!(stdout(&out), "pipe:[]\n");
+    let out = zlom("printf 'a b c\\n' | { read p q; echo \"group:$p/$q\"; }");
+    assert_eq!(stdout(&out), "group:a/b c\n");
+
+    let dir = temp_dir("read");
+    let file = dir.join("dane.txt");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let f = file.display();
+    let out = zlom(&format!(
+        "while read line; do echo \"L:$line\"; done < {f}; \
+         read -p 'Prompt: ' v < {f}; echo \"v=$v\""
+    ));
+    assert_eq!(stdout(&out), "L:one\nL:two\nv=one\n");
+    assert!(stderr(&out).contains("Prompt: "));
+    std::fs::remove_dir_all(&dir).ok();
+
+    // IFS, -a, -r, REPLY.
+    let out = zlom_stdin("IFS=: read x y z; echo \"$x|$y|$z\"", "a::c\n");
+    assert_eq!(stdout(&out), "a||c\n");
+    let out = zlom_stdin("read -a arr; echo \"${arr[@]} ${#arr[@]}\"", "a b c\n");
+    assert_eq!(stdout(&out), "a b c 3\n");
+    let out = zlom_stdin("read -r x; echo \"$x\"", "a\\b\n");
+    assert_eq!(stdout(&out), "a\\b\n");
+    let out = zlom_stdin("read; echo \"[$REPLY]\"", "  hi  \n");
+    assert_eq!(stdout(&out), "[  hi  ]\n");
+}
+
+#[test]
+fn kill_builtin() {
+    let out = zlom("sleep 5 & kill -TERM %1; wait; echo \"rc=$?\"");
+    assert!(stdout(&out).contains("rc=143"), "wynik: {}", stdout(&out));
+    let out = zlom("sleep 5 & pid=$!; kill -9 $pid; wait; echo \"rc=$?\"");
+    assert!(stdout(&out).contains("rc=137"), "wynik: {}", stdout(&out));
+    let out = zlom("kill -l");
+    assert!(stdout(&out).contains("SIGTERM"));
+    assert!(stdout(&out).contains("SIGKILL"));
+    assert_eq!(stdout(&zlom("kill -l 9")), "KILL\n");
+    assert_eq!(stdout(&zlom("kill -l TERM")), "15\n");
+    assert_eq!(zlom("kill -0 $$").status.code(), Some(0));
+    assert_eq!(zlom("kill -s TERM 999999").status.code(), Some(1));
+}
+
+#[test]
+fn alias_same_line() {
+    // Świadome odstępstwo od basha: alias działa po ; w tej samej linii.
+    let out = zlom("alias ll='echo lista'; ll");
+    assert_eq!(stdout(&out), "lista\n");
+    let out = zlom("alias a='echo x'; alias b='a y'; b");
+    assert_eq!(stdout(&out), "x y\n");
+}
+
+#[test]
+fn heredoc_and_group_redirects() {
+    let out = zlom("x=swiat; cat <<EOF\nwitaj $x\nEOF\ncat <<'EOF'\nliteral $x\nEOF");
+    assert_eq!(stdout(&out), "witaj swiat\nliteral $x\n");
+    let out = zlom("{ echo jeden; echo dwa; } | tr a-z A-Z; (cd /; pwd); pwd");
+    let text = stdout(&out);
+    assert!(text.starts_with("JEDEN\nDWA\n/\n"), "wynik: {text}");
+    let out = zlom("echo err >&2; echo out 2>/dev/null");
+    assert_eq!(stdout(&out), "out\n");
+    assert_eq!(stderr(&out), "err\n");
+}
+
+#[test]
+fn cond_bracket_and_brace_and_params() {
+    let out = zlom(
+        "[[ abc == a* ]] && echo glob; [[ abc =~ ^a(b+)c$ ]] && echo \"regex:${BASH_REMATCH[0]}\"; \
+         [[ 3 -gt 2 && -n x ]] && echo cond; [[ ! -e /nie-ma-takiego ]] && echo not-exists",
+    );
+    assert_eq!(stdout(&out), "glob\nregex:abc\ncond\nnot-exists\n");
+    let out = zlom("echo {a,b}{1,2} {1..3}; x=hello.txt; echo ${x#*.} ${x%.*} ${x:1:3} ${BRAK:-domyslna}");
+    assert_eq!(stdout(&out), "a1 a2 b1 b2 1 2 3\ntxt hello ell domyslna\n");
+}
+
+#[test]
+fn printf_and_test_combinators() {
+    let out = zlom("printf '%s-%03d-%.1f\\n' x 7 3.14159; printf '%s\\n' a b");
+    assert_eq!(stdout(&out), "x-007-3.1\na\nb\n");
+    assert_eq!(
+        zlom("test 1 -eq 1 -a 2 -gt 1").status.code(),
+        Some(0)
+    );
+    assert_eq!(zlom("[ ! -e /nie-ma-takiego ]").status.code(), Some(0));
+    assert_eq!(zlom("test -d / -o -f /").status.code(), Some(0));
+}
+
+#[test]
+fn set_options() {
+    let out = zlom("set -e; false; echo nie");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let out = zlom("set -e; false || true; echo po; if false; then echo x; fi; echo koniec");
+    assert_eq!(stdout(&out), "po\nkoniec\n");
+    let out = zlom("set -u; echo $BRAK_ZMIENNEJ_XYZ; echo nie");
+    assert_eq!(out.status.code(), Some(1));
+    let out = zlom("set -o pipefail; false | true; echo \"rc=$?\"");
+    assert_eq!(stdout(&out), "rc=1\n");
+    let out = zlom("false | true; echo \"rc=$?\"; ! false; echo \"neg=$?\"");
+    assert_eq!(stdout(&out), "rc=0\nneg=0\n");
+}
+
+#[test]
+fn source_with_args_and_return() {
+    let dir = temp_dir("source");
+    let file = dir.join("lib.zlom");
+    std::fs::write(
+        &file,
+        "echo \"lib:$1\"; f_lib() { echo z-lib; }; return 5; echo nie\n",
+    )
+    .unwrap();
+    let out = zlom(&format!(
+        "source {} arg1; echo \"rc=$?\"; f_lib",
+        file.display()
+    ));
+    assert_eq!(stdout(&out), "lib:arg1\nrc=5\nz-lib\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn background_compound_and_select() {
+    let out = zlom("{ sleep 0.2; echo bg-done; } & echo fg; wait; echo after");
+    let text = stdout(&out);
+    assert!(text.contains("fg\n"), "wynik: {text}");
+    assert!(text.contains("bg-done\n"), "wynik: {text}");
+    assert!(text.ends_with("after\n"), "wynik: {text}");
+
+    let out = zlom_stdin(
+        "select opt in jeden dwa; do echo \"wybrano:$opt\"; break; done",
+        "2\n",
+    );
+    assert_eq!(stdout(&out), "wybrano:dwa\n");
+}
+
+#[test]
+fn declare_readonly_eval() {
+    let out = zlom("declare -a arr=(x y); declare -p arr; readonly R=1; echo $R");
+    assert_eq!(stdout(&out), "declare -a arr=([0]='x' [1]='y')\n1\n");
+    let out = zlom("readonly R=1; R=2; echo \"rc=$? R=$R\"");
+    assert_eq!(stdout(&out), "rc=1 R=1\n");
+    let out = zlom("eval 'echo eval-ok'; command echo via-command; builtin echo via-builtin");
+    assert_eq!(stdout(&out), "eval-ok\nvia-command\nvia-builtin\n");
+}
+
+#[test]
+fn combined_language_script() {
+    // Funkcja + for + if + case + tablica + $(...) + $(( )) w jednym skrypcie.
+    let script = "\
+suma() {
+  local total=0
+  for n in \"$@\"; do
+    total=$((total + n))
+  done
+  echo $total
+}
+liczby=(1 2 3 4)
+wynik=$(suma \"${liczby[@]}\")
+echo \"suma=$wynik\"
+for n in \"${liczby[@]}\"; do
+  if ((n % 2 == 0)); then
+    rodzaj=parzysta
+  else
+    rodzaj=nieparzysta
+  fi
+  case $n in
+    1) opis=jeden;;
+    2|3) opis=srodek;;
+    *) opis=koniec;;
+  esac
+  echo \"$n:$rodzaj:$opis:$((n * n))\"
+done
+";
+    let dir = temp_dir("combined");
+    let file = dir.join("combined.zlom");
+    std::fs::write(&file, script).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout(&out),
+        "suma=10\n\
+         1:nieparzysta:jeden:1\n\
+         2:parzysta:srodek:4\n\
+         3:nieparzysta:srodek:9\n\
+         4:parzysta:koniec:16\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn procsub_mapfile_printf_v() {
+    let out = zlom("diff <(echo a) <(echo a) && echo same; cat <(echo from-procsub)");
+    assert_eq!(stdout(&out), "same\nfrom-procsub\n");
+    let out = zlom(
+        "printf -v v '%s-%d' x 3; echo $v; \
+         printf 'a\\nb\\n' | { mapfile -t arr; echo \"${arr[@]} ${#arr[@]}\"; }",
+    );
+    assert_eq!(stdout(&out), "x-3\na b 2\n");
+    let dir = temp_dir("cmdsubfile");
+    let file = dir.join("dane.txt");
+    std::fs::write(&file, "tresc\n").unwrap();
+    let out = zlom(&format!("x=$(<{}); echo \"x=$x\"", file.display()));
+    assert_eq!(stdout(&out), "x=tresc\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------------------------------------------------------------------------
+// v0.2.0: job control, historia trwała, translate, strażnik, trap
+// ---------------------------------------------------------------------------
+
+fn zlom_env(command: &str, env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zlom"));
+    cmd.arg("-c").arg(command);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    cmd.output().expect("nie udało się uruchomić zlom")
+}
+
+fn repl_stdin(input: &str, home: &std::path::Path) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .env("HOME", home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("nie udało się uruchomić zlom");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn job_control_stop_bg_fg() {
+    // SIGSTOP na zadanie -> jobs pokazuje Stopped, bg wznawia, wait zbiera.
+    let out = zlom("sleep 2 & kill -STOP %1; sleep 0.2; jobs; bg; jobs; kill -TERM %1; wait; echo rc=$?");
+    let text = stdout(&out);
+    assert!(text.contains("Stopped"), "wynik: {text}");
+    assert!(text.contains("Running"), "wynik: {text}");
+    assert!(text.contains("rc=143"), "wynik: {text}");
+    // fg wznawia zatrzymane zadanie i czeka do końca.
+    let out = zlom("sleep 0.3 & kill -STOP %1; sleep 0.1; jobs; fg; echo fg-rc=$?");
+    let text = stdout(&out);
+    assert!(text.contains("Stopped"), "wynik: {text}");
+    assert!(text.contains("fg-rc=0"), "wynik: {text}");
+    // Zakończone zadanie: jobs pokazuje Done raz.
+    let out = zlom("sleep 0.1 & sleep 0.4; jobs; jobs; echo koniec");
+    let text = stdout(&out);
+    assert_eq!(text.matches("Done (0)").count(), 1, "wynik: {text}");
+}
+
+#[test]
+fn history_persisted_between_sessions() {
+    let home = temp_dir("hist-home");
+    let out = repl_stdin("echo jeden\necho dwa\n", &home);
+    assert_eq!(stdout(&out), "jeden\ndwa\n");
+    let history_file = home.join(".zlom_history");
+    let content = std::fs::read_to_string(&history_file).unwrap();
+    assert_eq!(content, "echo jeden\necho dwa\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&history_file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "mode={mode:o}");
+    }
+    // Druga sesja: historia wczytana, !! działa.
+    let out = repl_stdin("history\n", &home);
+    let text = stdout(&out);
+    assert!(text.contains("echo jeden"), "wynik: {text}");
+    assert!(text.contains("echo dwa"), "wynik: {text}");
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn translate_builtin() {
+    let dir = temp_dir("translate");
+    let py = dir.join("program.py");
+    std::fs::write(&py, "x = 40 + 2\nprint(x)\n").unwrap();
+    // Wykrywanie z rozszerzenia, domyślnie do Rusta.
+    let out = zlom(&format!("translate {}", py.display()));
+    let text = stdout(&out);
+    assert!(text.contains("fn main()"), "wynik: {text}");
+    assert!(text.contains("println!"), "wynik: {text}");
+    // Jawny język docelowy.
+    let rs = dir.join("program.rs");
+    std::fs::write(&rs, "fn main() {\n    let x = 40 + 2;\n    println!(\"{}\", x);\n}\n").unwrap();
+    let out = zlom(&format!("translate --to python {}", rs.display()));
+    assert!(stdout(&out).contains("print(x)"), "wynik: {}", stdout(&out));
+    // stdin z --from.
+    let out = zlom_stdin("translate --from python", "print(\"witaj\")\n");
+    assert!(stdout(&out).contains("println!"), "wynik: {}", stdout(&out));
+    // -o zapisuje do pliku.
+    let dest = dir.join("wynik.rs");
+    let out = zlom(&format!("translate -o {} {}", dest.display(), py.display()));
+    assert_eq!(out.status.code(), Some(0));
+    assert!(std::fs::read_to_string(&dest).unwrap().contains("fn main()"));
+    // Błąd tłumaczenia: jasny komunikat i status 1.
+    let bad = dir.join("zly.py");
+    std::fs::write(&bad, "class Foo:\n    pass\n").unwrap();
+    let out = zlom(&format!("translate {}", bad.display()));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("błąd tłumaczenia"), "stderr: {}", stderr(&out));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn translate_run_if_rustc_available() {
+    // rustc z PATH albo $RUSTC; bez niego test pomijamy z powodem.
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let available = Command::new(&rustc)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !available {
+        eprintln!("pomijam translate --run: brak rustc ({rustc})");
+        return;
+    }
+    let dir = temp_dir("translate-run");
+    let py = dir.join("program.py");
+    std::fs::write(&py, "x = 40 + 2\nprint(x)\n").unwrap();
+    let out = zlom_env(
+        &format!("translate --run {}; echo rc=$?", py.display()),
+        &[("RUSTC", &rustc)],
+    );
+    let text = stdout(&out);
+    assert!(text.contains("42"), "wynik: {text}");
+    assert!(text.contains("rc=0"), "wynik: {text}");
+    assert!(
+        stderr(&out).contains("z Twoimi uprawnieniami"),
+        "stderr: {}",
+        stderr(&out)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn guard_warns_and_strict_refuses() {
+    // Nieinteraktywnie: ostrzeżenie na stderr, komenda się wykonuje
+    // (dd count=0 na nieistniejące urządzenie niczego nie zapisuje).
+    let out = zlom("dd if=/dev/zero of=/dev/sdz bs=1 count=0; echo po-dd");
+    assert!(stderr(&out).contains("strażnik"), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("po-dd"));
+    // ZLOM_STRICT=1: odmowa, rm się nie wykonuje.
+    let out = zlom_env("rm -rf /; echo rc=$?", &[("ZLOM_STRICT", "1")]);
+    assert!(stderr(&out).contains("odmowa"), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("rc=1"), "wynik: {}", stdout(&out));
+    // Normalne rm -rf ./build nie budzi strażnika.
+    let dir = temp_dir("guard-rm");
+    std::fs::create_dir_all(dir.join("build")).unwrap();
+    let out = zlom(&format!("cd {}; rm -rf ./build; echo rc=$?", dir.display()));
+    assert!(!stderr(&out).contains("strażnik"), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("rc=0"));
+    assert!(!dir.join("build").exists());
+    // ZLOM_UNSAFE=1 wyłącza ostrzeżenia.
+    let out = zlom_env(
+        "dd if=/dev/zero of=/dev/sdz bs=1 count=0; echo ok",
+        &[("ZLOM_UNSAFE", "1")],
+    );
+    assert!(!stderr(&out).contains("strażnik"), "stderr: {}", stderr(&out));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn trap_exit_and_int_listing() {
+    let out = zlom("trap 'echo sprzatam' EXIT; echo praca");
+    assert_eq!(stdout(&out), "praca\nsprzatam\n");
+    let out = zlom("trap 'echo int' INT; trap; trap - INT; trap; echo ok");
+    let text = stdout(&out);
+    assert!(text.contains("trap -- 'echo int' INT"), "wynik: {text}");
+    assert!(text.ends_with("ok\n"), "wynik: {text}");
+}
+
+#[test]
+fn version_is_0_2_0() {
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "zlom 0.2.0\n");
+}

@@ -1,9 +1,9 @@
 [package]
 name = "zlom-shell"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
-description = "ZLOM — powłoka w stylu bash/sh, w całości napisana w Rust, bez zależności"
+description = "ZLOM — powłoka w stylu bash/sh, w całości napisana w Rust (własne FFI, zero zależności zewnętrznych)"
 license = "MIT"
 
 [[bin]]
@@ -11,3 +11,6 @@ name = "zlom"
 path = "src/main.rs"
 
 [dependencies]
+# Własny crate z tego repozytorium (builtin `translate`).
+# Budowanie zlom wymaga katalogu Translations/ w repo.
+translations = { path = "../../Translations" }

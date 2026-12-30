@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.2.0 — 2026-12-30
+
+Full shell language, job control, line editor, persistent history,
+Translations integration and a security layer. Zero external
+dependencies (own FFI instead of the libc crate; the only exception
+is this repo's own `translations` crate — building zlom requires
+the `Translations/` directory).
+
+- Language: functions (local/return/recursion), for/while/until/
+  select, if/case, $(...), <(...), $((...)), ((...)), arrays,
+  positional parameters, heredoc, [[ ... ]], printf, read,
+  set -e/-u/-x/pipefail, multi-line constructs with PS2, glob in
+  every path component plus **, same-line alias after `;`,
+  built-in kill (kill(2), no /bin/kill).
+- Job control: the interactive shell ignores SIGINT/SIGTSTP/
+  SIGTTIN/SIGTTOU, children get default dispositions and their own
+  process groups (setpgid), the terminal goes to the foreground
+  job (tcsetpgrp), Ctrl-Z stops a job, jobs shows
+  Running/Stopped/Done, bg/fg with SIGCONT, notifications
+  before the prompt.
+- REPL line editor (own, raw mode via termios FFI, no rustyline):
+  arrows, history, Ctrl-A/E/K/U/W/L, Home/End/Delete, Tab
+  completion (commands/PATH/paths/$variables, second Tab lists),
+  Ctrl-C cancels the line, Ctrl-D exits. Pipe behaviour unchanged.
+- Persistent history ~/.zlom_history: loaded at startup, appended
+  per command, 0600, ZLOM_HISTSIZE cap (1000).
+- New `Translations/` directory: bidirectional code translators
+  between Rust, Python, Kotlin, JavaScript (Node.js), C, C++ and
+  Ruby (IR, `translate(source, from, to)` API, `translate` CLI)
+  plus the shell `translate` builtin, including
+  `translate --run file.py`: translate to Rust, compile with rustc
+  in a private 0700 temp dir, run with arguments and exit code.
+- Security: destructive-command guard (rm -rf /, ~, /*, mkfs*,
+  dd of=/dev/..., fork bomb, chmod -R 777 /, > /dev/sdX) — asks
+  interactively, warns in scripts, ZLOM_STRICT=1 refuses,
+  ZLOM_UNSAFE=1/--unsafe disables; ~/.zlomrc only if owned by you
+  and not group/world-writable; warning on `.`/empty PATH entry
+  and lookup never silently from the current directory; temp
+  files O_EXCL 0600. The guard is a seatbelt, not a sandbox.
+- trap EXIT/INT.
+- 45 unit and 43 integration tests (zlom) plus Translations tests.
+  GitLab CI still disabled (no compute minutes).
+
+Known limits: no associative arrays, coprocesses or extglob;
+BASH_REMATCH whole match only; trap EXIT/INT only; read -s
+without disabling echo, read -t without timeout; aliases do not
+expand after &&/||/|; Ctrl-Z does not stop a foreground compound
+construct/builtin.
+
 ## 0.1.0 — 2026-12-30
 
 First working ZLOM: a bash/sh-like shell written entirely in Rust,

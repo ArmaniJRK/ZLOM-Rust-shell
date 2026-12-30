@@ -1,24 +1,147 @@
-//! Stan powłoki: zmienne, aliasy, historia, zadania w tle.
+//! Stan powłoki: zmienne (skalarne i tablice), funkcje, aliasy, historia,
+//! zadania w tle, parametry pozycyjne, ramki wywołań (local), przepływ
+//! sterowania (break/continue/return) i migawki stanu dla podpowłok.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::process::Child;
+use std::rc::Rc;
+
+use crate::parser::CommandNode;
+use crate::sys::{self, WaitEvent};
+
+/// Stan zadania (job control): działa, zatrzymane (Ctrl-Z / SIGSTOP),
+/// zakończone z kodem. Przejścia: Running -> Stopped -> Running (bg/fg),
+/// Running/Stopped -> Done.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JobState {
+    Running,
+    Stopped(i32),
+    Done(i32),
+}
+
+impl JobState {
+    pub fn label(&self) -> String {
+        match self {
+            JobState::Running => "Running".to_string(),
+            JobState::Stopped(sig) => format!("Stopped (sygnał {sig})"),
+            JobState::Done(code) => format!("Done ({code})"),
+        }
+    }
+}
 
 pub struct Job {
     pub id: usize,
+    /// Pid lidera grupy procesów zadania (dla potoku: pierwszy element).
     pub pid: u32,
-    pub child: Option<Child>,
+    /// Grupa procesów zadania; sygnały %id idą do całej grupy (-pgid),
+    /// gdy pgid różni się od grupy powłoki.
+    pub pgid: i32,
+    /// Wszystkie pidy potoku w kolejności; status zadania to status
+    /// ostatniego elementu.
+    pub pids: Vec<u32>,
+    /// Pidy, na które jeszcze nie odebrano zakończenia waitpid-em.
+    pub remaining: Vec<u32>,
     pub command: String,
+    pub state: JobState,
+    /// Czy powiadomienie o bieżącym stanie już pokazano (przed promptem).
+    pub notified: bool,
+    /// Status ostatniego elementu, gdy już znany.
+    pub last_status: Option<i32>,
+}
+
+impl Job {
+    /// Cel kill dla %id: cała grupa, jeśli zadanie ma własną.
+    pub fn signal_target(&self, shell_pgid: i32) -> i32 {
+        if self.pgid > 0 && self.pgid != shell_pgid {
+            -self.pgid
+        } else {
+            self.pid as i32
+        }
+    }
+}
+
+/// Tablica powłoki: rzadka mapa indeks -> wartość (`arr[5]=x` bez 0..4).
+pub type Array = BTreeMap<usize, String>;
+
+/// Zapisany stan zmiennej, do przywrócenia po `local`/przypisaniu tymczasowym.
+#[derive(Clone, Default)]
+pub struct SavedVar {
+    pub scalar: Option<String>,
+    pub array: Option<Array>,
+    pub exported: bool,
+    pub readonly: bool,
+}
+
+/// Ramka wywołania funkcji albo `source` z argumentami.
+/// Lokalne zmienne żyją w globalnych mapach (zakres dynamiczny jak w bashu),
+/// a ramka pamięta wartości sprzed deklaracji `local`, żeby je przywrócić.
+pub struct Frame {
+    pub positional: Vec<String>,
+    pub locals: BTreeMap<String, SavedVar>,
+    /// Czy ramka jest funkcją (wtedy działa `local` i `return`),
+    /// czy tylko `source` z argumentami (działa `return`, nie `local`).
+    pub is_function: bool,
+    pub name: String,
+}
+
+/// Przepływ sterowania ustawiany przez break/continue/return.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Flow {
+    None,
+    Break(usize),
+    Continue(usize),
+    Return(i32),
 }
 
 pub struct Shell {
     pub vars: BTreeMap<String, String>,
+    pub arrays: BTreeMap<String, Array>,
     pub exported: BTreeSet<String>,
+    pub readonly: BTreeSet<String>,
     pub aliases: BTreeMap<String, String>,
+    pub functions: BTreeMap<String, Rc<CommandNode>>,
     pub history: Vec<String>,
     pub jobs: Vec<Job>,
     pub last_status: i32,
     pub should_exit: Option<i32>,
     pub interactive: bool,
+    /// `$0` — nazwa skryptu / powłoki.
+    pub arg0: String,
+    /// Parametry pozycyjne poziomu skryptu (`$1`... poza funkcją).
+    pub positional: Vec<String>,
+    pub frames: Vec<Frame>,
+    pub flow: Flow,
+    /// Głębokość pętli (dla break/continue) i warunków (dla `set -e`).
+    pub loop_depth: usize,
+    pub condition_depth: usize,
+    /// Błąd ekspansji (np. dzielenie przez zero w $(( )), `${x:?}`).
+    /// Ekspansja nie zwraca Result, więc wykonawca sprawdza to pole.
+    pub expand_error: Option<String>,
+    /// Status ostatniego podstawienia komendy `$(...)` (dla `x=$(...)`).
+    pub last_cmdsub_status: Option<i32>,
+    pub last_bg_pid: Option<u32>,
+    pub dir_stack: Vec<String>,
+    pub xtrace: bool,
+    pub errexit: bool,
+    pub nounset: bool,
+    pub pipefail: bool,
+    /// Otwarte fd podstawień procesów <(...) / >(...), zamykane po komendzie.
+    pub procsub_fds: Vec<i32>,
+    /// Job control aktywne (interaktywny terminal): własne grupy
+    /// procesów dla zadań pierwszoplanowych i tcsetpgrp.
+    pub job_control: bool,
+    pub shell_pgid: i32,
+    /// ZLOM_UNSAFE=1 / --unsafe: wyłącz strażnika destrukcyjnych komend.
+    pub unsafe_mode: bool,
+    /// ZLOM_STRICT=1: strażnik odmawia też w trybie nieinteraktywnym.
+    pub strict_mode: bool,
+    pub trap_exit: Option<String>,
+    pub trap_int: Option<String>,
+    /// Strażnik rekurencji: treść trapa nie wywołuje kolejnego trapa.
+    pub in_trap: bool,
+    /// Bieżąca grupa procesów potoku pierwszoplanowego/tła (0 = brak).
+    pub pipeline_pgid: i32,
+    pub pipeline_depth: usize,
+    pub pipeline_background: bool,
     next_job_id: usize,
 }
 
@@ -26,13 +149,41 @@ impl Shell {
     pub fn new(interactive: bool) -> Self {
         let mut shell = Shell {
             vars: BTreeMap::new(),
+            arrays: BTreeMap::new(),
             exported: BTreeSet::new(),
+            readonly: BTreeSet::new(),
             aliases: BTreeMap::new(),
+            functions: BTreeMap::new(),
             history: Vec::new(),
             jobs: Vec::new(),
             last_status: 0,
             should_exit: None,
             interactive,
+            arg0: "zlom".to_string(),
+            positional: Vec::new(),
+            frames: Vec::new(),
+            flow: Flow::None,
+            loop_depth: 0,
+            condition_depth: 0,
+            expand_error: None,
+            last_cmdsub_status: None,
+            last_bg_pid: None,
+            dir_stack: Vec::new(),
+            xtrace: false,
+            errexit: false,
+            nounset: false,
+            pipefail: false,
+            procsub_fds: Vec::new(),
+            job_control: false,
+            shell_pgid: sys::getpgrp(),
+            unsafe_mode: false,
+            strict_mode: false,
+            trap_exit: None,
+            trap_int: None,
+            in_trap: false,
+            pipeline_pgid: 0,
+            pipeline_depth: 0,
+            pipeline_background: false,
             next_job_id: 1,
         };
         // Środowisko procesu staje się wyeksportowanymi zmiennymi powłoki.
@@ -43,26 +194,103 @@ impl Shell {
         if let Ok(cwd) = std::env::current_dir() {
             shell.set_var("PWD", &cwd.to_string_lossy(), true);
         }
+        shell.unsafe_mode = shell.get_var("ZLOM_UNSAFE") == Some("1");
+        shell.strict_mode = shell.get_var("ZLOM_STRICT") == Some("1");
         shell
     }
 
+    /// Wartość skalarna: dla tablicy jest to element [0], jak w bashu.
     pub fn get_var(&self, name: &str) -> Option<&str> {
+        if let Some(array) = self.arrays.get(name) {
+            return array.get(&0).map(|s| s.as_str());
+        }
         self.vars.get(name).map(|s| s.as_str())
     }
 
+    pub fn is_set(&self, name: &str) -> bool {
+        self.arrays.contains_key(name) || self.vars.contains_key(name)
+    }
+
+    /// Ustawia zmienną skalarną. Jeśli istnieje tablica o tej nazwie,
+    /// ustawia jej element [0] (reszta tablicy zostaje), jak w bashu.
     pub fn set_var(&mut self, name: &str, value: &str, export: bool) {
-        self.vars.insert(name.to_string(), value.to_string());
+        if let Some(array) = self.arrays.get_mut(name) {
+            array.insert(0, value.to_string());
+        } else {
+            self.vars.insert(name.to_string(), value.to_string());
+        }
         if export {
             self.exported.insert(name.to_string());
         }
     }
 
-    pub fn unset_var(&mut self, name: &str) {
+    pub fn set_array(&mut self, name: &str, values: Vec<String>) {
         self.vars.remove(name);
-        self.exported.remove(name);
+        let array: Array = values.into_iter().enumerate().collect();
+        self.arrays.insert(name.to_string(), array);
     }
 
-    /// Środowisko dla procesu potomnego: tylko wyeksportowane zmienne.
+    pub fn set_array_elem(&mut self, name: &str, index: usize, value: &str) {
+        // Skalar zamienia się w tablicę z elementem [0], jak w bashu.
+        if !self.arrays.contains_key(name) {
+            let mut array = Array::new();
+            if let Some(old) = self.vars.remove(name) {
+                array.insert(0, old);
+            }
+            self.arrays.insert(name.to_string(), array);
+        }
+        if let Some(array) = self.arrays.get_mut(name) {
+            array.insert(index, value.to_string());
+        }
+    }
+
+    pub fn unset_var(&mut self, name: &str) {
+        self.vars.remove(name);
+        self.arrays.remove(name);
+        self.exported.remove(name);
+        self.readonly.remove(name);
+    }
+
+    pub fn save_var(&self, name: &str) -> SavedVar {
+        SavedVar {
+            scalar: self.vars.get(name).cloned(),
+            array: self.arrays.get(name).cloned(),
+            exported: self.exported.contains(name),
+            readonly: self.readonly.contains(name),
+        }
+    }
+
+    pub fn restore_var(&mut self, name: &str, saved: SavedVar) {
+        match saved.scalar {
+            Some(value) => {
+                self.vars.insert(name.to_string(), value);
+            }
+            None => {
+                self.vars.remove(name);
+            }
+        }
+        match saved.array {
+            Some(array) => {
+                self.arrays.insert(name.to_string(), array);
+            }
+            None => {
+                self.arrays.remove(name);
+            }
+        }
+        if saved.exported {
+            self.exported.insert(name.to_string());
+        } else {
+            self.exported.remove(name);
+        }
+        if saved.readonly {
+            self.readonly.insert(name.to_string());
+        } else {
+            self.readonly.remove(name);
+        }
+    }
+
+    /// Środowisko dla procesu potomnego: tylko wyeksportowane zmienne skalarne
+    /// (tablic nie da się wyeksportować, jak w bashu).
     pub fn child_env(&self) -> Vec<(String, String)> {
         self.exported
             .iter()
@@ -70,37 +298,230 @@ impl Shell {
             .collect()
     }
 
-    pub fn add_job(&mut self, pid: u32, child: Child, command: String) -> usize {
+    /// Bieżące parametry pozycyjne: ramki funkcji/source albo skryptu.
+    pub fn positional(&self) -> &[String] {
+        match self.frames.last() {
+            Some(frame) => &frame.positional,
+            None => &self.positional,
+        }
+    }
+
+    pub fn positional_mut(&mut self) -> &mut Vec<String> {
+        match self.frames.last_mut() {
+            Some(frame) => &mut frame.positional,
+            None => &mut self.positional,
+        }
+    }
+
+    pub fn in_function(&self) -> bool {
+        self.frames.iter().any(|f| f.is_function)
+    }
+
+    pub fn function_depth(&self) -> usize {
+        self.frames.iter().filter(|f| f.is_function).count()
+    }
+
+    pub fn add_job(&mut self, pids: Vec<u32>, pgid: i32, command: String) -> usize {
         let id = self.next_job_id;
         self.next_job_id += 1;
+        let pid = pids.first().copied().unwrap_or(0);
+        self.last_bg_pid = Some(pid);
         self.jobs.push(Job {
             id,
             pid,
-            child: Some(child),
+            pgid,
+            remaining: pids.clone(),
+            pids,
             command,
+            state: JobState::Running,
+            notified: true,
+            last_status: None,
         });
         id
     }
 
-    /// Usuwa zakończone zadania, zwraca opisy tych, które właśnie się skończyły.
-    pub fn reap_jobs(&mut self) -> Vec<String> {
-        let mut done = Vec::new();
-        self.jobs.retain_mut(|job| match job.child.as_mut() {
-            Some(child) => match child.try_wait() {
-                Ok(Some(status)) => {
-                    done.push(format!(
-                        "[{}] Done ({}) {}",
-                        job.id,
-                        status.code().unwrap_or(-1),
-                        job.command
-                    ));
-                    false
-                }
-                Ok(None) => true,
-                Err(_) => false,
-            },
-            None => false,
-        });
-        done
+    /// Zadanie zatrzymane na pierwszym planie (Ctrl-Z) wraca na listę.
+    pub fn add_stopped_job(
+        &mut self,
+        pids: Vec<u32>,
+        remaining: Vec<u32>,
+        pgid: i32,
+        command: String,
+        signal: i32,
+    ) -> usize {
+        let id = self.add_job(pids, pgid, command);
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.remaining = remaining;
+            job.state = JobState::Stopped(signal);
+            job.notified = true;
+        }
+        id
     }
+
+    /// Odświeża stany zadań przez waitpid(WNOHANG|WUNTRACED|WCONTINUED).
+    /// Zwraca powiadomienia o nowych stanach Stopped/Done (każde raz);
+    /// zadania Done usuwa po powiadomieniu.
+    pub fn poll_jobs(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for job in self.jobs.iter_mut() {
+            if matches!(job.state, JobState::Done(_)) {
+                continue;
+            }
+            let mut still: Vec<u32> = Vec::new();
+            for pid in job.remaining.drain(..) {
+                match sys::waitpid_event(
+                    pid,
+                    sys::WNOHANG | sys::WUNTRACED | sys::WCONTINUED,
+                ) {
+                    Some(WaitEvent::Exited(code)) => {
+                        if job.pids.last() == Some(&pid) {
+                            job.last_status = Some(code);
+                        } else if job.last_status.is_none() {
+                            job.last_status = Some(code);
+                        }
+                    }
+                    Some(WaitEvent::Stopped(sig)) => {
+                        if job.state != JobState::Stopped(sig) {
+                            job.state = JobState::Stopped(sig);
+                            job.notified = false;
+                        }
+                        still.push(pid);
+                    }
+                    Some(WaitEvent::Continued) => {
+                        if matches!(job.state, JobState::Stopped(_)) {
+                            job.state = JobState::Running;
+                            job.notified = true;
+                        }
+                        still.push(pid);
+                    }
+                    None => {
+                        // Brak zdarzenia albo ECHILD (już odebrane):
+                        // sprawdź, czy proces jeszcze istnieje.
+                        if sys::kill(pid as i32, 0).is_err() {
+                            if job.last_status.is_none() {
+                                job.last_status = Some(127);
+                            }
+                        } else {
+                            still.push(pid);
+                        }
+                    }
+                }
+            }
+            job.remaining = still;
+            if job.remaining.is_empty() {
+                let code = job.last_status.unwrap_or(0);
+                job.state = JobState::Done(code);
+                job.notified = false;
+            }
+            if !job.notified {
+                match job.state {
+                    JobState::Done(code) => {
+                        notes.push(format!("[{}] Done ({}) {}", job.id, code, job.command));
+                        job.notified = true;
+                    }
+                    JobState::Stopped(sig) => {
+                        notes.push(format!(
+                            "[{}] Stopped (sygnał {}) {}",
+                            job.id, sig, job.command
+                        ));
+                        job.notified = true;
+                    }
+                    JobState::Running => {}
+                }
+            }
+        }
+        self.jobs.retain(|job| !matches!(job.state, JobState::Done(_)));
+        notes
+    }
+
+    /// Powiadomienia przed promptem (Done/Stopped); zachowana nazwa API.
+    pub fn reap_jobs(&mut self) -> Vec<String> {
+        self.poll_jobs()
+    }
+
+    /// Migawka stanu dla podpowłoki: `$(...)`, `(...)`, element potoku.
+    /// Zadania i historia nie wchodzą w migawkę (jak w bashu podpowłoka
+    /// nie cofa zadań rodzica).
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            vars: self.vars.clone(),
+            arrays: self.arrays.clone(),
+            exported: self.exported.clone(),
+            readonly: self.readonly.clone(),
+            aliases: self.aliases.clone(),
+            functions: self.functions.clone(),
+            positional: self.positional.clone(),
+            frames: self
+                .frames
+                .iter()
+                .map(|f| Frame {
+                    positional: f.positional.clone(),
+                    locals: f.locals.clone(),
+                    is_function: f.is_function,
+                    name: f.name.clone(),
+                })
+                .collect(),
+            flow: self.flow,
+            loop_depth: self.loop_depth,
+            condition_depth: self.condition_depth,
+            last_status: self.last_status,
+            cwd: std::env::current_dir().ok(),
+            dir_stack: self.dir_stack.clone(),
+            xtrace: self.xtrace,
+            errexit: self.errexit,
+            nounset: self.nounset,
+            pipefail: self.pipefail,
+            trap_exit: self.trap_exit.clone(),
+            trap_int: self.trap_int.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, snap: Snapshot) {
+        self.vars = snap.vars;
+        self.arrays = snap.arrays;
+        self.exported = snap.exported;
+        self.readonly = snap.readonly;
+        self.aliases = snap.aliases;
+        self.functions = snap.functions;
+        self.positional = snap.positional;
+        self.frames = snap.frames;
+        self.flow = snap.flow;
+        self.loop_depth = snap.loop_depth;
+        self.condition_depth = snap.condition_depth;
+        self.last_status = snap.last_status;
+        self.dir_stack = snap.dir_stack;
+        self.xtrace = snap.xtrace;
+        self.errexit = snap.errexit;
+        self.nounset = snap.nounset;
+        self.pipefail = snap.pipefail;
+        self.trap_exit = snap.trap_exit;
+        self.trap_int = snap.trap_int;
+        self.should_exit = None;
+        if let Some(cwd) = snap.cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+    }
+}
+
+pub struct Snapshot {
+    vars: BTreeMap<String, String>,
+    arrays: BTreeMap<String, Array>,
+    exported: BTreeSet<String>,
+    readonly: BTreeSet<String>,
+    aliases: BTreeMap<String, String>,
+    functions: BTreeMap<String, Rc<CommandNode>>,
+    positional: Vec<String>,
+    frames: Vec<Frame>,
+    flow: Flow,
+    loop_depth: usize,
+    condition_depth: usize,
+    last_status: i32,
+    cwd: Option<std::path::PathBuf>,
+    dir_stack: Vec<String>,
+    xtrace: bool,
+    errexit: bool,
+    nounset: bool,
+    pipefail: bool,
+    trap_exit: Option<String>,
+    trap_int: Option<String>,
 }

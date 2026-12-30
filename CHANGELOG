@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.2.0 — 2026-12-30
+
+Pełny język powłoki, job control, edytor linii, trwała historia,
+integracja Translations i warstwa bezpieczeństwa. Zero zależności
+zewnętrznych (własne FFI zamiast crate'a libc; jedyny wyjątek to
+własny crate `translations` z tego repo — budowanie zlom wymaga
+katalogu `Translations/`).
+
+- Język: funkcje (local/return/rekurencja), for/while/until/select,
+  if/case, $(...), <(...), $((...)), ((...)), tablice, parametry
+  pozycyjne, heredoc, [[ ... ]], printf, read, set -e/-u/-x/pipefail,
+  konstrukcje wielolinijkowe z PS2, glob we wszystkich składnikach
+  ścieżki i **, alias z tej samej linii po `;`, kill wbudowany
+  (kill(2), bez /bin/kill).
+- Job control: interaktywna powłoka ignoruje SIGINT/SIGTSTP/
+  SIGTTIN/SIGTTOU, dzieci dostają domyślne dyspozycje i własne grupy
+  procesów (setpgid), terminal przechodzi do zadania
+  pierwszoplanowego (tcsetpgrp), Ctrl-Z zatrzymuje zadanie,
+  jobs pokazuje Running/Stopped/Done, bg/fg z SIGCONT,
+  powiadomienia przed promptem.
+- Edytor linii REPL (własny, raw mode przez FFI termios, bez
+  rustyline): strzałki, historia, Ctrl-A/E/K/U/W/L, Home/End/Delete,
+  dopełnianie Tab (komendy/PATH/ścieżki/$zmienne, drugi Tab listuje),
+  Ctrl-C anuluje linię, Ctrl-D kończy. Na potoku zachowanie bez zmian.
+- Historia trwała ~/.zlom_history: wczytywana przy starcie,
+  dopisywana po każdej komendzie, 0600, limit ZLOM_HISTSIZE (1000).
+- Nowy katalog `Translations/`: dwukierunkowe tłumacze kodu między
+  Rustem, Pythonem, Kotlinem, JavaScriptem (Node.js), C, C++ i Ruby
+  (IR, API `translate(source, from, to)`, CLI `translate`) oraz
+  builtin `translate` w powłoce, w tym `translate --run plik.py`:
+  tłumaczenie do Rusta, kompilacja rustc-em w prywatnym katalogu
+  tymczasowym 0700, uruchomienie z argumentami i kodem wyjścia.
+- Bezpieczeństwo: strażnik destrukcyjnych komend (rm -rf /, ~, /*,
+  mkfs*, dd of=/dev/..., bomba forkowa, chmod -R 777 /,
+  > /dev/sdX) — interaktywnie pyta, w skrypcie ostrzega,
+  ZLOM_STRICT=1 odmawia, ZLOM_UNSAFE=1/--unsafe wyłącza;
+  ~/.zlomrc tylko własny i bez zapisu dla grupy/innych;
+  ostrzeżenie o `.`/pustym wpisie w PATH i wyszukiwanie nigdy
+  po cichu z bieżącego katalogu; pliki tymczasowe O_EXCL 0600.
+  Strażnik to pas bezpieczeństwa, nie piaskownica.
+- trap EXIT/INT.
+- 45 testów jednostkowych i 43 integracyjne (zlom) oraz testy
+  Translations. CI GitLaba nadal wyłączone (brak minut).
+
+Znane limity: brak tablic asocjacyjnych, koprocesów i extglob;
+BASH_REMATCH tylko całe dopasowanie; trap tylko EXIT/INT;
+read -s bez wyłączania echo, read -t bez timeoutu; alias nie
+rozwija się po &&/||/|; Ctrl-Z nie zatrzymuje konstrukcji
+złożonej/builtina na pierwszym planie.
+
 ## 0.1.0 — 2026-12-30
 
 Pierwszy działający ZLOM: powłoka w stylu bash/sh w całości w Rust,
