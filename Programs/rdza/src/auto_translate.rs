@@ -46,13 +46,72 @@ pub fn language_from_path(path: &Path) -> Option<Language> {
     }
 }
 
+/// Język z shebanga pliku (entrypoint bez rozszerzenia):
+/// python/ruby/node/kotlin/tcc, niezależnie od manifestu.
+pub fn language_from_shebang(content: &str) -> Option<Language> {
+    let first = content.lines().next()?;
+    let rest = first.strip_prefix("#!")?.trim();
+    let mut parts = rest.split_whitespace();
+    let program = parts.next()?;
+    let base = Path::new(program).file_name()?.to_str()?.to_ascii_lowercase();
+    let interp = if base == "env" {
+        parts.find(|part| !part.starts_with('-') && !part.contains('='))?
+            .to_ascii_lowercase()
+    } else {
+        base
+    };
+    let interp = Path::new(&interp)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&interp)
+        .to_string();
+    if interp.starts_with("python") {
+        Some(Language::Python)
+    } else if interp.starts_with("ruby") {
+        Some(Language::Ruby)
+    } else if matches!(interp.as_str(), "node" | "nodejs" | "deno" | "bun") {
+        Some(Language::JavaScript)
+    } else if interp.starts_with("kotlin") {
+        Some(Language::Kotlin)
+    } else if interp == "tcc" {
+        Some(Language::C)
+    } else {
+        None
+    }
+}
+
+/// Jak needs_translation, ale z plikiem na dysku: gdy manifest
+/// i rozszerzenie milczą, decyduje shebang entrypointa.
+pub fn needs_translation_for_file(
+    manifest_language: &str,
+    entrypoint: Option<&Path>,
+    file: &Path,
+) -> Option<Language> {
+    if let Some(lang) = needs_translation(manifest_language, entrypoint) {
+        return Some(lang);
+    }
+    if disabled() {
+        return None;
+    }
+    let content = fs::read_to_string(file).ok()?;
+    match language_from_shebang(&content) {
+        Some(Language::Rust) | None => None,
+        other => other,
+    }
+}
+
 /// Czy pakiet wymaga automatycznego tłumaczenia na Rust.
 pub fn needs_translation(manifest_language: &str, entrypoint: Option<&Path>) -> Option<Language> {
     if disabled() {
         return None;
     }
-    let lang = language_from_name(manifest_language)
-        .or_else(|| entrypoint.and_then(language_from_path))?;
+    // Obcy język z manifestu wygrywa; gdy manifest mówi rust
+    // (też wartość domyślna), a entrypoint ma obce rozszerzenie,
+    // to konflikt języka i tłumaczymy według rozszerzenia.
+    let lang = match language_from_name(manifest_language) {
+        Some(Language::Rust) | None => entrypoint.and_then(language_from_path)?,
+        Some(lang) => lang,
+    };
     if lang == Language::Rust {
         None
     } else {
@@ -80,7 +139,11 @@ pub fn translate_and_build(
         from.name(),
         short_name(from)
     );
-    let rust = translations::translate(&source, from, Language::Rust)
+    let source = source
+        .strip_prefix("#!")
+        .map(|rest| rest.splitn(2, '\n').nth(1).unwrap_or(""))
+        .unwrap_or(&source);
+    let rust = translations::translate(source, from, Language::Rust)
         .map_err(|e| format!("auto-translation {} -> rust failed: {e}", from.name()))?;
     let translated_dir = package_dir.join("translated");
     fs::create_dir_all(&translated_dir).map_err(|e| e.to_string())?;
@@ -206,9 +269,37 @@ mod tests {
         );
         assert_eq!(needs_translation("rust", None), None);
         assert_eq!(
+            needs_translation("rust", Some(Path::new("main.py"))),
+            Some(Language::Python)
+        );
+        assert_eq!(
             needs_translation("python", Some(Path::new("main.py"))),
             Some(Language::Python)
         );
+    }
+
+    #[test]
+    fn shebang_detection_all_languages() {
+        assert_eq!(language_from_shebang("#!/usr/bin/env python3\n"), Some(Language::Python));
+        assert_eq!(language_from_shebang("#!/usr/bin/env ruby\n"), Some(Language::Ruby));
+        assert_eq!(language_from_shebang("#!/usr/bin/env node\n"), Some(Language::JavaScript));
+        assert_eq!(language_from_shebang("#!/usr/bin/env kotlin\n"), Some(Language::Kotlin));
+        assert_eq!(language_from_shebang("#!/usr/bin/tcc -run\n"), Some(Language::C));
+        assert_eq!(language_from_shebang("print(1)\n"), None);
+        // Rozszerzenia wszystkich sześciu języków.
+        for (file, lang) in [
+            ("main.py", Language::Python),
+            ("main.kt", Language::Kotlin),
+            ("main.kts", Language::Kotlin),
+            ("main.js", Language::JavaScript),
+            ("main.mjs", Language::JavaScript),
+            ("main.c", Language::C),
+            ("main.cpp", Language::Cpp),
+            ("main.cc", Language::Cpp),
+            ("main.rb", Language::Ruby),
+        ] {
+            assert_eq!(language_from_path(Path::new(file)), Some(lang), "{file}");
+        }
     }
 
     #[test]

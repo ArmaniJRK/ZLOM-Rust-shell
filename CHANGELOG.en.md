@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Architecture (2026-12-30): Rust core everywhere, the Rust core
+  automatically translates Python/Kotlin/Node/C/C++/Ruby to Rust
+  on language conflict (ZLOM execution, RDZA install), Tor/HTTPS
+  transport. RDZA 0.6.0: tor=auto, socks5 config key, RDZA_TOR,
+  --tor/--no-tor, .onion always via Tor, tor_required fail-closed.
+  ZLOM 0.5.0: tor on|off|status builtin.
+
 - Programs/rdza 0.4.0: apt/pkg-style package handling (update/upgrade,
   purge, autoremove, depends/rdepends, policy, hold/pin, sbom,
   completions), archive installs .deb/.tar.*/.zip/.7z/.rar/.rpm/.apk/

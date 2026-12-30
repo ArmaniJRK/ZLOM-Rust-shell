@@ -10,7 +10,7 @@ offline anywhere cargo runs (Linux, Termux).
 
 ## Programs/rdza — RDZA package manager
 
-`Programs/rdza/` holds RDZA 0.4.0, a package manager written
+`Programs/rdza/` holds RDZA 0.6.0, a package manager written
 entirely in Rust (binary `rdza`). It uses Translations
 automatically: an application package in Python, Kotlin, Node.js,
 C, C++ or Ruby is translated to Rust on install, compiled with
@@ -22,6 +22,49 @@ builtin in ZLOM finds the bundled
 Build: `cd Programs/rdza && cargo build --release` (first build
 downloads dependencies, needs network).
 
+RDZA 0.5.0 adds (module `Programs/rdza/src/polish.rs`): installed-set
+snapshots (`snapshot create|list|restore|delete`), `why`, `size`,
+offline `bundle export|import` with a SHA-256 manifest, an Ed25519
+keyring (`key add <file.pub>`, full/marginal trust), `audit
+--network|--licenses`, `graph [--dot]`, `gc`, declarative `apply
+<profile.rdza>`, `verify`, and a transaction log
+`~/.rdza/audit.log` (0600) behind `rdza history`. Details:
+`Programs/rdza/README.en.md`.
+
+
+
+## Architecture: Rust core, auto-translation, Tor/HTTPS transport
+
+The principle (Armani, 2026-12-30): **every program has a Rust
+core, and the Rust core automatically translates all other
+languages to Rust**. Everything else is an add-on.
+
+- Rust core everywhere: the `Programs/zlom` shell (pure Rust, own
+  FFI, zero dependencies beyond this repo's Translations crate),
+  the `Programs/rdza` package manager (Rust) and `Translations/`
+  (Rust, zero dependencies, works offline — no network needed).
+- Auto-translation to Rust on language conflict: Translations
+  converts Python, Kotlin, Node.js/JavaScript, C, C++ and Ruby
+  to Rust automatically — in ZLOM when executing a file
+  (`./script.py`, `source file.rb`, foreign shebang; a shebang
+  interpreter present in PATH runs natively), and in RDZA when
+  installing an application package (manifest language, entrypoint
+  extension or its shebang). Disable with
+  `ZLOM_NO_AUTOTRANSLATE=1` / `RDZA_NO_AUTOTRANSLATE=1`.
+  Coverage: all six languages in both programs (extensions
+  .py .kt/.kts .js/.mjs .c .cpp/.cc/.cxx .rb, shebangs
+  python/ruby/node/kotlin/tcc).
+- Tor/HTTPS transport: RDZA downloads indexes and archives over
+  HTTPS (rustls), optionally through Tor (SOCKS5, DNS through Tor
+  too): `rdza transport-tor on|off|auto|status|test`, globally
+  `rdza --tor|--no-tor|--tor=auto <command>`, config
+  `transport { tor = auto socks5 = "127.0.0.1:9050" }`,
+  `RDZA_TOR=1|0|auto`. .onion addresses always go through Tor
+  (http allowed only for .onion), and `tor_required = true`
+  closes the fallback: no Tor means an error, never clearnet.
+  In ZLOM the `tor on|off|status [host:port]` builtin exports
+  `ALL_PROXY=socks5h://127.0.0.1:9050` and `RDZA_TOR=1` to child
+  commands (curl/wget/rdza); plain HTTPS works as before.
 
 The code lives in the `Programs/zlom/` directory.
 

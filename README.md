@@ -8,11 +8,45 @@ Zero zależności zewnętrznych — jedyny wyjątek to własny crate
 własne FFI do libc (`Programs/zlom/src/sys.rs`), bez crate'a `libc` —
 buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 
+
+## Architektura: rdzeń Rust, auto-tłumaczenie, transport Tor/HTTPS
+
+Zasada (Armani, 2026-12-30): **wszystkie programy mają rdzeń
+w Rust, a rdzeń Rust automatycznie tłumaczy wszystkie inne języki
+na Rust**. Reszta jest dodatkiem.
+
+- Rdzeń Rust wszędzie: powłoka `Programs/zlom` (czysty Rust, własne
+  FFI, zero zależności poza własnym crate'em Translations),
+  menedżer pakietów `Programs/rdza` (Rust) i `Translations/`
+  (Rust, zero zależności, działa offline — nie potrzebuje sieci).
+- Auto-tłumaczenie na Rust przy konflikcie języka: Translations
+  konwertuje Python, Kotlin, Node.js/JavaScript, C, C++ i Ruby
+  na Rust automatycznie — w ZLOM-ie przy uruchamianiu pliku
+  (`./skrypt.py`, `source plik.rb`, obcy shebang; interpreter
+  z shebanga obecny w PATH działa natywnie), a w RDZA przy
+  instalacji pakietu aplikacji (język z manifestu, rozszerzenie
+  entrypointa albo jego shebang). Wyłączenie:
+  `ZLOM_NO_AUTOTRANSLATE=1` / `RDZA_NO_AUTOTRANSLATE=1`.
+  Pokrycie: wszystkie sześć języków w obu programach
+  (rozszerzenia .py .kt/.kts .js/.mjs .c .cpp/.cc/.cxx .rb,
+  shebangi python/ruby/node/kotlin/tcc).
+- Transport Tor/HTTPS: RDZA pobiera indeksy i archiwa po HTTPS
+  (rustls), opcjonalnie przez Tora (SOCKS5, DNS też przez Tora):
+  `rdza transport-tor on|off|auto|status|test`, globalnie
+  `rdza --tor|--no-tor|--tor=auto <komenda>`, config
+  `transport { tor = auto socks5 = "127.0.0.1:9050" }`,
+  `RDZA_TOR=1|0|auto`. Adresy .onion zawsze idą przez Tora
+  (http dozwolone tylko dla .onion), a `tor_required = true`
+  zamyka fallback: bez Tora błąd, nigdy clearnet. W ZLOM-ie
+  builtin `tor on|off|status [host:port]` eksportuje
+  `ALL_PROXY=socks5h://127.0.0.1:9050` i `RDZA_TOR=1` komendom
+  potomnym (curl/wget/rdza); HTTPS bez Tora działa jak dotąd.
+
 Kod mieszka w katalogu `Programs/zlom/`.
 
 ## Programs/rdza — menedżer pakietów RDZA
 
-W `Programs/rdza/` mieszka RDZA 0.4.0, menedżer pakietów
+W `Programs/rdza/` mieszka RDZA 0.6.0, menedżer pakietów
 w całości w Rust (binarka `rdza`). Korzysta automatycznie
 z Translations: pakiet aplikacji w Pythonie, Kotlinie, Node.js,
 C, C++ albo Ruby przy instalacji jest sam tłumaczony na Rust,
@@ -23,6 +57,14 @@ dowolny plik. Builtin `rdza` w ZLOM-ie znajduje bundlowaną
 binarkę `Programs/rdza/target/release/rdza`, jak nie ma jej
 w PATH. Budowanie: `cd Programs/rdza && cargo build --release`
 (pierwsze budowanie pobiera zależności, wymaga sieci).
+
+RDZA 0.5.0 dokłada (moduł `Programs/rdza/src/polish.rs`): snapshoty
+zestawu pakietów (`snapshot create|list|restore|delete`), `why`,
+`size`, offline `bundle export|import` z manifestem SHA-256, keyring
+Ed25519 (`key add <plik.pub>`, trust full/marginal), `audit
+--network|--licenses`, `graph [--dot]`, `gc`, deklaratywny `apply
+<profil.rdza>`, `verify` i dziennik transakcji `~/.rdza/audit.log`
+(0600) pod `rdza history`. Szczegóły: `Programs/rdza/README.md`.
 
 ## Budowanie i uruchamianie
 

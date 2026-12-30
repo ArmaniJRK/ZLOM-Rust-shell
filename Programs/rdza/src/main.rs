@@ -5,6 +5,7 @@ mod crypto;
 mod format;
 mod i18n;
 mod odrdza;
+mod polish;
 mod translation_ir;
 mod translations;
 mod tui;
@@ -53,6 +54,7 @@ struct Package {
     language: String,
     rust_version: Option<String>,
     target: Option<String>,
+    license: String,
 }
 #[derive(Debug, Clone)]
 struct Application {
@@ -172,7 +174,7 @@ fn legacy_toml_hint(new_path: &Path, old_name: &str, example: &str) -> Option<St
     }
 }
 
-const CONFIG_EXAMPLE: &str = "registries {\n    default = \"https://example.test/index.json\"\n}\ntransport {\n    tor = false\n    proxy = \"socks5h://127.0.0.1:9050\"\n}";
+const CONFIG_EXAMPLE: &str = "registries {\n    default = \"https://example.test/index.json\"\n}\ntransport {\n    tor = auto\n    socks5 = \"127.0.0.1:9050\"\n    tor_required = false\n}";
 const MANIFEST_EXAMPLE: &str =
     "package {\n    name = \"my-package\"\n    version = \"0.1.0\"\n}";
 
@@ -236,42 +238,263 @@ fn registry_url() -> String {
         })
 }
 
-fn valid_tor_proxy(proxy: &str) -> bool {
-    proxy.starts_with("socks5h://") && proxy.len() > "socks5h://".len()
+/// Transport sieciowy RDZA: HTTPS (rustls) bezpośrednio albo przez
+/// Tora (SOCKS5, DNS też przez Tora — socks5h). Tryby:
+/// `tor = false` tylko HTTPS, `tor = true` zawsze Tor,
+/// `tor = auto` Tor, gdy SOCKS odpowiada, inaczej HTTPS
+/// (adresy .onion zawsze wymagają Tora). `tor_required = true`
+/// zamyka drogę awaryjną: bez działającego Tora pobieranie
+/// kończy się błędem, nigdy clearnetem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TorMode {
+    Off,
+    On,
+    Auto,
 }
 
-fn transport_tor_settings() -> Result<(bool, String), String> {
-    let config = load_config()?;
-    let section = config.block("transport");
-    let enabled = section
-        .and_then(|block| block.get_bool("tor"))
-        .unwrap_or(false);
-    let proxy = env::var("RDZA_TOR_PROXY")
-        .ok()
-        .or_else(|| {
-            section
-                .and_then(|block| block.get_str("proxy"))
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| "socks5h://127.0.0.1:9050".into());
-    Ok((enabled, proxy))
-}
-
-fn set_tor_transport(enabled: bool, proxy: Option<&str>) -> Result<(), String> {
-    if let Some(proxy) = proxy {
-        if !valid_tor_proxy(proxy) {
-            return Err("Tor proxy must use socks5h:// so DNS lookups also go through Tor".into());
+impl TorMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            TorMode::Off => "off",
+            TorMode::On => "on",
+            TorMode::Auto => "auto",
         }
     }
+}
+
+fn parse_tor_mode(raw: &str) -> Result<TorMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(TorMode::On),
+        "0" | "false" | "off" | "no" => Ok(TorMode::Off),
+        "auto" => Ok(TorMode::Auto),
+        other => Err(format!(
+            "invalid Tor mode '{other}' (available: true, false, auto)"
+        )),
+    }
+}
+
+fn tor_mode_from_value(value: &format::Value) -> Result<TorMode, String> {
+    match value {
+        format::Value::Bool(true) => Ok(TorMode::On),
+        format::Value::Bool(false) => Ok(TorMode::Off),
+        format::Value::String(s) | format::Value::Ident(s) => parse_tor_mode(s),
+        _ => Err("transport.tor must be true, false or auto".into()),
+    }
+}
+
+fn parse_bool_env(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        other => Err(format!("invalid boolean value '{other}'")),
+    }
+}
+
+/// Normalizuje adres SOCKS Tora do socks5h://HOST:PORT.
+/// Przyjmuje gołe HOST:PORT (klucz `socks5` w configu),
+/// socks5:// (podnoszone do socks5h, żeby DNS szedł przez Tora)
+/// i socks5h://. Inne schematy odrzuca.
+fn normalize_tor_proxy(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let host_port = if let Some(rest) = raw.strip_prefix("socks5h://") {
+        rest
+    } else if let Some(rest) = raw.strip_prefix("socks5://") {
+        rest
+    } else if raw.contains("://") {
+        return Err(format!(
+            "Tor proxy must be socks5h://HOST:PORT or bare HOST:PORT, got '{raw}'"
+        ));
+    } else {
+        raw
+    };
+    let host_port = host_port.trim_end_matches('/');
+    let (host, port) = host_port
+        .rsplit_once(':')
+        .ok_or_else(|| format!("Tor proxy '{raw}' must include a port, e.g. 127.0.0.1:9050"))?;
+    if host.is_empty() || port.parse::<u16>().is_err() {
+        return Err(format!(
+            "Tor proxy '{raw}' must be HOST:PORT, e.g. 127.0.0.1:9050"
+        ));
+    }
+    Ok(format!("socks5h://{host_port}"))
+}
+
+fn valid_tor_proxy(proxy: &str) -> bool {
+    normalize_tor_proxy(proxy).is_ok()
+}
+
+fn tor_proxy_host_port(proxy: &str) -> Option<(String, u16)> {
+    let rest = proxy.strip_prefix("socks5h://")?;
+    let (host, port) = rest.rsplit_once(':')?;
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+/// Czy SOCKS Tora odpowiada (TCP connect z krótkim timeoutem).
+fn tor_reachable(proxy: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Some((host, port)) = tor_proxy_host_port(proxy) else {
+        return false;
+    };
+    let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    addrs.any(|addr| {
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(1500))
+            .is_ok()
+    })
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split("://").nth(1)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if let Some(end) = host_port.strip_prefix('[').and_then(|r| r.find(']')) {
+        &host_port[..end + 2]
+    } else {
+        host_port.split(':').next()?
+    };
+    Some(host.to_ascii_lowercase())
+}
+
+fn url_is_onion(url: &str) -> bool {
+    url_host(url).is_some_and(|host| host.ends_with(".onion"))
+}
+
+/// HTTPS wszędzie; http tylko dla .onion (szyfruje sam Tor).
+fn validate_download_url(url: &str) -> Result<(), String> {
+    if url.starts_with("https://") {
+        Ok(())
+    } else if url.starts_with("http://") && url_is_onion(url) {
+        Ok(())
+    } else {
+        Err(format!(
+            "refusing non-HTTPS download URL '{url}' (http is allowed only for .onion)"
+        ))
+    }
+}
+
+fn tor_not_running_error(proxy: &str) -> String {
+    format!(
+        "Tor is not reachable at {proxy}; start Tor first \
+         (Termux: pkg install tor, then run: tor; or Orbot) \
+         or disable Tor transport (rdza transport-tor off)"
+    )
+}
+
+/// Czysta decyzja transportowa (testowalna bez sieci):
+/// zwraca true = pobieraj przez Tora, false = bezpośrednie HTTPS.
+fn decide_tor(
+    mode: TorMode,
+    required: bool,
+    url: &str,
+    reachable: Option<bool>,
+) -> Result<bool, String> {
+    if url_is_onion(url) {
+        // .onion nie istnieje w clearnecie: Tor zawsze, bez fallbacku.
+        return match reachable {
+            Some(false) => Err(format!(
+                "address {} needs Tor, but the SOCKS proxy is not reachable; \
+                 start Tor first (Termux: pkg install tor, then run: tor; or Orbot)",
+                url_host(url).unwrap_or_default()
+            )),
+            _ => Ok(true),
+        };
+    }
+    if required && mode == TorMode::Off {
+        return Err(
+            "transport.tor_required is set but Tor transport is off; \
+             refusing clearnet download (fail closed)"
+                .into(),
+        );
+    }
+    match mode {
+        TorMode::Off => Ok(false),
+        TorMode::On => match reachable {
+            Some(false) => Err(
+                "Tor transport is on but the SOCKS proxy is not reachable; \
+                 start Tor first (Termux: pkg install tor, then run: tor; or Orbot), \
+                 no clearnet fallback"
+                    .into(),
+            ),
+            _ => Ok(true),
+        },
+        TorMode::Auto => {
+            if reachable == Some(true) {
+                Ok(true)
+            } else if required {
+                Err(
+                    "transport.tor_required is set and Tor is not reachable; \
+                     refusing clearnet download (fail closed)"
+                        .into(),
+                )
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TransportSettings {
+    mode: TorMode,
+    proxy: String,
+    required: bool,
+}
+
+/// Config `transport { tor = true|false|auto, socks5 = "127.0.0.1:9050",
+/// tor_required = false }` (klucz `proxy` też działa), nadpisywany
+/// przez RDZA_TOR=1|0|auto, RDZA_TOR_PROXY i RDZA_TOR_REQUIRED=1
+/// oraz globalne flagi --tor/--no-tor/--tor=auto.
+fn transport_settings() -> Result<TransportSettings, String> {
+    let config = load_config()?;
+    let section = config.block("transport");
+    let mut mode = match section.and_then(|block| block.get("tor")) {
+        Some(value) => tor_mode_from_value(value)?,
+        None => TorMode::Off,
+    };
+    if let Ok(raw) = env::var("RDZA_TOR") {
+        mode = parse_tor_mode(&raw).map_err(|e| format!("RDZA_TOR: {e}"))?;
+    }
+    let proxy_raw = env::var("RDZA_TOR_PROXY")
+        .ok()
+        .or_else(|| {
+            section.and_then(|block| {
+                block
+                    .get_str("socks5")
+                    .or_else(|| block.get_str("proxy"))
+                    .map(str::to_owned)
+            })
+        })
+        .unwrap_or_else(|| "127.0.0.1:9050".into());
+    let proxy = normalize_tor_proxy(&proxy_raw)?;
+    let mut required = section
+        .and_then(|block| block.get_bool("tor_required"))
+        .unwrap_or(false);
+    if let Ok(raw) = env::var("RDZA_TOR_REQUIRED") {
+        required = parse_bool_env(&raw).map_err(|e| format!("RDZA_TOR_REQUIRED: {e}"))?;
+    }
+    Ok(TransportSettings {
+        mode,
+        proxy,
+        required,
+    })
+}
+
+fn set_tor_transport(mode: TorMode, proxy: Option<&str>) -> Result<(), String> {
+    let normalized = proxy.map(normalize_tor_proxy).transpose()?;
     let mut config = load_config()?;
     let section = config.ensure_block("transport");
-    section.set("tor", format::Value::Bool(enabled));
-    if let Some(proxy) = proxy {
-        section.set("proxy", format::Value::String(proxy.to_string()));
-    } else if section.get("proxy").is_none() {
+    match mode {
+        TorMode::On => section.set("tor", format::Value::Bool(true)),
+        TorMode::Off => section.set("tor", format::Value::Bool(false)),
+        TorMode::Auto => section.set("tor", format::Value::Ident("auto".into())),
+    }
+    if let Some(proxy) = normalized {
+        section.set("socks5", format::Value::String(proxy));
+    } else if section.get("socks5").is_none() && section.get("proxy").is_none() {
         section.set(
-            "proxy",
-            format::Value::String("socks5h://127.0.0.1:9050".into()),
+            "socks5",
+            format::Value::String("127.0.0.1:9050".into()),
         );
     }
     save_config(&config)
@@ -279,55 +502,96 @@ fn set_tor_transport(enabled: bool, proxy: Option<&str>) -> Result<(), String> {
 
 fn transport_tor_command(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str).unwrap_or("status") {
-        "on" | "enable" => {
-            let proxy = args.get(1).map(String::as_str);
-            set_tor_transport(true, proxy)?;
-            let (_, proxy) = transport_tor_settings()?;
-            println!("Tor transport enabled for RDZA downloads via {proxy}. Ensure Tor is running.");
-            Ok(())
-        }
-        "off" | "disable" => {
-            set_tor_transport(false, None)?;
-            println!("Tor transport disabled; direct HTTPS transport will be used.");
+        "on" | "enable" | "off" | "disable" | "auto" => {
+            let mode = parse_tor_mode(args.first().map(String::as_str).unwrap_or("on"))?;
+            set_tor_transport(mode, args.get(1).map(String::as_str))?;
+            let settings = transport_settings()?;
+            println!(
+                "Tor transport mode: {} (SOCKS {}{}).",
+                settings.mode.as_str(),
+                settings.proxy,
+                if settings.required { ", required" } else { "" }
+            );
+            if settings.mode != TorMode::Off && !tor_reachable(&settings.proxy) {
+                eprintln!("rdza: warning: {}", tor_not_running_error(&settings.proxy));
+            }
             Ok(())
         }
         "status" => {
-            let (enabled, proxy) = transport_tor_settings()?;
-            println!("Tor transport: {}\nSOCKS proxy: {}", if enabled { "enabled" } else { "disabled" }, proxy);
+            let settings = transport_settings()?;
+            println!(
+                "Tor transport: {}\nSOCKS proxy: {}\nTor required (fail closed): {}\nSOCKS reachable: {}",
+                settings.mode.as_str(),
+                settings.proxy,
+                settings.required,
+                tor_reachable(&settings.proxy)
+            );
             Ok(())
         }
         "test" => {
-            let (enabled, _) = transport_tor_settings()?;
-            if !enabled { return Err("Tor transport is disabled; run rdza transport-tor on first".into()); }
-            let response = client().get("https://check.torproject.org/api/ip").send()
+            let settings = transport_settings()?;
+            if settings.mode == TorMode::Off {
+                return Err("Tor transport is disabled; run rdza transport-tor on first".into());
+            }
+            if !tor_reachable(&settings.proxy) {
+                return Err(tor_not_running_error(&settings.proxy));
+            }
+            let response = client_for("https://check.torproject.org/api/ip")?
+                .get("https://check.torproject.org/api/ip")
+                .send()
                 .map_err(|e| format!("Tor connectivity test failed: {e}"))?
-                .error_for_status().map_err(|e| format!("Tor connectivity test HTTP error: {e}"))?;
-            let result: serde_json::Value = response.json().map_err(|e| format!("invalid Tor test response: {e}"))?;
+                .error_for_status()
+                .map_err(|e| format!("Tor connectivity test HTTP error: {e}"))?;
+            let result: serde_json::Value = response
+                .json()
+                .map_err(|e| format!("invalid Tor test response: {e}"))?;
             if result.get("IsTor").and_then(serde_json::Value::as_bool) == Some(true) {
-                println!("Tor connectivity verified; exit IP: {}", result.get("IP").and_then(serde_json::Value::as_str).unwrap_or("unknown"));
+                println!(
+                    "Tor connectivity verified; exit IP: {}",
+                    result
+                        .get("IP")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown")
+                );
                 Ok(())
             } else {
                 Err("proxy is reachable, but the exit was not identified as Tor".into())
             }
         }
-        other => Err(format!("unknown transport-tor action '{other}' (available: on [socks5h://HOST:PORT], off, status, test)")),
+        other => Err(format!(
+            "unknown transport-tor action '{other}' (available: on|off|auto [HOST:PORT], status, test)"
+        )),
     }
 }
 
-fn client() -> Client {
+/// Klient HTTPS (rustls) dla konkretnego URL: decyzja Tor/HTTPS
+/// zapada per adres (.onion zawsze Tor, tor_required fail-closed).
+fn client_for(url: &str) -> Result<Client, String> {
+    validate_download_url(url)?;
+    let settings = transport_settings()?;
+    let needs_check = settings.mode != TorMode::Off || settings.required || url_is_onion(url);
+    let reachable = if needs_check {
+        Some(tor_reachable(&settings.proxy))
+    } else {
+        None
+    };
+    let use_tor = decide_tor(settings.mode, settings.required, url, reachable)
+        .map_err(|e| {
+            if reachable == Some(false) {
+                format!("{e} [{}]", settings.proxy)
+            } else {
+                e
+            }
+        })?;
     let mut builder = Client::builder().user_agent(concat!("rdza/", env!("CARGO_PKG_VERSION")));
-    if let (true, proxy) = transport_tor_settings()
-        .unwrap_or_else(|e| fail(format!("Tor transport configuration error: {e}")))
-    {
-        if !valid_tor_proxy(&proxy) {
-            fail("Tor proxy must use socks5h:// so DNS lookups also go through Tor");
-        }
-        let proxy = reqwest::Proxy::all(&proxy)
-            .unwrap_or_else(|e| fail(format!("invalid Tor SOCKS proxy: {e}")));
+    if use_tor {
+        let proxy = reqwest::Proxy::all(&settings.proxy)
+            .map_err(|e| format!("invalid Tor SOCKS proxy: {e}"))?;
         builder = builder.proxy(proxy);
     }
-    builder.build().unwrap_or_else(|e| fail(e))
+    builder.build().map_err(|e| e.to_string())
 }
+
 fn required_str(
     block: &format::Block,
     key: &str,
@@ -410,6 +674,7 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             language: optional_str(package, "language").unwrap_or_else(default_language),
             rust_version: optional_str(package, "rust-version"),
             target: optional_str(package, "target"),
+            license: optional_str(package, "license").unwrap_or_default(),
         },
         application,
         dependencies,
@@ -540,7 +805,7 @@ fn installed() -> io::Result<Vec<(String, String, String, String)>> {
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
-    let response = client()
+    let response = client_for(url)?
         .get(url)
         .send()
         .map_err(|e| format!("download {url}: {e}"))?
@@ -666,16 +931,31 @@ fn verify_registry_index(
             Ok(())
         };
     };
-    let config = load_config()?;
-    let encoded = config
-        .block("trusted_keys")
-        .and_then(|keys| keys.get_str(&signature.key_id))
-        .ok_or_else(|| {
-            format!(
-                "unknown signing key '{}' for repository '{repository}'",
-                signature.key_id
-            )
-        })?;
+    // Keyring (~/.rdza/keyring.rdza) first, legacy config trusted_keys second.
+    let encoded = match polish::keyring_lookup(&signature.key_id) {
+        Some((encoded, trust)) => {
+            if trust == "marginal" {
+                eprintln!(
+                    "rdza: warning: index signed by marginally trusted key '{}'",
+                    signature.key_id
+                );
+            }
+            encoded
+        }
+        None => {
+            let config = load_config()?;
+            config
+                .block("trusted_keys")
+                .and_then(|keys| keys.get_str(&signature.key_id))
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    format!(
+                        "unknown signing key '{}' for repository '{repository}' (add it: rdza key add <FILE.pub>)",
+                        signature.key_id
+                    )
+                })?
+        }
+    };
     let public_bytes = BASE64
         .decode(encoded)
         .map_err(|e| format!("invalid trusted key '{}': {e}", signature.key_id))?;
@@ -1064,18 +1344,6 @@ fn append_history(action: &str, packages: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot append history: {e}"))
 }
 
-fn show_history() -> Result<(), String> {
-    let path = root().join("history.log");
-    if !path.exists() {
-        println!("No RDZA history yet.");
-        return Ok(());
-    }
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    for line in text.lines() {
-        println!("{line}");
-    }
-    Ok(())
-}
 
 fn package_directories() -> Result<BTreeSet<PathBuf>, String> {
     let base = packages_dir();
@@ -1262,10 +1530,17 @@ fn install_local(
     if manifest.package.kind == "application" {
         if let Some(app) = &manifest.application {
             let entry = app.entrypoint.as_deref().map(Path::new);
-            if let Some(lang) = auto_translate::needs_translation(&manifest.package.language, entry)
-            {
-                let entry = entry.ok_or("application.entrypoint is required")?;
-                let script = safe_package_path(&dest, entry, "application.entrypoint")?;
+            let script_path = entry
+                .map(|entry| safe_package_path(&dest, entry, "application.entrypoint"))
+                .transpose()?;
+            if let Some(lang) = script_path.as_deref().and_then(|script| {
+                auto_translate::needs_translation_for_file(
+                    &manifest.package.language,
+                    entry,
+                    script,
+                )
+            }) {
+                let script = script_path.expect("script checked above");
                 let bin = app
                     .bin
                     .clone()
@@ -1597,58 +1872,6 @@ fn plan_package(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn key_command(args: &[String]) -> Result<(), String> {
-    let action = args.first().map(String::as_str).unwrap_or("list");
-    let mut config = load_config()?;
-    match action {
-        "list" | "ls" => {
-            if let Some(keys) = config.block("trusted_keys") {
-                for assignment in &keys.assignments {
-                    println!("{}", assignment.key);
-                }
-            }
-            Ok(())
-        }
-        "add" => {
-            let id = args
-                .get(1)
-                .ok_or("usage: rdza key add <KEY_ID> <BASE64_PUBLIC_KEY>")?;
-            let encoded = args
-                .get(2)
-                .ok_or("usage: rdza key add <KEY_ID> <BASE64_PUBLIC_KEY>")?;
-            if !valid_name(id) {
-                return Err("invalid key id".into());
-            }
-            let bytes = BASE64
-                .decode(encoded)
-                .map_err(|e| format!("invalid base64 public key: {e}"))?;
-            if bytes.len() != 32 {
-                return Err("Ed25519 public key must decode to exactly 32 bytes".into());
-            }
-            config
-                .ensure_block("trusted_keys")
-                .set(id, format::Value::String(encoded.clone()));
-            save_config(&config)?;
-            println!("Trusted Ed25519 key '{id}' added.");
-            Ok(())
-        }
-        "remove" | "rm" => {
-            let id = args.get(1).ok_or("usage: rdza key remove <KEY_ID>")?;
-            let removed = config
-                .block_mut("trusted_keys")
-                .and_then(|keys| keys.remove(id));
-            if removed.is_none() {
-                return Err(format!("trusted key not found: {id}"));
-            }
-            save_config(&config)?;
-            println!("Trusted key '{id}' removed.");
-            Ok(())
-        }
-        other => Err(format!(
-            "unknown key action '{other}' (available: list, add, remove)"
-        )),
-    }
-}
 
 fn repository_command(args: &[String]) -> Result<(), String> {
     let action = args.first().map(String::as_str).unwrap_or("list");
@@ -1685,15 +1908,18 @@ fn repository_command(args: &[String]) -> Result<(), String> {
         "add" => {
             let name = args
                 .get(1)
-                .ok_or("usage: rdza repo add <NAME> <HTTPS_INDEX_URL>")?;
+                .ok_or("usage: rdza repo add <NAME> <HTTPS_OR_ONION_INDEX_URL>")?;
             let url = args
                 .get(2)
-                .ok_or("usage: rdza repo add <NAME> <HTTPS_INDEX_URL>")?;
+                .ok_or("usage: rdza repo add <NAME> <HTTPS_OR_ONION_INDEX_URL>")?;
             if !valid_name(name) {
                 return Err("invalid repository name".into());
             }
-            if !url.starts_with("https://") {
-                return Err("repository index URL must use HTTPS".into());
+            if validate_download_url(url).is_err() {
+                return Err(
+                    "repository index URL must use HTTPS (http only for .onion via Tor)"
+                        .into(),
+                );
             }
             config
                 .ensure_block("registries")
@@ -2576,12 +2802,33 @@ fn run_maintainer_script(
             return Ok(());
         }
     }
-    let mut child = Command::new("sh")
+    // Sandbox limits (consent model:
+    // nothing runs without explicit consent — the prompt above, or
+    // RDZA_ALLOW_SCRIPTS=1 / RDZA_YES=1 set by the user):
+    // - cwd restricted to the canonical package directory, script path
+    //   already verified inside it by safe_package_path;
+    // - environment whitelist only (no inherited secrets/tokens);
+    // - 30 s timeout below. No CPU/memory rlimit is set: Termux/Android
+    //   often rejects RLIMIT_AS, so resource use is bounded by timeout
+    //   and consent, not by a hard memory cap.
+    let cwd = fs::canonicalize(package_dir_path)
+        .map_err(|e| format!("cannot resolve package directory: {e}"))?;
+    let mut command = Command::new("sh");
+    command
         .arg(&script)
         .arg(phase)
-        .current_dir(package_dir_path)
+        .current_dir(&cwd)
+        .env_clear();
+    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "PREFIX"] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
         .env("RDZA_PACKAGE", package)
         .env("RDZA_PHASE", phase)
+        .env("RDZA_HOME", root());
+    let mut child = command
         .spawn()
         .map_err(|e| format!("cannot run {phase} script of {package}: {e}"))?;
     let deadline = SystemTime::now() + std::time::Duration::from_secs(30);
@@ -3261,7 +3508,7 @@ fn apt_sbom() -> Result<(), String> {
 
 fn apt_completions(args: &[String]) -> Result<(), String> {
     let shell = args.first().map(String::as_str).unwrap_or("zlom");
-    let commands = "init install remove uninstall purge autoremove update upgrade search info show list depends rdepends policy hold unhold pin download clean autoclean check doctor audit translate crypto lock sync history profile freeze cache run registry repo key tui plan outdated refresh source build-dep sbom completions moo pack build odrdza transport-tor";
+    let commands = "snapshot why size bundle graph gc apply verify init install remove uninstall purge autoremove update upgrade search info show list depends rdepends policy hold unhold pin download clean autoclean check doctor audit translate crypto lock sync history profile freeze cache run registry repo key tui plan outdated refresh source build-dep sbom completions moo pack build odrdza transport-tor";
     match shell {
         "zlom" | "bash" => {
             println!("# rdza completions for {shell}");
@@ -4056,13 +4303,33 @@ fn pack_command(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     if i18n::language() == "pl" {
-        println!("RDZA 0.4.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza translate routes|plan <SOURCE> <TARGET>\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]  # automatyczne tłumaczenie przez Translations\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync                      # install exact versions from rdza.lock\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove\n  rdza key list|add|remove\n  rdza transport-tor on|off|status|test [socks5h://HOST:PORT]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  rdza odrdza <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n\nBackend OdRdza czyta konfigurację z OdRdza.rdza. Manifest pakietu jest w rdza.rdza.");
+        println!("RDZA 0.6.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza translate routes|plan <SOURCE> <TARGET>\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]  # automatyczne tłumaczenie przez Translations\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync                      # install exact versions from rdza.lock\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]  # Tor/HTTPS; globalnie też: rdza --tor|--no-tor|--tor=auto <komenda>\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>             # dlaczego zainstalowany (łańcuch wymagań)\n  rdza size [PAKIET]            # rozmiar zainstalowanych plików\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]  # offline\n  rdza key add <PLIK.pub> [--trust full|marginal] [--id ID]|list|remove <ID>\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]      # sprzątanie cache archiwów\n  rdza apply <PROFIL.rdza> [-y] # profil deklaratywny install/remove/hold\n  rdza verify [PAKIET]          # pliki i sumy kontrolne\n  rdza history                  # dziennik transakcji (~/.rdza/audit.log)\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  rdza odrdza <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n\nBackend OdRdza czyta konfigurację z OdRdza.rdza. Manifest pakietu jest w rdza.rdza.");
     } else {
-        println!("RDZA 0.4.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza translate routes|plan <SOURCE> <TARGET>\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR]\n  rdza clean [--system BACKEND] [--dir DIR]\n  rdza odrdza <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n\nOdRdza reads build actions from OdRdza.rdza. The package manifest is rdza.rdza.");
+        println!("RDZA 0.6.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza translate routes|plan <SOURCE> <TARGET>\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]  # Tor/HTTPS transport; global: rdza --tor|--no-tor|--tor=auto <command>\n  rdza snapshot create [NAME]|list|restore <NAME> [-y]|delete <NAME>\n  rdza why <PACKAGE>            # why installed (required-by chain)\n  rdza size [PACKAGE]           # installed size accounting\n  rdza bundle export <FILE.tar.gz> [PACKAGES...] | bundle import <FILE> [-y]  # offline\n  rdza key add <FILE.pub> [--trust full|marginal] [--id ID]|list|remove <ID>\n  rdza audit --network|--licenses\n  rdza graph [PACKAGE] [--dot]\n  rdza gc [--dry-run] [-y]      # cache garbage collection\n  rdza apply <PROFILE.rdza> [-y] # declarative install/remove/hold profile\n  rdza verify [PACKAGE]         # tracked files and checksums\n  rdza history                  # transaction audit log (~/.rdza/audit.log)\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR]\n  rdza clean [--system BACKEND] [--dir DIR]\n  rdza odrdza <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n\nOdRdza reads build actions from OdRdza.rdza. The package manifest is rdza.rdza.");
     }
 }
 fn main() {
-    let mut args = env::args().skip(1);
+    // Globalne flagi transportu przed komendą:
+    // rdza --tor update | rdza --no-tor install x | rdza --tor=auto search y
+    let mut argv: Vec<String> = env::args().skip(1).collect();
+    while let Some(first) = argv.first() {
+        let mode = match first.as_str() {
+            "--tor" => Some("1"),
+            "--no-tor" => Some("0"),
+            "--tor=auto" => Some("auto"),
+            "--tor=on" => Some("1"),
+            "--tor=off" => Some("0"),
+            _ => None,
+        };
+        match mode {
+            Some(mode) => {
+                env::set_var("RDZA_TOR", mode);
+                argv.remove(0);
+            }
+            None => break,
+        }
+    }
+    let mut args = argv.into_iter();
     let Some(cmd) = args.next() else {
         usage();
         return;
@@ -4071,7 +4338,7 @@ fn main() {
     let rest: Vec<String> = args.collect();
     match cmd.as_str() {
         "--help" | "-h" | "help" => usage(),
-        "--version" | "-V" | "version" => println!("rdza 0.4.0"),
+        "--version" | "-V" | "version" => println!("rdza {}", env!("CARGO_PKG_VERSION")),
         "build" => build::build(&rest).unwrap_or_else(|e| fail(e)),
         "clean" => build::clean(&rest).unwrap_or_else(|e| fail(e)),
         "odrdza" => build::odrdza_action(&rest).unwrap_or_else(|e| fail(e)),
@@ -4154,7 +4421,15 @@ fn main() {
         "autoclean" => apt_clean(&rest, true).unwrap_or_else(|e| fail(e)),
         "registry" => println!("{}", i18n::tr("registry", &registry_url())),
         "repo" => repository_command(&rest).unwrap_or_else(|e| fail(e)),
-        "key" => key_command(&rest).unwrap_or_else(|e| fail(e)),
+        "key" => polish::key_command_polish(&rest).unwrap_or_else(|e| fail(e)),
+        "snapshot" => polish::snapshot_command(&rest).unwrap_or_else(|e| fail(e)),
+        "why" => polish::why_command(&rest).unwrap_or_else(|e| fail(e)),
+        "size" => polish::size_command(&rest).unwrap_or_else(|e| fail(e)),
+        "bundle" => polish::bundle_command(&rest).unwrap_or_else(|e| fail(e)),
+        "graph" => polish::graph_command(&rest).unwrap_or_else(|e| fail(e)),
+        "gc" => polish::gc_command(&rest).unwrap_or_else(|e| fail(e)),
+        "apply" => polish::apply_command(&rest).unwrap_or_else(|e| fail(e)),
+        "verify" => polish::verify_command(&rest).unwrap_or_else(|e| fail(e)),
         "download" => {
             let spec = rest
                 .first()
@@ -4171,11 +4446,14 @@ fn main() {
         "outdated" => list_outdated().unwrap_or_else(|e| fail(e)),
         "check" => check_installed_packages().unwrap_or_else(|e| fail(e)),
         "doctor" => doctor().unwrap_or_else(|e| fail(e)),
-        "audit" => audit::run(&rest).unwrap_or_else(|e| fail(e)),
+        "audit" => match polish::audit_polish(&rest) {
+            Some(result) => result.unwrap_or_else(|e| fail(e)),
+            None => audit::run(&rest).unwrap_or_else(|e| fail(e)),
+        },
         "crypto" => crypto::run(&rest).unwrap_or_else(|e| fail(e)),
         "lock" => write_lockfile().unwrap_or_else(|e| fail(e)),
         "sync" => sync_lockfile().unwrap_or_else(|e| fail(e)),
-        "history" => show_history().unwrap_or_else(|e| fail(e)),
+        "history" => polish::history_command().unwrap_or_else(|e| fail(e)),
         "profile" => profile_command(&rest).unwrap_or_else(|e| fail(e)),
         "freeze" => {
             let rows = installed().unwrap_or_else(|e| fail(e));
@@ -4197,6 +4475,11 @@ fn main() {
             usage();
             process::exit(2);
         }
+    }
+    // Transaction audit log: mutating commands only, allowlisted detail
+    // (no contents/secrets). fail() exits above, so this is success-only.
+    if polish::is_mutating(&cmd) {
+        polish::append_audit(&cmd, &rest);
     }
 }
 
@@ -4242,11 +4525,59 @@ mod tests {
     }
 
     #[test]
-    fn tor_proxy_requires_remote_dns_socks5h() {
+    fn tor_proxy_normalizes_to_remote_dns_socks5h() {
+        assert_eq!(
+            normalize_tor_proxy("127.0.0.1:9050").unwrap(),
+            "socks5h://127.0.0.1:9050"
+        );
+        assert_eq!(
+            normalize_tor_proxy("socks5://127.0.0.1:9150").unwrap(),
+            "socks5h://127.0.0.1:9150"
+        );
         assert!(valid_tor_proxy("socks5h://127.0.0.1:9050"));
-        assert!(!valid_tor_proxy("socks5://127.0.0.1:9050"));
         assert!(!valid_tor_proxy("http://127.0.0.1:9050"));
         assert!(!valid_tor_proxy("socks5h://"));
+        assert!(!valid_tor_proxy("127.0.0.1"));
+    }
+
+    #[test]
+    fn tor_mode_parsing() {
+        assert_eq!(parse_tor_mode("auto").unwrap(), TorMode::Auto);
+        assert_eq!(parse_tor_mode("1").unwrap(), TorMode::On);
+        assert_eq!(parse_tor_mode("off").unwrap(), TorMode::Off);
+        assert!(parse_tor_mode("sometimes").is_err());
+        assert_eq!(
+            tor_mode_from_value(&format::Value::Ident("auto".into())).unwrap(),
+            TorMode::Auto
+        );
+        assert_eq!(
+            tor_mode_from_value(&format::Value::Bool(true)).unwrap(),
+            TorMode::On
+        );
+    }
+
+    #[test]
+    fn tor_decision_auto_on_off_and_required() {
+        let https = "https://example.test/index.json";
+        assert!(!decide_tor(TorMode::Off, false, https, Some(true)).unwrap());
+        assert!(decide_tor(TorMode::On, false, https, Some(true)).unwrap());
+        assert!(decide_tor(TorMode::On, false, https, Some(false)).is_err());
+        assert!(decide_tor(TorMode::Auto, false, https, Some(true)).unwrap());
+        assert!(!decide_tor(TorMode::Auto, false, https, Some(false)).unwrap());
+        // tor_required: fail closed, nigdy clearnet.
+        assert!(decide_tor(TorMode::Auto, true, https, Some(false)).is_err());
+        assert!(decide_tor(TorMode::Off, true, https, Some(true)).is_err());
+    }
+
+    #[test]
+    fn onion_always_needs_tor_and_http_only_onion() {
+        let onion = "http://abcdefghijklmnop.onion/index.json";
+        assert!(url_is_onion(onion));
+        assert!(validate_download_url(onion).is_ok());
+        assert!(validate_download_url("http://example.test/index.json").is_err());
+        assert!(validate_download_url("https://example.test/index.json").is_ok());
+        assert!(decide_tor(TorMode::Off, false, onion, Some(true)).unwrap());
+        assert!(decide_tor(TorMode::Off, false, onion, Some(false)).is_err());
     }
     #[test]
     fn package_names_are_restricted() {

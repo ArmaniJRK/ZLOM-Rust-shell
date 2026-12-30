@@ -2,7 +2,8 @@
 
 Bidirectional translators between **Rust, Python, Kotlin,
 JavaScript (Node.js), C, C++ and Ruby**, written entirely in Rust,
-zero external dependencies. Programs can use them as a library and
+zero external dependencies, offline core (no network or
+Tor/HTTPS transport needed; calling programs handle networking). Programs can use them as a library and
 automatically translate scripts and programs written in another
 language to Rust — and back.
 

@@ -24,7 +24,7 @@ projects. It is not the package manager or a language translator.
 prototype lives under `zlom/` and is independent of RDZA/OdRdza.
 
 The repository is named RDZA-manager, while Cargo currently defines the
-package and binary as rdza, version 0.3.0, Rust Edition 2021 and minimum Rust
+package and binary as rdza, version 0.5.0, Rust Edition 2021 and minimum Rust
 1.85. Repository, ecosystem and executable names refer to different layers.
 
 ## Quick start
@@ -199,20 +199,40 @@ rdza-modules.rdza, based on rdza-modules.example.rdza. Configured programs run
 with the user's permissions, so use trusted entries only. Nikto scanning
 requires an explicit authorized target through RDZA_NIKTO_TARGET.
 
-## Tor transport
+## Tor/HTTPS transport
 
-RDZA can route its own HTTP(S) index and archive requests through a local Tor
-SOCKS5 proxy with remote DNS resolution.
+RDZA downloads indexes and archives over HTTPS (rustls), optionally
+through a local Tor SOCKS5 proxy with proxy-side DNS (socks5h).
 
     rdza transport-tor on
-    rdza transport-tor on socks5h://127.0.0.1:9050
+    rdza transport-tor auto
+    rdza transport-tor on 127.0.0.1:9050
     rdza transport-tor status
     rdza transport-tor test
     rdza transport-tor off
+    rdza --tor update        # one-off through Tor
+    rdza --no-tor install x  # one-off direct HTTPS
 
-A running Tor service is required. The setting is stored in
-~/.rdza/config.rdza; RDZA_TOR_PROXY can override the proxy. TLS remains
-enabled. This transport does not tunnel external Git processes.
+Modes: `tor = false` HTTPS only, `tor = true` always Tor,
+`tor = auto` Tor when the SOCKS proxy answers, HTTPS otherwise.
+Config in ~/.rdza/config.rdza:
+
+    transport {
+        tor = auto
+        socks5 = "127.0.0.1:9050"
+        tor_required = false
+    }
+
+Overrides: RDZA_TOR=1|0|auto, RDZA_TOR_PROXY, RDZA_TOR_REQUIRED=1
+and --tor/--no-tor/--tor=auto flags before the command. .onion
+addresses always go through Tor (http allowed only for .onion,
+e.g. `rdza repo add onion http://<address>.onion/index.json`);
+plain http is refused. `tor_required = true` is fail-closed:
+without a running Tor downloads error out, never clearnet. When
+Tor is not running the error says how to start it (Termux:
+pkg install tor, then tor; or Orbot, SOCKS usually
+127.0.0.1:9150). TLS stays on. The transport does not tunnel
+external Git processes.
 
 ## ZŁOM — independent shell prototype
 
@@ -329,9 +349,68 @@ escaping symlink protection, archive SHA-256 in status, tracked files,
 ## Expansion and modules from other programs
 
 Already compiled in: Translations, .rdza format, i18n, TUI. Candidates:
-ArmaniOS getit (concept only, no Rust code), discreet communicator and
-Przypal (Python, not package-manager material). A shared Programs/common
+ArmaniOS getit (concept only, no Rust code). A shared Programs/common
 crate is deferred: format/i18n/tui exist as copies in zlom and rdza.
 Further ideas: delta updates, per-package signatures, mirror fallback,
 aarch64 cross-arch via manifest target, reproducible builds, SBOM-based
 vulnerability audit.
+
+## Polish 0.5.0: snapshots, offline bundles, keyring, audits
+
+    rdza snapshot create [NAME]     # installed-set generation in ~/.rdza/snapshots/
+    rdza snapshot list|restore <NAME> [-y]|delete <NAME>
+    rdza why <PACKAGE>              # manual or required-by chain
+    rdza size [PACKAGE]             # tracked-file sizes, largest first
+    rdza bundle export <FILE.tar.gz> [PACKAGES...]  # offline sneakernet
+    rdza bundle import <FILE> [-y]  # verifies SHA-256, installs offline
+    rdza key add <FILE.pub> [--trust full|marginal] [--id ID]
+    rdza key list|remove <ID>       # keyring ~/.rdza/keyring.rdza, SHA-256 fingerprint
+    rdza audit --network            # services/daemons/ports in packages (static)
+    rdza audit --licenses           # license summary
+    rdza graph [PACKAGE] [--dot]    # dependency graph text/DOT
+    rdza gc [--dry-run] [-y]        # cache: drop non-status/index + duplicates
+    rdza apply <PROFILE.rdza> [-y]  # declarative install/remove/hold, idempotent
+    rdza verify [PACKAGE]           # tracked files exist, checksums where recorded
+    rdza history                    # transaction log ~/.rdza/audit.log (0600)
+
+A snapshot is a `status.rdza` copy plus `snapshot.rdza` metadata;
+restore shows the diff (+ install, ~ version change, - remove),
+requires `-y` or confirmation, takes missing packages from
+cache/index (preflight: if something is unavailable, nothing
+changes), and leaves a journal.rdza entry during the operation. A
+bundle holds cached archives, an index slice (`index.json`) and a
+`manifest.rdza` with the SHA-256 of every archive; import verifies
+all checksums first, then installs without network. Public key
+files: raw/base64/hex or an OpenSSH `ssh-ed25519 AAAA...` line; the
+keyring is used for index signature verification (marginal =
+accepted with a warning), legacy `trusted_keys` in config.rdza keep
+working, as does the old `rdza key add <ID> <BASE64>` form. Apply
+profile:
+
+    packages {
+        install = ["app", "core@=1.2.0"]
+        remove = ["old"]
+        hold = ["app"]
+    }
+
+The transaction log records every mutating command with a timestamp
+but only the command name and package identifiers (allowlist like
+an audit allowlist: no contents, credential URLs, keys or
+secrets). Maintainer scripts: consent as before (consent
+model: nothing runs without explicit
+consent), 30 s timeout, cwd restricted to the package directory,
+whitelisted environment only (PATH, HOME, LANG, LC_ALL, TERM,
+TMPDIR, PREFIX + RDZA_*), no inherited secrets; there is no hard
+memory cap (Termux/Android often rejects RLIMIT_AS), the bound is
+timeout plus consent.
+
+Integrated concepts: consent model (nothing without explicit
+consent), audit allowlist, RDZA-manager
+zlom/{protocol,security} (Ed25519 keyring, checksum bundles),
+iot_defense/iot_catalog (static own-system exposure audit, no
+probing of other hosts), ZLOM (0600 audit log, sandbox). Candidates
+NOT integrated, with reasons: P2P LAN sharing (needs a
+discovery/consent protocol design), delta updates (needs server
+support), reproducible builds (needs build-environment pinning),
+IoT catalog code directly (Python, wrong domain), ArmaniOS getit
+(concept only, no Rust code).

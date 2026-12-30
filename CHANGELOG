@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Architektura (2026-12-30): rdzeń Rust wszędzie, rdzeń Rust
+  automatycznie tłumaczy Python/Kotlin/Node/C/C++/Ruby na Rust
+  przy konflikcie języka (ZLOM wykonanie, RDZA instalacja),
+  transport Tor/HTTPS. RDZA 0.6.0: tor=auto, socks5 w configu,
+  RDZA_TOR, --tor/--no-tor, .onion zawsze przez Tora,
+  tor_required fail-closed. ZLOM 0.5.0: builtin tor on|off|status.
+
 - Programs/rdza 0.4.0: obsługa pakietów jak apt/pkg (update/upgrade,
   purge, autoremove, depends/rdepends, policy, hold/pin, sbom,
   completions), instalacja z archiwów .deb/.tar.*/.zip/.7z/.rar/

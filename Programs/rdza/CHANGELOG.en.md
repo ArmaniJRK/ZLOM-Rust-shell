@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- RDZA 0.6.0: Tor/HTTPS transport completed — tor = true|false|auto
+  in config (transport { tor = auto socks5 = "127.0.0.1:9050"
+  tor_required = false }), RDZA_TOR=1|0|auto, RDZA_TOR_REQUIRED,
+  global --tor/--no-tor/--tor=auto flags, .onion always via Tor
+  (http only for .onion, repo add accepts onion), tor_required
+  fail-closed with no clearnet, clear error when Tor is not
+  running. Auto-translation: extensionless entrypoint shebang and
+  foreign entrypoint with language=rust also translate to Rust.
+
+- RDZA 0.5.0 (polish, src/polish.rs module): snapshot create/list/
+  restore/delete (installed-set generations, diff, -y/confirm,
+  journal), why (required-by chain), size, offline bundle
+  export/import (cached archives + index slice + manifest.rdza with
+  SHA-256, verified before install), key add <file.pub>/list/remove
+  (keyring ~/.rdza/keyring.rdza, full/marginal trust, SHA-256
+  fingerprint, used by index verification), audit --network (static
+  service/daemon/port audit, own system) and audit --licenses,
+  graph [--dot], gc [--dry-run] (hash dedup), apply <profile.rdza>
+  (install/remove/hold, idempotent), verify, transaction log
+  ~/.rdza/audit.log (0600, allowlist, no secrets) behind rdza
+  history, maintainer scripts: environment whitelist + package cwd
+  + 30 s timeout. Manifest: optional package.license. Not
+  integrated: P2P LAN, delta updates, reproducible builds,
+  IoT code directly, getit (reasons in README).
+
 - RDZA 0.4.0: apt/pkg-style package handling (separate update/upgrade,
   purge, autoremove, depends/rdepends, policy, hold/unhold, pin,
   list --upgradable, clean/autoclean, source, build-dep, sbom,

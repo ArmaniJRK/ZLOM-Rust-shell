@@ -22,7 +22,7 @@ i pakowania projektów. Nie jest menedżerem pakietów ani translatorem.
 Obecnie prototyp w katalogu `zlom/`, niezależny od RDZA/OdRdza.
 
 Repozytorium nazywa się RDZA-manager, ale Cargo definiuje pakiet i binarium
-jako rdza, wersję 0.3.0, Rust Edition 2021 i minimalny Rust 1.85. Nazwa
+jako rdza, wersję 0.5.0, Rust Edition 2021 i minimalny Rust 1.85. Nazwa
 repozytorium, ekosystemu i programu opisują różne poziomy projektu.
 
 ## Szybki start
@@ -193,20 +193,40 @@ rdza-modules.rdza na podstawie rdza-modules.example.rdza. Konfiguracja
 uruchamia programy z uprawnieniami użytkownika, więc używaj zaufanych wpisów.
 Skanowanie Nikto wymaga jawnego, autoryzowanego celu przez RDZA_NIKTO_TARGET.
 
-## Transport Tor
+## Transport Tor/HTTPS
 
-RDZA może kierować własne żądania HTTP(S) do indeksów i archiwów przez lokalny
-proxy Tor SOCKS5 z DNS po stronie proxy.
+RDZA pobiera indeksy i archiwa po HTTPS (rustls), opcjonalnie przez
+lokalny proxy Tor SOCKS5 z DNS po stronie proxy (socks5h).
 
     rdza transport-tor on
-    rdza transport-tor on socks5h://127.0.0.1:9050
+    rdza transport-tor auto
+    rdza transport-tor on 127.0.0.1:9050
     rdza transport-tor status
     rdza transport-tor test
     rdza transport-tor off
+    rdza --tor update        # jednorazowo przez Tora
+    rdza --no-tor install x  # jednorazowo wprost HTTPS
 
-Wymaga działającej usługi Tor. Ustawienie jest zapisywane w
-~/.rdza/config.rdza; RDZA_TOR_PROXY może nadpisać adres proxy. TLS pozostaje
-włączony. Transport nie tuneluje zewnętrznych procesów Git.
+Tryby: `tor = false` tylko HTTPS, `tor = true` zawsze Tor,
+`tor = auto` Tor, gdy SOCKS odpowiada, inaczej HTTPS. Config
+w ~/.rdza/config.rdza:
+
+    transport {
+        tor = auto
+        socks5 = "127.0.0.1:9050"
+        tor_required = false
+    }
+
+Nadpisania: RDZA_TOR=1|0|auto, RDZA_TOR_PROXY, RDZA_TOR_REQUIRED=1
+oraz flagi --tor/--no-tor/--tor=auto przed komendą. Adresy .onion
+zawsze idą przez Tora (http dozwolone tylko dla .onion, np.
+`rdza repo add onion http://<adres>.onion/index.json`); zwykłe
+http jest odrzucane. `tor_required = true` to fail-closed: bez
+działającego Tora pobieranie kończy się błędem, nigdy clearnetem.
+Gdy Tor nie działa, błąd mówi wprost, jak go uruchomić (Termux:
+pkg install tor, potem tor; albo Orbot, SOCKS zwykle
+127.0.0.1:9150). TLS pozostaje włączony. Transport nie tuneluje
+zewnętrznych procesów Git.
 
 ## ZŁOM — niezależna powłoka (prototyp)
 
@@ -337,11 +357,69 @@ rdza.rdza) albo nazwy pliku.
 
 Wkompilowane już: Translations (tłumaczenie pakietów), format .rdza,
 i18n, TUI. Kandydaci z innych programów Armaniego: ArmaniOS getit
-(koncepcja apt=getit, bez kodu Rusta do przeniesienia), komunikator
-dyskretny (Python, książka adresowa i Przypał nie pasują do menedżera
-pakietów), Przypał (Python). Wspólny crate Programs/common odłożony:
+(koncepcja apt=getit, bez kodu Rusta do przeniesienia).
+Wspólny crate Programs/common odłożony:
 format/i18n/tui istnieją w kopiach w zlom i rdza, scalenie wymaga
 decyzji o wersjonowaniu. Pomysły na dalej: delta updates, podpisy
 pakietów (nie tylko indeksu), mirror fallback per pakiet, cross-arch
 aarch64 przez target w manifeście, reproducible builds, audit podatności
 na bazie sbom.
+
+## Polish 0.5.0: snapshoty, bundle offline, keyring, audyty
+
+    rdza snapshot create [NAZWA]    # generacja zestawu w ~/.rdza/snapshots/
+    rdza snapshot list|restore <NAZWA> [-y]|delete <NAZWA>
+    rdza why <PAKIET>               # ręcznie czy wymagany przez kogo (łańcuch)
+    rdza size [PAKIET]              # rozmiar śledzonych plików, największe pierwsze
+    rdza bundle export <PLIK.tar.gz> [PAKIETY...]   # sneakernet offline
+    rdza bundle import <PLIK> [-y]  # weryfikuje SHA-256, instaluje offline
+    rdza key add <PLIK.pub> [--trust full|marginal] [--id ID]
+    rdza key list|remove <ID>       # keyring ~/.rdza/keyring.rdza, fingerprint SHA-256
+    rdza audit --network            # usługi/demony/porty w pakietach (statycznie)
+    rdza audit --licenses           # podsumowanie licencji
+    rdza graph [PAKIET] [--dot]     # graf zależności tekst/DOT
+    rdza gc [--dry-run] [-y]        # cache: usuwa spoza statusu/indeksu + duplikaty
+    rdza apply <PROFIL.rdza> [-y]   # deklaratywnie: install/remove/hold, idempotentnie
+    rdza verify [PAKIET]            # śledzone pliki istnieją, sumy gdzie zapisane
+    rdza history                    # dziennik transakcji ~/.rdza/audit.log (0600)
+
+Snapshot to kopia `status.rdza` + metadane `snapshot.rdza`; restore
+pokazuje diff (+ instaluj, ~ zmiana wersji, - usuń), wymaga `-y` albo
+potwierdzenia, brakujące pakiety bierze z cache/indeksu (preflight:
+jak czegoś nie ma, nic nie zmienia), zostawia wpis w journal.rdza na
+czas operacji. Bundle zawiera archiwa z cache, wycinek indeksu
+(`index.json`) i `manifest.rdza` z SHA-256 każdego archiwum; import
+najpierw weryfikuje wszystkie sumy, potem instaluje bez sieci.
+Klucz publiczny: plik raw/base64/hex albo linia OpenSSH
+`ssh-ed25519 AAAA...`; keyring jest używany przy weryfikacji podpisu
+indeksu (marginal = akceptowany z ostrzeżeniem), stare
+`trusted_keys` w config.rdza dalej działają, a stara forma
+`rdza key add <ID> <BASE64>` też. Profil apply:
+
+    packages {
+        install = ["app", "core@=1.2.0"]
+        remove = ["stary"]
+        hold = ["app"]
+    }
+
+Dziennik transakcji zapisuje każdą komendę mutującą z timestampem,
+ale tylko nazwę komendy i identyfikatory pakietów (allowlista jak
+allowlista audytu: bez treści, URL-i z poświadczeniami, kluczy
+i sekretów). Skrypty maintainerów: zgoda jak dotąd (model
+model zgody: nic nie leci bez jawnej zgody),
+timeout 30 s, cwd ograniczone do katalogu pakietu, środowisko tylko
+z whitelisty (PATH, HOME, LANG, LC_ALL, TERM, TMPDIR, PREFIX +
+RDZA_*), bez odziedziczonych sekretów; twardego limitu pamięci nie
+ma (Termux/Android często odrzuca RLIMIT_AS), granicą jest timeout
+i zgoda.
+
+Zintegrowane koncepcje: model zgody (nic bez jawnej zgody),
+allowlista audytu, RDZA-manager
+zlom/{protocol,security} (keyring Ed25519, bundle z checksumami),
+iot_defense/iot_catalog (statyczny audyt ekspozycji własnego systemu,
+bez sondowania cudzych hostów), ZLOM (audit log 0600, sandbox).
+Niezintegrowane kandydatury i powody: P2P LAN sharing (wymaga
+projektu protokołu discovery/zgody), delta updates (wymaga wsparcia
+po stronie serwera), reproducible builds (wymaga przypięcia środowiska
+budowania), kod IoT wprost (Python, zła domena), ArmaniOS getit
+(tylko koncepcja, brak kodu Rusta).

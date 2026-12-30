@@ -778,12 +778,12 @@ fn trap_exit_and_int_listing() {
 }
 
 #[test]
-fn version_is_0_4_0() {
+fn version_is_0_5_0() {
     let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
         .arg("--version")
         .output()
         .unwrap();
-    assert_eq!(stdout(&out), "zlom 0.4.0\n");
+    assert_eq!(stdout(&out), "zlom 0.5.0\n");
 }
 
 fn zlom_in(dir: &std::path::Path, command: &str, envs: &[(&str, &str)]) -> Output {
@@ -1020,25 +1020,11 @@ fn printf_v_targets() {
 }
 
 #[test]
-fn cola_builtin_passthrough_and_hint() {
-    // Brak cola w PATH: polska podpowiedź i status 127.
-    let empty = temp_dir("cola-empty");
-    let out = zlom_env(
-        "cola --help; echo rc=$?",
-        &[("PATH", empty.to_string_lossy().as_ref())],
-    );
-    assert!(stdout(&out).contains("rc=127"), "wynik: {}", stdout(&out));
-    assert!(
-        stderr(&out).contains("nie znaleziono programu `cola`"),
-        "stderr: {}",
-        stderr(&out)
-    );
-    assert!(stderr(&out).contains("cargo build --release"));
-    std::fs::remove_dir_all(&empty).ok();
-    // cola w PATH: passthrough z argumentami i statusem.
-    let dir = temp_dir("cola-bin");
-    let fake = dir.join("cola");
-    std::fs::write(&fake, "#!/bin/sh\necho \"cola-fake:$@\"\nexit 7\n").unwrap();
+fn rdza_builtin_passthrough_and_hint() {
+    // rdza w PATH: passthrough z argumentami i statusem.
+    let dir = temp_dir("rdza-bin");
+    let fake = dir.join("rdza");
+    std::fs::write(&fake, "#!/bin/sh\necho \"rdza-fake:$@\"\nexit 7\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1049,11 +1035,30 @@ fn cola_builtin_passthrough_and_hint() {
         dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let out = zlom_env("cola sync --help; echo rc=$?", &[("PATH", &path)]);
-    assert_eq!(stdout(&out), "cola-fake:sync --help\nrc=7\n");
-    let out = zlom("help cola");
-    assert!(stdout(&out).contains("RDZA/COLA"), "wynik: {}", stdout(&out));
+    let out = zlom_env("rdza update; echo rc=$?", &[("PATH", &path)]);
+    assert_eq!(stdout(&out), "rdza-fake:update\nrc=7\n");
+    let out = zlom("help rdza");
+    assert!(stdout(&out).contains("RDZA"), "wynik: {}", stdout(&out));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn tor_builtin_sets_and_clears_proxy_env() {
+    // Port 1 prawie na pewno zamknięty: tor on ustawia zmienne,
+    // ale zwraca 1 z podpowiedzią; status i off działają.
+    let out = zlom(
+        "tor on 127.0.0.1:1; echo rc=$?; echo $ALL_PROXY $RDZA_TOR $RDZA_TOR_PROXY; \
+         tor status 127.0.0.1:1; tor off; echo \"[$ALL_PROXY][$RDZA_TOR]\"",
+    );
+    let text = stdout(&out);
+    assert!(text.contains("rc=1"), "wynik: {text}");
+    assert!(
+        text.contains("socks5h://127.0.0.1:1 1 socks5h://127.0.0.1:1"),
+        "wynik: {text}"
+    );
+    assert!(text.contains("osiągalny: nie"), "wynik: {text}");
+    assert!(text.contains("[][]"), "wynik: {text}");
+    assert!(stderr(&out).contains("pkg install tor"), "stderr: {}", stderr(&out));
 }
 
 #[test]
