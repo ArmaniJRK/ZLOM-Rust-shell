@@ -86,6 +86,14 @@ alias ll='ls -la'
 - `Programs/zlom/src/shell.rs` — stan powłoki.
 - `Programs/zlom/tests/integration.rs` — testy end-to-end binarki.
 
+## Translations
+
+W katalogu `Translations/` mieszkają dwukierunkowe tłumacze kodu
+między Rustem, Pythonem, Kotlinem, JavaScriptem (Node.js), C, C++
+i Ruby — biblioteka Rust plus CLI `translate`, z których programy
+mogą automatycznie tłumaczyć skrypty na Rust i odwrotnie.
+Szczegóły: `Translations/README.md`.
+
 ## Licencja
 
 MIT, patrz `LICENSE`.
