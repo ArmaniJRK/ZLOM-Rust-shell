@@ -1,6 +1,6 @@
 [package]
 name = "zlom-shell"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 rust-version = "1.75"
 description = "ZLOM — powłoka w stylu bash/sh, w całości napisana w Rust (własne FFI, zero zależności zewnętrznych)"

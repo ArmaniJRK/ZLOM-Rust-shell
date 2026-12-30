@@ -50,7 +50,7 @@ host requirements.
     rdza list                       # alias: ls
     rdza refresh
     rdza plan <PACKAGE[@VERSION]>
-    rdza repo list|add|remove
+    rdza repo list|add|remove|enable|disable  # set: main/swapsrv/testing/mirror, docs/repositories.en.md
     rdza key list|add|remove
     rdza profile list|show|install <FILE>
     rdza doctor

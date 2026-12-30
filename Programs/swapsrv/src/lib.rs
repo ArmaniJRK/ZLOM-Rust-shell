@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod format;
+pub mod platform;
 pub mod sha256;
 
 use std::fs;
@@ -138,6 +139,7 @@ pub struct VersionInfo {
     pub signature: String,
     pub description: String,
     pub language: String,
+    pub platform: String,
 }
 
 fn payload_file(dir: &Path) -> Option<PathBuf> {
@@ -160,12 +162,15 @@ fn version_info(root: &Path, name: &str, version: &str) -> Option<VersionInfo> {
     let mut signature = String::new();
     let mut description = String::new();
     let mut language = String::new();
+    let mut platform = String::new();
     if let Ok(meta) = fs::read_to_string(dir.join("module.rdza")) {
         if let Ok(doc) = format::parse(&meta) {
             if let Some(m) = doc.block("module") {
                 signature = m.get_str("signature").unwrap_or("").to_string();
                 description = m.get_str("description").unwrap_or("").to_string();
                 language = m.get_str("language").unwrap_or("").to_string();
+                platform = m.get_str("platform").unwrap_or("").to_string();
+                if let Some(p) = crate::platform::Platform::parse(&platform) { platform = p.name().to_string(); }
             }
         }
     }
@@ -190,6 +195,7 @@ fn version_info(root: &Path, name: &str, version: &str) -> Option<VersionInfo> {
         signature,
         description,
         language,
+        platform,
     })
 }
 
@@ -241,14 +247,15 @@ fn module_json(name: &str, versions: &[VersionInfo]) -> String {
         .iter()
         .map(|v| {
             format!(
-                "{{\"version\":\"{}\",\"file\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"signature\":\"{}\",\"description\":\"{}\",\"language\":\"{}\"}}",
+                "{{\"version\":\"{}\",\"file\":\"{}\",\"size\":{},\"sha256\":\"{}\",\"signature\":\"{}\",\"description\":\"{}\",\"language\":\"{}\",\"platform\":\"{}\"}}",
                 json_escape(&v.version),
                 json_escape(&v.file),
                 v.size,
                 v.sha256,
                 json_escape(&v.signature),
                 json_escape(&v.description),
-                json_escape(&v.language)
+                json_escape(&v.language),
+                json_escape(&v.platform)
             )
         })
         .collect();

@@ -1,6 +1,22 @@
 # CHANGELOG — ZLOM
 
-## Unreleased
+## 0.5.1 — 2026-12-30
+
+- Plugin API 2.0 security: host.fs.read/write on canonical paths
+  with O_NOFOLLOW, atomic 0600 writes, 1 MiB caps, absolute/~/
+  permission prefixes rejecting overly broad ones (/, ~);
+  host.exec with exec_allow allowlist, argv validation, clean
+  environment, plugin-dir cwd, process group killed on timeout
+  and parallel stdout/stderr draining capped at 256 KiB (no
+  large-output deadlock); host.log sanitized. Regression tests:
+  permission bypass, symlinks, timeouts, large output, clean env.
+
+- ZLOM Doctor/Watch/Session/Sysmon tools: `doctor` builtin
+  (RDZA environment diagnostics, --json/--fix), `watch`
+  (inotify/polling, --exec, debounce), `session` (save/restore
+  cwd/env/history, mux integration), `sysmon` (/proc monitoring,
+  --json/--top, ALERT thresholds); also `zlom doctor` CLI modes.
+  Subcommand and flag suggestions.
 
 - Plugin API 2.0: dynamic extension loading without restart,
   `plugin.rdza` manifests, API versioning (host 2.x), Python plugins

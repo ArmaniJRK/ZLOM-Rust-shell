@@ -14,6 +14,7 @@
 //! ```
 
 pub mod cli;
+pub mod platform;
 
 mod brace;
 mod emit;

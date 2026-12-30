@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Repository set: main (1000, signed), local swapsrv
+  127.0.0.1:7421 (900), testing (700, disabled), mirror (100,
+  fallback). Official addresses are *.example.invalid placeholders,
+  skipped when fetching. rdza repo list|add|remove|enable|disable,
+  per-repository Tor/HTTPS transport and required signature
+  (docs/repositories.en.md).
+
 - Security audit (docs/audit.en.md): maintainer-script/build sandbox
   with user choice --sandbox=full|limits|off (+ config
   sandbox { mode = ... }, RDZA_SANDBOX; default limits). full =
@@ -232,3 +239,6 @@ architectural direction exists, but implementation is incomplete.
 
 Commit history remains intact. This changelog explains it in terms of features
 and project phases.
+
+## Unreleased
+- COLA native builder: .rdza manifest, rustc without cargo/TOML, path/SWAPSRV deps, cache, cola.lock.rdza, --compat-cargo legacy.

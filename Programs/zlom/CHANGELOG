@@ -1,6 +1,23 @@
 # CHANGELOG — ZLOM
 
-## Unreleased
+## 0.5.1 — 2026-12-30
+
+- Bezpieczeństwo Plugin API 2.0: host.fs.read/write na ścieżkach
+  kanonicznych z O_NOFOLLOW, zapis atomowy 0600, limity 1 MiB,
+  prefiksy uprawnień bezwzględne/~/ i odrzucanie zbyt szerokich
+  (/, ~); host.exec z allowlistą exec_allow, walidacją argv,
+  czystym środowiskiem, cwd katalogu pluginu, grupą procesów
+  zabijaną przy timeout i równoległym drenowaniem stdout/stderr
+  z limitem 256 KiB (bez deadlocka przy dużym wyjściu);
+  host.log sanityzowany. Testy regresji: obejścia uprawnień,
+  symlinki, timeouty, duże wyjście, czyste środowisko.
+
+- Narzędzia ZLOM Doctor/Watch/Session/Sysmon: builtiny
+  `doctor` (diagnostyka środowiska RDZA, --json/--fix), `watch`
+  (inotify/polling, --exec, debounce), `session` (zapis/odczyt
+  sesji cwd/env/historia, integracja mux), `sysmon` (monitoring
+  /proc, --json/--top, progi ALERT); też tryby CLI `zlom doctor`
+  itd. Podpowiedzi subkomend i flag.
 
 - Plugin API 2.0: dynamiczne ładowanie rozszerzeń bez restartu,
   manifesty `plugin.rdza`, wersjonowanie API (host 2.x), pluginy

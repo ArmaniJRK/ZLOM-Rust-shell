@@ -74,6 +74,12 @@ W trakcie działania plugin może wołać metody hosta (osobne id):
 - `host.fs.read {path}` — treść pliku, tylko pod prefiksami `fs_read`,
 - `host.fs.write {path, content}` — zapis, tylko pod `fs_write`,
 - `host.exec {argv}` — uruchomienie komendy, tylko przy `exec = true`;
+  opcjonalna allowlista `exec_allow = ["echo", "/usr/bin/git"]`
+  w permissions (pusta = dowolny program, zalecana niepusta).
+  Czyste środowisko, limity argv i wyjścia 256 KiB/strumień,
+  timeout zabija grupę procesów. host.fs.read/write: ścieżki
+  kanoniczne, O_NOFOLLOW, zapis atomowy 0600, limit 1 MiB,
+  prefiksy bezwzględne albo ~/ (nie / ani ~).
   zwraca `{status, output}`.
 
 Brak uprawnienia = błąd JSON-RPC -32001. Ścieżki host.fs są

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Zestaw repozytoriów: main (1000, podpisany), swapsrv lokalne
+  127.0.0.1:7421 (900), testing (700, wyłączone), mirror (100,
+  fallback). Oficjalne adresy to placeholdery *.example.invalid,
+  pomijane przy pobieraniu. rdza repo list|add|remove|enable|disable,
+  transport Tor/HTTPS per repo, podpis wymagany per repo
+  (docs/repositories.md).
+
 - Audyt bezpieczeństwa (docs/audit.md): sandbox skryptów maintainerów
   i buildów z wyborem użytkownika --sandbox=full|limits|off (+config
   sandbox { mode = ... }, RDZA_SANDBOX; domyślnie limits). full =
@@ -237,3 +244,6 @@ funkcjonalności.
 
 Historia commitów pozostaje nienaruszona. Ten changelog porządkuje jej
 znaczenie na poziomie funkcji i etapów projektu.
+
+## Unreleased
+- COLA native builder: manifest .rdza, rustc bez cargo/TOML, zależności path/SWAPSRV, cache, cola.lock.rdza, --compat-cargo legacy.

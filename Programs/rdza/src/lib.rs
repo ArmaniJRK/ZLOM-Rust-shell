@@ -9,4 +9,7 @@ pub mod cola;
 pub mod descriptor;
 pub mod format;
 pub mod meth;
+pub mod native;
+pub mod platform;
+pub mod repositories;
 pub mod sandbox;

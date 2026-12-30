@@ -21,6 +21,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("continue", "continue [n] — następna iteracja pętli (n poziomów)"),
     ("declare", "declare [-a|-A|-n|-i|-r|-x|-p|-f] [nazwa[=wartość]...] — deklaracje; -A tablica asocjacyjna, -n nameref"),
     ("dirs", "dirs — stos katalogów (pushd/popd)"),
+    ("doctor", "doctor [--json] [--fix] — ZLOM Doctor: diagnostyka środowiska RDZA (programy, configi, platforma, tor, PATH, dysk)"),
+    ("watch", "watch <ścieżka...> [--exec KOMENDA] [-r] [--debounce MS] — ZLOM Watch: monitorowanie plików (inotify/polling)"),
+    ("session", "session list|save|restore|show|delete|mux <nazwa> — ZLOM Session: sesje terminala (cwd/env/historia) + mux"),
+    ("sysmon", "sysmon [--json] [--top] [--cpu-max PCT] — ZLOM Sysmon: monitoring CPU/RAM/dysk/sieć/procesy"),
     ("disown", "disown [%id...] — usuń zadanie z listy zadań"),
     ("echo", "echo [-n] [-e] [tekst...] — wypisz tekst"),
     ("env", "env [NAZWA=wartość...] [komenda] — środowisko / uruchom z środowiskiem"),
@@ -201,6 +205,10 @@ pub fn run(
         "swapsrv" => cmd_swapsrv(shell, args, err),
         "trap" => cmd_trap(shell, args, out, err),
         "plugin" => crate::plugin_api::cmd_plugin(shell, args, out, err),
+        "doctor" => crate::tools::cmd_doctor(Some(shell), args, out, err),
+        "watch" => crate::tools::cmd_watch(args, out, err),
+        "session" => crate::tools::cmd_session(Some(shell), args, out, err),
+        "sysmon" => crate::tools::cmd_sysmon(args, out, err),
         _ => {
             // Dynamiczne komendy pluginów API 2.0 (commands w
             // plugin.rdza): ładowane na żądanie, bez restartu.

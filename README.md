@@ -11,8 +11,9 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 
 ## Programy w repozytorium
 
-- `Programs/zlom` — powłoka ZLOM 0.5.0 (+ Unreleased: inteligentne
-  podpowiedzi, multiplekser mux, sandbox full/limits/off).
+- `Programs/zlom` — powłoka ZLOM 0.5.1 (inteligentne podpowiedzi,
+  multiplekser mux, sandbox full/limits/off, Plugin API 2.0,
+  Doctor/Watch/Session/Sysmon).
 - `Translations/` — tłumacze kodu 0.3.0, 42 programy język2język,
   wspólny IR, analiza typów, testy zgodności wyników.
 - `Programs/rdza` — RDZA 0.7.0, menedżer pakietów jak apt/pkg,
@@ -116,7 +117,7 @@ Testy:
 cd Programs/zlom
 cargo test
 
-## Co działa (0.5.0 + Unreleased)
+## Co działa (0.5.1)
 
 - Język: funkcje (local, return, rekurencja), `for`/`while`/`until`/
   `select`, `if`/`case`, podstawianie komend `$(...)` i procesów
@@ -409,3 +410,20 @@ własnego ruchu, tokeny redagowane w logu). Cel spoza localhost
 wymaga `--i-own-this-server` i zgody w configu. Lista modułów
 wymaga tokenu. Szczegóły: `Programs/swapsrv/README.md`,
 `Programs/swapsrv/docs/audit.md`.
+
+## Obsługiwane platformy
+
+| Platforma | Aliasy | Triple Rusta | Stan |
+|---|---|---|---|
+| android-arm | android arm | armv7-linux-androideabi | deklarowana |
+| android-arm64 | android aarch64 | aarch64-linux-android | deklarowana |
+| termux-arm | android termux (arm) | armv7-linux-androideabi | deklarowana |
+| termux-aarch64 | android termux | aarch64-linux-android | testowana (telefon Armaniego, Moto G54) |
+| linux-x86_64 | Linux amd64 | x86_64-unknown-linux-gnu | testowana |
+| linux-i386 | i686 | i686-unknown-linux-gnu | deklarowana |
+
+Wspólny moduł: `Programs/common/platform.rs`, kopia w każdym
+programie. `zlom --platform` pokazuje wykrytą platformę,
+`cola build --target android-arm64` mapuje nazwę na triple,
+pakiet RDZA deklaruje `platforms = [...]` w `rdza.rdza`,
+moduł SWAPSRV pole `platform` w `module.rdza`.

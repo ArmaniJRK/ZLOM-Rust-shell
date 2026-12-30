@@ -101,6 +101,35 @@ fn has_cargo_flag(args: &[String]) -> bool {
 
 /// Czysty routing komend cola: cargo / deskryptor / make / apk.
 /// `args` bez -C/--dir (katalog wyciągnięty wcześniej).
+/// `cola build --target android-arm64` -> cargo --target aarch64-linux-android.
+/// Prawdziwe triple Rusta przechodzą bez zmian.
+pub fn map_target_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--target" {
+            if let Some(v) = args.get(i + 1) {
+                if let Some(p) = crate::platform::Platform::parse(v) {
+                    out.push("--target".into());
+                    out.push(p.rust_triple().into());
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(v) = args[i].strip_prefix("--target=") {
+            if let Some(p) = crate::platform::Platform::parse(v) {
+                out.push(format!("--target={}", p.rust_triple()));
+                i += 1;
+                continue;
+            }
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
+}
+
 pub fn route(args: &[String], project: ProjectKind) -> Route {
     if args.is_empty() {
         // Jak make bez celu: cel domyślny projektu.
@@ -421,8 +450,24 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
             }
         }
     }
+    // Natywny builder: manifest .rdza z blokiem package buduje bez
+    // cargo i bez Cargo.toml; --compat-cargo generuje Cargo.toml
+    // i deleguje do cargo (legacy opt-in).
+    if crate::native::is_native_project(&root)
+        && matches!(
+            rest.first().map(String::as_str),
+            Some("build" | "check" | "test" | "run" | "clean" | "doc" | "fmt" | "clippy")
+        )
+        && !rest.iter().any(|a| a == "--apk")
+    {
+        let code = crate::native::native_command(&root, &rest[0], &rest[1..])?;
+        if code >= 0 {
+            return Ok(code);
+        }
+        return delegate("COLA_REAL_CARGO", "cargo", &map_target_args(&rest), &root);
+    }
     match route(&rest, project) {
-        Route::Cargo(cargo_args) => delegate("COLA_REAL_CARGO", "cargo", &cargo_args, &root),
+        Route::Cargo(cargo_args) => delegate("COLA_REAL_CARGO", "cargo", &map_target_args(&cargo_args), &root),
         Route::Make(make_args) => delegate("COLA_MAKE_BIN", "make", &make_args, &root),
         Route::Descriptor(action, extra) => {
             if matches!(action.as_str(), "build" | "test" | "check" | "rebuild") {

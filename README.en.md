@@ -10,8 +10,9 @@ offline anywhere cargo runs (Linux, Termux).
 
 ## Programs in this repository
 
-- `Programs/zlom` — ZLOM shell 0.5.0 (+ Unreleased: smart
-  suggestions, mux multiplexer, sandbox full/limits/off).
+- `Programs/zlom` — ZLOM shell 0.5.1 (smart suggestions, mux
+  multiplexer, sandbox full/limits/off, Plugin API 2.0,
+  Doctor/Watch/Session/Sysmon).
 - `Translations/` — code translators 0.3.0, 42 language2language
   programs, shared IR, type analysis, conformance tests.
 - `Programs/rdza` — RDZA 0.7.0 package manager like apt/pkg,
@@ -393,3 +394,20 @@ traffic, tokens redacted in the log). A non-localhost target needs
 `--i-own-this-server` and config consent. The module list requires
 a token. Details: `Programs/swapsrv/README.en.md`,
 `Programs/swapsrv/docs/audit.md`.
+
+## Supported platforms
+
+| Platform | Aliases | Rust triple | Status |
+|---|---|---|---|
+| android-arm | android arm | armv7-linux-androideabi | declared |
+| android-arm64 | android aarch64 | aarch64-linux-android | declared |
+| termux-arm | android termux (arm) | armv7-linux-androideabi | declared |
+| termux-aarch64 | android termux | aarch64-linux-android | tested (Armani's phone, Moto G54) |
+| linux-x86_64 | Linux amd64 | x86_64-unknown-linux-gnu | tested |
+| linux-i386 | i686 | i686-unknown-linux-gnu | declared |
+
+Shared module: `Programs/common/platform.rs`, copied into each
+program. `zlom --platform` shows the detected platform,
+`cola build --target android-arm64` maps the name to a triple,
+an RDZA package declares `platforms = [...]` in `rdza.rdza`,
+a SWAPSRV module the `platform` field in `module.rdza`.

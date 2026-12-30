@@ -47,7 +47,7 @@ język, target, aplikację, zależności i wymagania środowiska.
     rdza list                      # alias: ls
     rdza refresh
     rdza plan <PAKIET[@WERSJA]>
-    rdza repo list|add|remove
+    rdza repo list|add|remove|enable|disable  # zestaw: main/swapsrv/testing/mirror, docs/repositories.md
     rdza key list|add|remove
     rdza profile list|show|install <PLIK>
     rdza doctor

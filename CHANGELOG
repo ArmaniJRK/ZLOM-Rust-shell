@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- ZLOM 0.5.1: hardening Plugin API 2.0 (host.fs/host.exec),
+  testy regresji, CI przygotowane do włączenia po powrocie minut.
 - Audyt bezpieczeństwa wszystkich programów (SECURITY.md PL+EN,
   docs/audit.md per program) i sandbox z wyborem użytkownika
   --sandbox=full|limits|off w ZLOM-ie i RDZA/COLA, bez cichego
@@ -174,3 +176,4 @@ zero zależności zewnętrznych, kod w `Programs/`.
 
 Znane limity: brak job control / obsługi SIGINT, brak dopełniania,
 brak funkcji, pętli, if, podstawiania komend i arytmetyki.
+- Platformy: android-arm, android-arm64/aarch64, termux-arm/aarch64, linux-x86_64/amd64, linux-i386; wspólny moduł platform, zlom --platform, cola --target, rdza platforms, swapsrv platform, macierz CI.

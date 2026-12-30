@@ -19,6 +19,7 @@ mod i18n;
 mod lexer;
 mod mux;
 mod parser;
+mod platform;
 mod plugin_api;
 mod plugins;
 mod prompt;
@@ -28,6 +29,7 @@ mod shell;
 mod suggest;
 mod sys;
 mod translate_cmd;
+mod tools;
 mod tui;
 
 use shell::Shell;
@@ -59,7 +61,34 @@ fn real_main(args: &[String]) -> i32 {
             println!("zlom {VERSION}");
             0
         }
+        Some("--platform") => {
+            match platform::Platform::detect() {
+                Some(p) => println!("{p} ({})", p.rust_triple()),
+                None => println!("niezadeklarowana ({}-{})", std::env::consts::OS, std::env::consts::ARCH),
+            }
+            0
+        }
         Some("mux") => mux::run_cli(&args[1..]),
+        Some("doctor") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            tools::cmd_doctor(None, &args[1..], &mut out, &mut err)
+        }
+        Some("watch") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            tools::cmd_watch(&args[1..], &mut out, &mut err)
+        }
+        Some("session") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            tools::cmd_session(None, &args[1..], &mut out, &mut err)
+        }
+        Some("sysmon") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            tools::cmd_sysmon(&args[1..], &mut out, &mut err)
+        }
         Some("mux-daemon") => match (args.get(1), args.get(2)) {
             (Some(name), Some(cwd)) => mux::run_daemon(name, std::path::Path::new(cwd)),
             _ => 2,
@@ -187,6 +216,8 @@ fn print_help() {
     println!("(alfabetycznie, te same zasady zaufania; ZLOM_NO_PLUGINS=1 wyłącza),");
     println!("historia w ~/.zlom_history (0600).");
     println!("Pluginy API 2.0: plugin list|install|enable|disable|info|run");
+    println!("Narzędzia: zlom doctor [--json] [--fix] | watch <ścieżka> --exec KOMENDA");
+    println!("           zlom session list|save|restore|mux <nazwa> | sysmon [--json] [--top]");
     println!("(manifest plugin.rdza, Python/Rust/native, uprawnienia i sandbox).");
     println!("  zlom mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux kill <nazwa>");
     println!("                        multiplekser: sesje/panele, Ctrl-B %/\" podział, Ctrl-B d detach");

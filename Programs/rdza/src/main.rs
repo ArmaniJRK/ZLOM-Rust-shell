@@ -4,7 +4,7 @@ mod backend_template;
 mod build;
 mod crypto;
 mod i18n;
-pub use rdza::{autopsy, auto_translate, cola, descriptor, format, meth, sandbox};
+pub use rdza::{autopsy, auto_translate, cola, descriptor, format, meth, repositories, sandbox};
 mod polish;
 mod translation_ir;
 mod translations;
@@ -54,6 +54,7 @@ struct Package {
     language: String,
     rust_version: Option<String>,
     target: Option<String>,
+    platforms: Vec<String>,
     license: String,
 }
 #[derive(Debug, Clone)]
@@ -274,39 +275,26 @@ fn save_config(config: &format::Document) -> Result<(), String> {
     write_private_atomic(&path, format::serialize(config).as_bytes())
 }
 
-fn registry_urls() -> Vec<(String, String)> {
+fn configured_repositories() -> Vec<repositories::Repository> {
     if let Ok(url) = env::var("RDZA_REGISTRY") {
-        return vec![("environment".into(), url)];
+        return vec![repositories::Repository {
+            name: "environment".into(),
+            url,
+            priority: 1000,
+            enabled: true,
+            transport: repositories::RepoTransport::Auto,
+            signed: false,
+        }];
     }
     let config = load_config().unwrap_or_else(|e| fail(e));
-    let mut repos = Vec::new();
-    if let Some(block) = config.block("registries") {
-        for assignment in &block.assignments {
-            if let Some(url) = assignment.value.as_str() {
-                // Nazwa repozytorium trafia do nazwy pliku cache list;
-                // bez walidacji mogłaby zawierać ../ i pisać poza lists/.
-                if !valid_name(&assignment.key) {
-                    fail(format!(
-                        "invalid repository name '{}' in config (letters, digits, '-' and '_')",
-                        assignment.key
-                    ));
-                }
-                repos.push((assignment.key.clone(), url.to_string()));
-            }
-        }
-    }
-    if repos.is_empty() {
-        let legacy = config
-            .block("rdza")
-            .and_then(|block| block.get_str("registry"))
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                "https://raw.githubusercontent.com/ArmaniJRK/RDZA-manager/main/registry/index.json"
-                    .into()
-            });
-        repos.push(("default".into(), legacy));
-    }
-    repos
+    repositories::repositories_from_config(&config).unwrap_or_else(|e| fail(e))
+}
+
+fn registry_urls() -> Vec<(String, String)> {
+    repositories::active_repositories(&configured_repositories())
+        .into_iter()
+        .map(|repo| (repo.name, repo.url))
+        .collect()
 }
 
 fn registry_url() -> String {
@@ -452,6 +440,13 @@ fn url_is_onion(url: &str) -> bool {
 /// HTTPS wszędzie; http tylko dla .onion (szyfruje sam Tor).
 /// Odrzuca też userinfo (poświadczenia w URL trafiałyby do logów),
 /// białe znaki/kontrolne i backslashe (parser URL traktuje je jak /).
+fn url_is_loopback(url: &str) -> bool {
+    matches!(
+        url_host(url).as_deref(),
+        Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+    )
+}
+
 fn validate_download_url(url: &str) -> Result<(), String> {
     let clean = !url.is_empty()
         && url.len() <= 4096
@@ -471,7 +466,12 @@ fn validate_download_url(url: &str) -> Result<(), String> {
     });
     if clean && !has_userinfo && host_ok && url.starts_with("https://") {
         Ok(())
-    } else if clean && !has_userinfo && host_ok && url.starts_with("http://") && url_is_onion(url) {
+    } else if clean
+        && !has_userinfo
+        && host_ok
+        && url.starts_with("http://")
+        && (url_is_onion(url) || url_is_loopback(url))
+    {
         Ok(())
     } else {
         Err(format!(
@@ -675,8 +675,29 @@ fn transport_tor_command(args: &[String]) -> Result<(), String> {
 /// Klient HTTPS (rustls) dla konkretnego URL: decyzja Tor/HTTPS
 /// zapada per adres (.onion zawsze Tor, tor_required fail-closed).
 fn client_for(url: &str) -> Result<Client, String> {
+    client_for_transport(url, None)
+}
+
+fn client_for_transport(
+    url: &str,
+    repo_transport: Option<repositories::RepoTransport>,
+) -> Result<Client, String> {
     validate_download_url(url)?;
-    let settings = transport_settings()?;
+    let mut settings = transport_settings()?;
+    match repo_transport {
+        Some(repositories::RepoTransport::Tor) => {
+            settings.mode = TorMode::On;
+            settings.required = true;
+        }
+        Some(repositories::RepoTransport::Https)
+        | Some(repositories::RepoTransport::Direct) => {
+            if !url_is_onion(url) {
+                settings.mode = TorMode::Off;
+                settings.required = false;
+            }
+        }
+        _ => {}
+    }
     let needs_check = settings.mode != TorMode::Off || settings.required || url_is_onion(url);
     let reachable = if needs_check {
         Some(tor_reachable(&settings.proxy))
@@ -798,12 +819,31 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             language: optional_str(package, "language").unwrap_or_else(default_language),
             rust_version: optional_str(package, "rust-version"),
             target: optional_str(package, "target"),
+            platforms: package.get_string_list("platforms").unwrap_or_default(),
             license: optional_str(package, "license").unwrap_or_default(),
         },
         application,
         dependencies,
         requirements,
     })
+}
+
+/// Zgodność platform pakietu z hostem: pusta lista = wszystkie.
+/// Nieznana nazwa platformy w manifeście to błąd, nie ciche przejście.
+fn check_platforms(manifest: &Manifest) -> Result<(), String> {
+    if manifest.package.platforms.is_empty() { return Ok(()); }
+    let mut parsed = Vec::new();
+    for name in &manifest.package.platforms {
+        parsed.push(rdza::platform::Platform::parse(name)
+            .ok_or_else(|| format!("nieznana platforma w rdza.rdza: {name}"))?);
+    }
+    if let Some(host) = rdza::platform::Platform::detect() {
+        if !parsed.iter().any(|p| p.runs_on(host)) {
+            return Err(format!("pakiet {} nie obsługuje platformy hosta {host} (deklarowane: {})",
+                manifest.package.name, manifest.package.platforms.join(", ")));
+        }
+    }
+    Ok(())
 }
 
 fn read_manifest(path: &Path) -> Result<Manifest, String> {
@@ -831,6 +871,7 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
         Version::parse(required)
             .map_err(|_| "package.rust-version must be a semantic version".to_string())?;
     }
+    check_platforms(&m)?;
     if !["library", "application", "plugin", "runtime"].contains(&m.package.kind.as_str()) {
         return Err(format!("unsupported package.kind: {}", m.package.kind));
     }
@@ -1034,6 +1075,34 @@ fn installed() -> io::Result<Vec<(String, String, String, String)>> {
     Ok(rows)
 }
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+fn download_repo(repo: &repositories::Repository) -> Result<Vec<u8>, String> {
+    let response = client_for_transport(&repo.url, Some(repo.transport))?
+        .get(&repo.url)
+        .send()
+        .map_err(|e| format!("download {}: {e}", sanitize_url_for_display(&repo.url)))?
+        .error_for_status()
+        .map_err(|e| format!("HTTP error for {}: {e}", sanitize_url_for_display(&repo.url)))?;
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_DOWNLOAD_BYTES)
+    {
+        return Err(format!(
+            "download exceeds the {MAX_DOWNLOAD_BYTES}-byte size limit"
+        ));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_DOWNLOAD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+        return Err(format!(
+            "download exceeds the {MAX_DOWNLOAD_BYTES}-byte size limit"
+        ));
+    }
+    Ok(bytes)
+}
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
     let response = client_for(url)?
@@ -1352,12 +1421,21 @@ fn require_registry_signatures() -> bool {
 }
 
 fn verify_registry_index(
-    _bytes: &[u8],
+    bytes: &[u8],
     wire: &RegistryIndexWire,
     repository: &str,
 ) -> Result<(), String> {
+    verify_registry_index_signed(bytes, wire, repository, false)
+}
+
+fn verify_registry_index_signed(
+    _bytes: &[u8],
+    wire: &RegistryIndexWire,
+    repository: &str,
+    repo_requires_signature: bool,
+) -> Result<(), String> {
     let Some(signature) = &wire.signature else {
-        return if require_registry_signatures() {
+        return if repo_requires_signature || require_registry_signatures() {
             Err(format!(
                 "repository '{repository}' has an unsigned index; signatures are required"
             ))
@@ -1456,18 +1534,10 @@ fn lists_dir() -> PathBuf {
 }
 
 fn repo_priority(name: &str) -> i64 {
-    load_config()
-        .ok()
-        .and_then(|config| {
-            config
-                .block("priorities")
-                .and_then(|block| block.get(name))
-                .and_then(|value| match value {
-                    format::Value::Number(n) => n.parse::<i64>().ok(),
-                    format::Value::String(text) => text.parse::<i64>().ok(),
-                    _ => None,
-                })
-        })
+    configured_repositories()
+        .iter()
+        .find(|repo| repo.name == name)
+        .map(|repo| repo.priority)
         .unwrap_or(500)
 }
 
@@ -1556,7 +1626,7 @@ fn cached_index() -> Option<RegistryIndex> {
                         continue;
                     }
                     release.repository = name.clone();
-                    release.priority = repo_priority(&name);
+                    release.priority = repo.priority;
                     merged
                         .entry((release.name.clone(), release.version.clone(), name.clone()))
                         .or_insert(release);
@@ -1574,15 +1644,23 @@ fn cached_index() -> Option<RegistryIndex> {
 }
 
 fn fetch_index() -> Result<RegistryIndex, String> {
-    let repositories = registry_urls();
+    let configured = configured_repositories();
+    for repo in configured.iter().filter(|r| r.is_placeholder()) {
+        eprintln!(
+            "rdza: repository '{}' has a placeholder URL ({}), skipped; set a real address in config.rdza",
+            repo.name, repo.url
+        );
+    }
+    let repositories = repositories::active_repositories(&configured);
     let mut merged = BTreeMap::<(String, String, String), RegistryPackage>::new();
     let mut successful = 0usize;
     let mut errors = Vec::new();
-    for (name, url) in repositories {
+    for repo in repositories {
+        let (name, url) = (repo.name.clone(), repo.url.clone());
         // Błąd sieci = repo niedostępne (fallback na cache/inne repo).
         // Błąd parsowania/weryfikacji podpisu = twardy błąd: sukces
         // innego repo nie może maskować sfałszowanego indeksu.
-        let bytes = match download(&url) {
+        let bytes = match download_repo(&repo) {
             Ok(bytes) => bytes,
             Err(error) => {
                 eprintln!("rdza: repository '{name}' unavailable: {error}");
@@ -1596,7 +1674,7 @@ fn fetch_index() -> Result<RegistryIndex, String> {
             if wire.packages.len() > 100_000 {
                 return Err("registry index exceeds the 100000-package limit".into());
             }
-            verify_registry_index(&bytes, &wire, &name)?;
+            verify_registry_index_signed(&bytes, &wire, &name, repo.signed)?;
             for release in &wire.packages {
                 validate_registry_package(release)?;
             }
@@ -2496,72 +2574,135 @@ fn plan_package(spec: &str) -> Result<(), String> {
 fn repository_command(args: &[String]) -> Result<(), String> {
     let action = args.first().map(String::as_str).unwrap_or("list");
     let mut config = load_config()?;
-    if config.block("registries").is_none() {
-        // Migracja dawnego pojedynczego adresu z bloku rdza.
-        let legacy = config
-            .block("rdza")
-            .and_then(|block| block.get_str("registry"))
-            .unwrap_or(
-                "https://raw.githubusercontent.com/ArmaniJRK/RDZA-manager/main/registry/index.json",
-            )
-            .to_string();
-        config
-            .ensure_block("registries")
-            .set("default", format::Value::String(legacy));
+    // Brak repozytoriów w configu: wygeneruj domyślny zestaw
+    // (main/testing/swapsrv/mirror) i zapisz, żeby było co edytować.
+    let has_repos = config.block("repositories").is_some()
+        || config.block("registries").is_some();
+    if !has_repos && action != "list" {
+        config.blocks.push(repositories::default_config_block());
+        save_config(&config)?;
+        println!("Wrote default repository set (main, swapsrv, testing, mirror) to config.rdza; official URLs are placeholders.");
     }
     match action {
         "list" | "ls" => {
-            let registries = config.block("registries").unwrap();
-            if registries.assignments.is_empty() {
-                for (name, url) in registry_urls() {
-                    println!("{name}: {url}");
-                }
-            } else {
-                for assignment in &registries.assignments {
-                    if let Some(url) = assignment.value.as_str() {
-                        println!("{}: {url}", assignment.key);
-                    }
-                }
+            for repo in configured_repositories() {
+                let state = if repo.is_placeholder() {
+                    "placeholder"
+                } else if repo.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                println!(
+                    "{}: {} (priority {}, {}, transport {}, signed {})",
+                    repo.name,
+                    repo.url,
+                    repo.priority,
+                    state,
+                    repo.transport.as_str(),
+                    repo.signed
+                );
             }
             Ok(())
         }
         "add" => {
             let name = args
                 .get(1)
-                .ok_or("usage: rdza repo add <NAME> <HTTPS_OR_ONION_INDEX_URL>")?;
+                .ok_or("usage: rdza repo add <NAME> <HTTPS_OR_ONION_INDEX_URL> [--priority N] [--transport auto|tor|https|direct] [--signed]")?;
             let url = args
                 .get(2)
-                .ok_or("usage: rdza repo add <NAME> <HTTPS_OR_ONION_INDEX_URL>")?;
-            if !valid_name(name) {
+                .ok_or("usage: rdza repo add <NAME> <HTTPS_OR_ONION_INDEX_URL> [--priority N] [--transport auto|tor|https|direct] [--signed]")?;
+            if !repositories::valid_repo_name(name) {
                 return Err("invalid repository name".into());
             }
-            if validate_download_url(url).is_err() {
-                return Err(
-                    "repository index URL must use HTTPS (http only for .onion via Tor)"
-                        .into(),
-                );
+            repositories::validate_repo_url(url)?;
+            let mut priority = 500i64;
+            let mut transport = "auto".to_string();
+            let mut signed = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--priority" => {
+                        priority = args
+                            .get(i + 1)
+                            .and_then(|v| v.parse().ok())
+                            .ok_or("--priority needs a number")?;
+                        i += 2;
+                    }
+                    "--transport" => {
+                        transport = args.get(i + 1).cloned().ok_or("--transport needs a value")?;
+                        repositories::RepoTransport::parse(&transport)?;
+                        i += 2;
+                    }
+                    "--signed" => {
+                        signed = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown repo add option '{other}'")),
+                }
             }
-            config
-                .ensure_block("registries")
-                .set(name, format::Value::String(url.clone()));
+            let block = config.ensure_block("repositories");
+            block.children.retain(|child| child.name != *name);
+            block.children.push(format::Block {
+                name: name.clone(),
+                assignments: vec![
+                    format::Assignment { key: "url".into(), value: format::Value::String(url.clone()), line: 0 },
+                    format::Assignment { key: "priority".into(), value: format::Value::Number(priority.to_string()), line: 0 },
+                    format::Assignment { key: "enabled".into(), value: format::Value::Bool(true), line: 0 },
+                    format::Assignment { key: "transport".into(), value: format::Value::String(transport), line: 0 },
+                    format::Assignment { key: "signed".into(), value: format::Value::Bool(signed), line: 0 },
+                ],
+                children: Vec::new(),
+                line: 0,
+            });
             save_config(&config)?;
             println!("Added repository '{name}'.");
             Ok(())
         }
         "remove" | "rm" => {
             let name = args.get(1).ok_or("usage: rdza repo remove <NAME>")?;
-            let removed = config
-                .block_mut("registries")
-                .and_then(|registries| registries.remove(name));
-            if removed.is_none() {
+            let mut removed = false;
+            if let Some(block) = config.block_mut("repositories") {
+                let before = block.children.len();
+                block.children.retain(|child| child.name != *name);
+                removed = block.children.len() != before;
+            }
+            if let Some(block) = config.block_mut("registries") {
+                removed = block.remove(name).is_some() || removed;
+            }
+            if !removed {
                 return Err(format!("repository not found: {name}"));
             }
             save_config(&config)?;
             println!("Removed repository '{name}'.");
             Ok(())
         }
+        "enable" | "disable" => {
+            let name = args
+                .get(1)
+                .ok_or("usage: rdza repo enable|disable <NAME>")?;
+            let enabled = action == "enable";
+            let mut found = false;
+            if let Some(block) = config.block_mut("repositories") {
+                for child in block.children.iter_mut().filter(|c| c.name == *name) {
+                    child.set("enabled", format::Value::Bool(enabled));
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(format!(
+                    "repository not found: {name} (legacy registries entries are always enabled; move it to repositories block)"
+                ));
+            }
+            save_config(&config)?;
+            println!(
+                "Repository '{name}' {}.",
+                if enabled { "enabled" } else { "disabled" }
+            );
+            Ok(())
+        }
         other => Err(format!(
-            "unknown repo action '{other}' (available: list, add, remove)"
+            "unknown repo action '{other}' (available: list, add, remove, enable, disable)"
         )),
     }
 }
@@ -5425,7 +5566,7 @@ fn pack_command(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     if i18n::language() == "pl" {
-        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
+        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove|enable|disable\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
     } else {
         println!("RDZA 0.7.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <FILE|DIR> [--json] | timeline <DIR> | hash <FILE>\n  rdza translate [--from LANG] [--to LANG] [FILE] [-o OUT]\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAME]|list|restore <NAME> [-y]|delete <NAME>\n  rdza why <PACKAGE>\n  rdza size [PACKAGE]\n  rdza bundle export <FILE.tar.gz> [PACKAGES...] | bundle import <FILE> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PACKAGE] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFILE.rdza> [-y]\n  rdza verify [PACKAGE]\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir DIR]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n  cola apk <build|check|install|run> [--dir DIR]\n  cola chimera [--dir DIR]\n  cola maltego export [-o FILE]\n  rdza backend list|new <NAME> [DIR]|detect|run <build|test|install|clean> [--system BACKEND] [--dir DIR]\n\nCOLA reads Cola.rdza (legacy OdRdza.rdza for configuration compatibility). The package manifest is rdza.rdza.\nMaintainer-script/build sandbox: --sandbox=full|limits|off (default limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full never silently downgrades.");
     }

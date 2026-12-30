@@ -1,22 +1,55 @@
-# CI ZLOM-a. Workflow jest WYŁĄCZONY (when: never), bo namespace nie ma
-# minut obliczeniowych GitLaba — każdy push tworzyłby padający pipeline
-# i mail o błędzie. Gdy minuty wrócą, usuń sekcję workflow poniżej.
+# CI ZLOM-a — GOTOWE DO WŁĄCZENIA, celowo wyłączone.
+# Powód: namespace nie ma minut obliczeniowych GitLaba; każdy push
+# tworzyłby padający pipeline i mail o błędzie.
+#
+# JAK WŁĄCZYĆ (gdy wrócą minuty albo pojawi się własny runner):
+# 1. Usuń sekcję workflow poniżej (3 linie: workflow/rules/when).
+# 2. Commit z tytułem bez [skip ci] i push na main.
+# 3. Sprawdź pipeline w GitLabie; joby testy-* mają przejść.
+# Własny runner: dodaj tag runnera do jobów (tags: [zlom]) i
+# zarejestruj runner w Settings -> CI/CD -> Runners.
 workflow:
   rules:
     - when: never
 
-testy-zlom:
+stages: [test]
+
+.zlom-test:
   image: rust:latest
+  stage: test
   interruptible: true
-  script:
-    - cd Programs/zlom
-    - cargo test
-    - cd ../../Translations
-    - cargo test
-    - cd ../Programs/rdza
-    - cargo test
-    - cd ../swapsrv
-    - cargo test
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+testy-zlom:
+  extends: .zlom-test
+  script:
+    - cd Programs/zlom && cargo test
+
+testy-translations:
+  extends: .zlom-test
+  script:
+    - cd Translations && cargo test
+
+testy-rdza:
+  extends: .zlom-test
+  script:
+    - cd Programs/rdza && cargo test
+
+testy-swapsrv:
+  extends: .zlom-test
+  script:
+    - cd Programs/swapsrv && cargo test
+
+# Macierz platform (deklarowana): android-arm, android-arm64/aarch64,
+# termux-aarch64/arm, linux-x86_64/amd64, linux-i386/i686.
+testy-platformy:
+  extends: .zlom-test
+  parallel:
+    matrix:
+      - PLATFORMA: ["linux-x86_64", "linux-i386", "android-arm64", "android-arm"]
+  script:
+    - echo "platforma $PLATFORMA"
+    - rustup target add $(case $PLATFORMA in linux-x86_64) echo x86_64-unknown-linux-gnu;; linux-i386) echo i686-unknown-linux-gnu;; android-arm64) echo aarch64-linux-android;; android-arm) echo armv7-linux-androideabi;; esac)
+    - cd Programs/zlom && cargo check --target $(case $PLATFORMA in linux-x86_64) echo x86_64-unknown-linux-gnu;; linux-i386) echo i686-unknown-linux-gnu;; android-arm64) echo aarch64-linux-android;; android-arm) echo armv7-linux-androideabi;; esac)

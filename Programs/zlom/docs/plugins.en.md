@@ -73,7 +73,7 @@ While running, the plugin may call host methods (separate ids):
 - `host.env {name}` — variable value, only from `permissions.env`,
 - `host.fs.read {path}` — file content, only under `fs_read` prefixes,
 - `host.fs.write {path, content}` — write, only under `fs_write`,
-- `host.exec {argv}` — run a command, only with `exec = true`;
+- `host.exec (optional exec_allow allowlist in permissions; clean env, argv/output caps, process-group timeout; host.fs canonical O_NOFOLLOW, atomic 0600, 1 MiB cap) {argv}` — run a command, only with `exec = true`;
   returns `{status, output}`.
 
 Missing permission = JSON-RPC error -32001. host.fs paths are

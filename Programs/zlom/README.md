@@ -1,6 +1,6 @@
 # ZLOM — powłoka w Rust
 
-ZLOM 0.5.0 to powłoka w stylu bash/sh w całości w Rust, zero
+ZLOM 0.5.1 to powłoka w stylu bash/sh w całości w Rust, zero
 zależności zewnętrznych poza własnym crate'em `Translations`
 z tego repozytorium. Sygnały, grupy procesów i termios idą przez
 własne FFI, buduje się offline (Linux, Termux).
@@ -68,3 +68,23 @@ timeout, limity zasobów i opcjonalny czysty env, bez izolacji
 plików/sieci. `off` = jawny brak piaskownicy. Strażnik
 destrukcyjnych komend jest pasem bezpieczeństwa, nie sandboxem.
 Szczegóły: [docs/audit.md](docs/audit.md).
+
+Narzędzia:
+
+- ZLOM Doctor: `doctor [--json] [--fix]` — diagnostyka całego
+  środowiska RDZA: obecność i wersje rdza/cola/swapsrv/translate,
+  configi, platforma, tor, PATH, uprawnienia, dysk, podpowiedzi
+  naprawy; `--fix` tworzy katalogi robocze i poprawia chmod
+  configów. Też `zlom doctor`.
+- ZLOM Watch: `watch <ścieżka...> --exec KOMENDA [-r]
+  [--debounce MS] [--polling]` — monitorowanie plików i zdarzeń
+  (inotify, fallback polling), komenda po zmianie dostaje
+  $ZLOM_WATCH_PATH. Też `zlom watch`.
+- ZLOM Session: `session list|save|restore|show|delete|mux
+  <nazwa>` — sesje terminala: cwd, env (bez sekretów), aliasy
+  i historia w `~/.zlom/sessions/<nazwa>.rdza`, integracja
+  z multiplekserem mux. Też `zlom session`.
+- ZLOM Sysmon: `sysmon [--json] [--top] [--cpu-max PCT]
+  [--mem-max PCT] [--disk-max PCT]` — monitoring systemu z /proc:
+  CPU, RAM, dysk, sieć, procesy; przekroczenie progu daje ALERT
+  i status 2. Też `zlom sysmon`.

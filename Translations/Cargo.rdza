@@ -1,0 +1,7 @@
+# Manifest natywny COLA (bez TOML). Zależności rejestrowe cargo
+# nie są jeszcze rozwiązywane natywnie; patrz docs/cola-native.md.
+package {
+    name = "translations"
+    version = "0.3.0"
+    edition = "2021"
+}

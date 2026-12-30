@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- ZLOM 0.5.1: Plugin API 2.0 hardening (host.fs/host.exec),
+  regression tests, CI ready to enable when minutes return.
 - Security audit of all programs (SECURITY.en.md, docs/audit.md
   per program) and user-chosen sandbox --sandbox=full|limits|off
   in ZLOM and RDZA/COLA, never a silent isolation downgrade.
@@ -170,3 +172,4 @@ zero external dependencies, code in `Programs/`.
 
 Known limits: no job control / SIGINT handling, no completion,
 no functions, loops, if, command substitution, or arithmetic.
+- Platforms: android-arm, android-arm64/aarch64, termux-arm/aarch64, linux-x86_64/amd64, linux-i386; shared platform module, zlom --platform, cola --target, rdza platforms, swapsrv platform, CI matrix.

@@ -80,7 +80,8 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
             "translate", "tui", "unhold", "update", "upgrade", "verify", "why",
         ],
         "swapsrv" => &["get", "info", "list", "put", "serve"],
-        "zlom" => &["mux"],
+        "zlom" => &["doctor", "mux", "session", "sysmon", "watch"],
+        "session" => &["delete", "list", "mux", "restore", "save", "show"],
         "mux" => &["attach", "detach", "kill", "list", "new"],
         "plugin" => &["disable", "enable", "info", "install", "list", "run"],
         "tor" => &["off", "on", "status"],
@@ -104,6 +105,10 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
 /// zwracamy tylko --help/--version, gdy słowo zaczyna się od --.
 pub fn flags(command: &str) -> &'static [&'static str] {
     match command {
+        "doctor" => &["--fix", "--help", "--json"],
+        "watch" => &["--debounce", "--exec", "--help", "--interval", "--max-events", "--polling", "--recursive", "--timeout", "-r"],
+        "session" => &["--help", "--mux"],
+        "sysmon" => &["--count", "--cpu-max", "--disk-max", "--help", "--interval", "--json", "--mem-max", "--top"],
         "ls" => &["-a", "-d", "-h", "-l", "-r", "-R", "-S", "-t", "--all", "--color", "--help"],
         "cp" | "mv" => &["-f", "-i", "-n", "-r", "-u", "-v", "--help"],
         "rm" => &["-f", "-i", "-r", "-v", "--help"],

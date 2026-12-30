@@ -49,6 +49,11 @@ pub const MAX_PLUGIN_FILES: usize = 512;
 pub const MAX_PLUGIN_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub const MAX_FS_BYTES: usize = 1024 * 1024;
+pub const MAX_EXEC_OUTPUT_BYTES: usize = 256 * 1024;
+pub const MAX_EXEC_ARGV: usize = 64;
+pub const MAX_EXEC_ARG_BYTES: usize = 4096;
+pub const MAX_LOG_BYTES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Minimalny JSON (zero zależności): parser + serializacja.
@@ -356,6 +361,9 @@ pub struct Permissions {
     pub fs_write: Vec<String>,
     pub network: bool,
     pub exec: bool,
+    /// Pusta = dowolny program przy exec=true (zgodność wsteczna);
+    /// niepusta = allowlista nazw bazowych albo ścieżek bezwzględnych.
+    pub exec_allow: Vec<String>,
     pub env: Vec<String>,
 }
 
@@ -446,6 +454,23 @@ pub fn parse_manifest(content: &str, dir: &Path) -> Result<Manifest, String> {
         permissions.fs_write = block_list(perms, "fs_write");
         permissions.network = perms.get_bool("network").unwrap_or(false);
         permissions.exec = perms.get_bool("exec").unwrap_or(false);
+        permissions.exec_allow = block_list(perms, "exec_allow");
+        for prefix in permissions.fs_read.iter().chain(&permissions.fs_write) {
+            validate_permission_prefix(prefix)?;
+        }
+        for name in &permissions.env {
+            if name.is_empty()
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || name.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return Err(format!("plugin.rdza: nieprawidłowa nazwa env: {name}"));
+            }
+        }
+        for program in &permissions.exec_allow {
+            if program.is_empty() || program.contains('\0') {
+                return Err("plugin.rdza: nieprawidłowy wpis exec_allow".to_string());
+            }
+        }
         permissions.env = block_list(perms, "env");
     }
     let native_trust = block.get_bool("native_trust").unwrap_or(false);
@@ -590,17 +615,134 @@ fn canonical_for_check(path: &Path) -> Option<PathBuf> {
 /// Czy ścieżka mieści się w zadeklarowanych prefiksach uprawnień.
 /// Prefiks też kanonizujemy, więc symlink nie wyprowadzi poza zakres.
 pub fn path_allowed(path: &str, prefixes: &[String], home: &str) -> bool {
-    let target = expand_home(path, home);
-    let Some(target) = canonical_for_check(&target) else {
-        return false;
+    resolve_allowed_path(path, prefixes, home).is_some()
+}
+
+/// Prefiks uprawnienia musi być bezwzględny albo ~/... i nie może
+/// obejmować całego systemu ani całego HOME (zbyt szerokie).
+fn validate_permission_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.is_empty() || prefix.contains('\0') {
+        return Err("plugin.rdza: pusty prefiks uprawnień fs".to_string());
+    }
+    let broad = matches!(prefix, "/" | "~" | "~/" | "/home" | "/etc" | "/usr");
+    if broad {
+        return Err(format!(
+            "plugin.rdza: prefiks uprawnień fs zbyt szeroki: {prefix}"
+        ));
+    }
+    if !(prefix.starts_with('/') || prefix.starts_with("~/")) {
+        return Err(format!(
+            "plugin.rdza: prefiks uprawnień fs musi być bezwzględny albo ~/...: {prefix}"
+        ));
+    }
+    if Path::new(prefix)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "plugin.rdza: prefiks uprawnień fs zawiera ..: {prefix}"
+        ));
+    }
+    Ok(())
+}
+
+/// Rozwiązuje ścieżkę do postaci kanonicznej i sprawdza prefiksy.
+/// Ścieżka względna jest rozwiązywana względem HOME (nie cwd powłoki),
+/// więc plugin nie zależy od bieżącego katalogu użytkownika.
+/// Zwraca kanoniczną ścieżkę docelową do dalszych operacji — operacje
+/// wykonujemy na niej, nie na surowym wejściu pluginu.
+pub fn resolve_allowed_path(path: &str, prefixes: &[String], home: &str) -> Option<PathBuf> {
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    let raw = expand_home(path, home);
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        Path::new(home).join(raw)
     };
-    prefixes.iter().any(|prefix| {
+    let target = canonical_for_check(&joined)?;
+    let allowed = prefixes.iter().any(|prefix| {
+        if validate_permission_prefix(prefix).is_err() {
+            return false;
+        }
         let prefix_path = expand_home(prefix, home);
         match std::fs::canonicalize(&prefix_path) {
             Ok(real) => target == real || target.starts_with(&real),
             Err(_) => false,
         }
-    })
+    });
+    allowed.then_some(target)
+}
+
+const O_NOFOLLOW: i32 = 0o400000;
+const O_CLOEXEC: i32 = 0o2000000;
+
+/// Odczyt host.fs.read: O_NOFOLLOW na kanonicznej ścieżce (wyścig
+/// podmiany ostatniego komponentu na symlink kończy się błędem),
+/// tylko plik regularny, limit rozmiaru, UTF-8.
+fn host_fs_read(target: &Path) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+        .open(target)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("nie jest plikiem regularnym".to_string());
+    }
+    if meta.len() > MAX_FS_BYTES as u64 {
+        return Err(format!("plik za duży (limit {MAX_FS_BYTES} B)"));
+    }
+    let mut buf = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take((MAX_FS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > MAX_FS_BYTES {
+        return Err(format!("plik za duży (limit {MAX_FS_BYTES} B)"));
+    }
+    String::from_utf8(buf).map_err(|_| "plik nie jest UTF-8".to_string())
+}
+
+/// Zapis host.fs.write: limit rozmiaru, zapis atomowy przez plik
+/// tymczasowy O_EXCL|O_NOFOLLOW 0600 w tym samym katalogu + rename.
+/// Rename podmienia symlink, nie podąża za nim; katalog docelowy
+/// odrzucamy. Rodzica kanonizujemy ponownie tuż przed zapisem.
+fn host_fs_write(target: &Path, content: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if content.len() > MAX_FS_BYTES {
+        return Err(format!("treść za duża (limit {MAX_FS_BYTES} B)"));
+    }
+    if target.is_dir() {
+        return Err("cel jest katalogiem".to_string());
+    }
+    let parent = target.parent().ok_or("brak katalogu nadrzędnego")?;
+    let parent_real = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    let name = target.file_name().ok_or("brak nazwy pliku")?;
+    let final_path = parent_real.join(name);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent_real.join(format!(".zlom-plugin-{}-{seq}.tmp", std::process::id()));
+    let result = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&tmp, &final_path).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -911,7 +1053,13 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
     let perms = &ctx.manifest.permissions;
     match method {
         "host.log" => {
-            let text = params.get("message").and_then(Json::as_str).unwrap_or("");
+            let raw = params.get("message").and_then(Json::as_str).unwrap_or("");
+            // Sanityzacja: bez sekwencji sterujących terminala, limit długości.
+            let text: String = raw
+                .chars()
+                .take(MAX_LOG_BYTES)
+                .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+                .collect();
             let _ = writeln!(err, "plugin {}: {text}", ctx.manifest.name);
             rpc_result(&id, Json::Null)
         }
@@ -931,14 +1079,14 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
         }
         "host.fs.read" => {
             let path = params.get("path").and_then(Json::as_str).unwrap_or("");
-            if !path_allowed(path, &perms.fs_read, &ctx.home) {
+            let Some(target) = resolve_allowed_path(path, &perms.fs_read, &ctx.home) else {
                 return rpc_error(
                     &id,
                     -32001,
                     &format!("brak uprawnienia fs_read: {path}"),
                 );
-            }
-            match std::fs::read_to_string(expand_home(path, &ctx.home)) {
+            };
+            match host_fs_read(&target) {
                 Ok(content) => rpc_result(&id, Json::Str(content)),
                 Err(e) => rpc_error(&id, -32002, &format!("fs.read {path}: {e}")),
             }
@@ -946,14 +1094,14 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
         "host.fs.write" => {
             let path = params.get("path").and_then(Json::as_str).unwrap_or("");
             let content = params.get("content").and_then(Json::as_str).unwrap_or("");
-            if !path_allowed(path, &perms.fs_write, &ctx.home) {
+            let Some(target) = resolve_allowed_path(path, &perms.fs_write, &ctx.home) else {
                 return rpc_error(
                     &id,
                     -32001,
                     &format!("brak uprawnienia fs_write: {path}"),
                 );
-            }
-            match std::fs::write(expand_home(path, &ctx.home), content) {
+            };
+            match host_fs_write(&target, content) {
                 Ok(()) => rpc_result(&id, Json::Null),
                 Err(e) => rpc_error(&id, -32002, &format!("fs.write {path}: {e}")),
             }
@@ -967,17 +1115,29 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
                 );
             }
             let argv: Vec<String> = match params.get("argv") {
-                Some(Json::Arr(items)) => items
-                    .iter()
-                    .filter_map(|i| i.as_str().map(str::to_string))
-                    .collect(),
+                Some(Json::Arr(items)) => {
+                    let mut out = Vec::new();
+                    for item in items {
+                        match item.as_str() {
+                            Some(text) => out.push(text.to_string()),
+                            None => {
+                                return rpc_error(
+                                    &id,
+                                    -32602,
+                                    "host.exec: argv musi być listą stringów",
+                                )
+                            }
+                        }
+                    }
+                    out
+                }
                 _ => Vec::new(),
             };
-            if argv.is_empty() {
-                return rpc_error(&id, -32602, "host.exec: pusty argv");
+            if let Err(e) = validate_exec_argv(&argv, &perms.exec_allow) {
+                return rpc_error(&id, -32001, &e);
             }
             let remaining = ctx.deadline.saturating_duration_since(Instant::now());
-            match run_host_exec(&argv, remaining) {
+            match run_host_exec(&argv, remaining, &ctx.home, &ctx.manifest.dir) {
                 Ok((status, output)) => rpc_result(
                     &id,
                     Json::Obj(vec![
@@ -992,38 +1152,156 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
     }
 }
 
-fn run_host_exec(argv: &[String], timeout: Duration) -> Result<(i32, String), String> {
-    let mut child = Command::new(&argv[0])
+/// Walidacja argv host.exec: limity, brak NUL, allowlista programów.
+pub fn validate_exec_argv(argv: &[String], allow: &[String]) -> Result<(), String> {
+    if argv.is_empty() {
+        return Err("host.exec: pusty argv".to_string());
+    }
+    if argv.len() > MAX_EXEC_ARGV {
+        return Err(format!("host.exec: za dużo argumentów (limit {MAX_EXEC_ARGV})"));
+    }
+    for arg in argv {
+        if arg.len() > MAX_EXEC_ARG_BYTES || arg.contains('\0') {
+            return Err("host.exec: argument za długi albo zawiera NUL".to_string());
+        }
+    }
+    if !allow.is_empty() {
+        let program = &argv[0];
+        let base = Path::new(program)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ok = allow.iter().any(|entry| entry == program || entry == &base);
+        if !ok {
+            return Err(format!(
+                "host.exec: program {program} poza allowlistą exec_allow"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rozwiązuje program host.exec: ścieżka bezwzględna albo goła nazwa
+/// szukana tylko w absolutnych katalogach PATH (bez cwd). Ścieżki
+/// względne ze slashem odrzucamy (podmiana binarki z cwd pluginu).
+fn resolve_exec_program(program: &str) -> Result<PathBuf, String> {
+    if program.contains('/') {
+        let path = Path::new(program);
+        if !path.is_absolute() {
+            return Err(format!("host.exec: program musi być bezwzględny: {program}"));
+        }
+        let real = std::fs::canonicalize(path)
+            .map_err(|e| format!("host.exec {program}: {e}"))?;
+        if !real.is_file() {
+            return Err(format!("host.exec: nie plik: {program}"));
+        }
+        return Ok(real);
+    }
+    find_in_path(Some("/usr/local/bin:/usr/bin:/bin"), program)
+        .ok_or_else(|| format!("host.exec: nie znaleziono programu: {program}"))
+}
+
+fn drain_capped<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if kept.len() < MAX_EXEC_OUTPUT_BYTES {
+                        let take = (MAX_EXEC_OUTPUT_BYTES - kept.len()).min(n);
+                        kept.extend_from_slice(&chunk[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                    // Dalej drenujemy, żeby dziecko nie zablokowało się
+                    // na pełnym potoku przy dużym wyjściu.
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send((kept, truncated));
+    });
+    rx
+}
+
+/// host.exec: czyste środowisko (PATH/HOME/LANG/TERM), cwd = katalog
+/// pluginu, własna grupa procesów zabijana przy timeout, stdout i
+/// stderr drenowane równolegle z limitem (bez deadlocka potoku).
+fn run_host_exec(
+    argv: &[String],
+    timeout: Duration,
+    home: &str,
+    plugin_dir: &Path,
+) -> Result<(i32, String), String> {
+    if timeout.is_zero() {
+        return Err("host.exec: timeout pluginu".to_string());
+    }
+    let program = resolve_exec_program(&argv[0])?;
+    let mut command = Command::new(&program);
+    command
         .args(&argv[1..])
+        .env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", home)
+        .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into()))
+        .env("TERM", std::env::var("TERM").unwrap_or_else(|_| "dumb".into()))
+        .current_dir(plugin_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            crate::sys::reset_child_signals();
+            crate::sys::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| format!("host.exec {}: {e}", argv[0]))?;
+    let out_rx = drain_capped(child.stdout.take().expect("stdout piped"));
+    let err_rx = drain_capped(child.stderr.take().expect("stderr piped"));
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut output = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout
-                        .by_ref()
-                        .take(256 * 1024)
-                        .read_to_string(&mut output);
-                }
-                return Ok((status.code().unwrap_or(127), output));
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    kill_child_group(&child);
+                    std::thread::sleep(Duration::from_millis(100));
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err("host.exec: timeout pluginu".to_string());
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => return Err(format!("host.exec: {e}")),
         }
+    };
+    let (out_bytes, out_trunc) = out_rx.recv().unwrap_or_default();
+    let (err_bytes, err_trunc) = err_rx.recv().unwrap_or_default();
+    let mut output = String::from_utf8_lossy(&out_bytes).to_string();
+    if !err_bytes.is_empty() {
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&String::from_utf8_lossy(&err_bytes));
     }
+    if out_trunc || err_trunc {
+        output.push_str(&format!(
+            "\n[host.exec: wyjście przycięte do {MAX_EXEC_OUTPUT_BYTES} B na strumień]"
+        ));
+    }
+    Ok((status.code().unwrap_or(127), output))
 }
 
 fn kill_child_group(child: &Child) {
@@ -1896,4 +2174,121 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&home);
     }
+    #[test]
+    fn fs_symlink_and_bypass_regression() {
+        let home = temp_home("symlink");
+        let home_s = home.to_string_lossy().to_string();
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        write600(&home.join("sekret.txt"), "sekret");
+        write600(&home.join("docs/a.txt"), "jawne");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join("sekret.txt"), home.join("docs/link.txt")).unwrap();
+        let prefixes = vec!["~/docs".to_string()];
+        // Symlink wewnątrz prefiksu wskazujący poza: kanonizacja odrzuca.
+        assert!(resolve_allowed_path("~/docs/link.txt", &prefixes, &home_s).is_none());
+        assert!(resolve_allowed_path("~/docs/%2e%2e/sekret.txt", &prefixes, &home_s).is_none()
+            || resolve_allowed_path("~/docs/%2e%2e/sekret.txt", &prefixes, &home_s)
+                .is_some_and(|p| p.starts_with(home.join("docs"))));
+        assert!(resolve_allowed_path("~/docs/../sekret.txt", &prefixes, &home_s).is_none());
+        assert!(resolve_allowed_path("/etc/passwd", &prefixes, &home_s).is_none());
+        // Zapis przez symlink nie nadpisuje celu poza prefiksem:
+        // resolve odrzuca, więc host_fs_write w ogóle nie startuje.
+        assert!(resolve_allowed_path("~/docs/link.txt", &prefixes, &home_s).is_none());
+        // Zbyt szerokie prefiksy odrzucane w manifeście.
+        for broad in ["/", "~", "~/"] {
+            let bad = MANIFEST.replace("~/docs", broad);
+            assert!(parse_manifest(&bad, Path::new("/tmp/x")).is_err(), "{broad}");
+        }
+        let relative = MANIFEST.replace("~/docs", "docs");
+        assert!(parse_manifest(&relative, Path::new("/tmp/x")).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn fs_read_write_limits_and_atomic() {
+        let home = temp_home("fslimits");
+        let home_s = home.to_string_lossy().to_string();
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        let prefixes = vec!["~/docs".to_string()];
+        let target = resolve_allowed_path("~/docs/nowy.txt", &prefixes, &home_s).unwrap();
+        host_fs_write(&target, "tresc").unwrap();
+        assert_eq!(host_fs_read(&target).unwrap(), "tresc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Za duża treść i za duży plik.
+        let big = "x".repeat(MAX_FS_BYTES + 1);
+        assert!(host_fs_write(&target, &big).is_err());
+        std::fs::write(home.join("docs/duzy.txt"), &big).unwrap();
+        let big_target = resolve_allowed_path("~/docs/duzy.txt", &prefixes, &home_s).unwrap();
+        assert!(host_fs_read(&big_target).is_err());
+        // Katalog jako cel odrzucany.
+        assert!(host_fs_write(&home.join("docs"), "x").is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn exec_allowlist_and_validation() {
+        let allow = vec!["echo".to_string()];
+        assert!(validate_exec_argv(&["echo".into(), "x".into()], &allow).is_ok());
+        assert!(validate_exec_argv(&["sh".into(), "-c".into(), "id".into()], &allow).is_err());
+        assert!(validate_exec_argv(&[], &allow).is_err());
+        let many: Vec<String> = (0..MAX_EXEC_ARGV + 1).map(|_| "x".to_string()).collect();
+        assert!(validate_exec_argv(&many, &[]).is_err());
+        assert!(validate_exec_argv(&["echo".into(), "x".repeat(MAX_EXEC_ARG_BYTES + 1)], &[]).is_err());
+        // Ścieżka względna ze slashem odrzucana przy rozwiązywaniu.
+        assert!(resolve_exec_program("./echo").is_err());
+        assert!(resolve_exec_program("../bin/echo").is_err());
+    }
+
+    #[test]
+    fn exec_large_output_no_deadlock() {
+        // 2 MB na stdout i stderr: drenowanie równoległe, przycięcie.
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "head -c 2000000 /dev/zero | tr '\\0' a; head -c 2000000 /dev/zero | tr '\\0' b >&2"
+                .to_string(),
+        ];
+        let start = Instant::now();
+        let (status, output) = run_host_exec(
+            &argv,
+            Duration::from_secs(20),
+            "/tmp",
+            Path::new("/tmp"),
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        assert!(output.len() <= 2 * MAX_EXEC_OUTPUT_BYTES + 200);
+        assert!(output.contains("przycięte"));
+        assert!(start.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn exec_timeout_kills_group() {
+        let argv = vec!["sh".to_string(), "-c".to_string(), "sleep 30".to_string()];
+        let start = Instant::now();
+        let result = run_host_exec(&argv, Duration::from_millis(300), "/tmp", Path::new("/tmp"));
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn exec_env_is_clean() {
+        std::env::set_var("ZLOM_TEST_SECRET", "nie-wolno");
+        let argv = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo \"secret=${ZLOM_TEST_SECRET:-brak} home=$HOME\"".to_string(),
+        ];
+        let (status, output) =
+            run_host_exec(&argv, Duration::from_secs(10), "/tmp", Path::new("/tmp")).unwrap();
+        assert_eq!(status, 0);
+        assert!(output.contains("secret=brak"), "{output}");
+        std::env::remove_var("ZLOM_TEST_SECRET");
+    }
 }
+

@@ -1,6 +1,6 @@
 # ZLOM — a shell in Rust
 
-ZLOM 0.5.0 is a bash/sh-style shell written entirely in Rust,
+ZLOM 0.5.1 is a bash/sh-style shell written entirely in Rust,
 zero external dependencies beyond this repository's own
 `Translations` crate. Signals, process groups and termios go
 through hand-written FFI; it builds offline (Linux, Termux).
@@ -69,3 +69,23 @@ timeout, resource limits and optional clean env, no file/network
 isolation. `off` = explicit no sandbox. The destructive-command
 guard is a seatbelt, not a sandbox. Details:
 [docs/audit.md](docs/audit.md).
+
+Tools:
+
+- ZLOM Doctor: `doctor [--json] [--fix]` — diagnostics of the
+  whole RDZA environment: rdza/cola/swapsrv/translate presence
+  and versions, configs, platform, tor, PATH, permissions, disk,
+  fix suggestions; `--fix` creates work directories and repairs
+  config chmod. Also `zlom doctor`.
+- ZLOM Watch: `watch <path...> --exec COMMAND [-r]
+  [--debounce MS] [--polling]` — file/event monitoring (inotify,
+  polling fallback), the command gets $ZLOM_WATCH_PATH. Also
+  `zlom watch`.
+- ZLOM Session: `session list|save|restore|show|delete|mux
+  <name>` — terminal sessions: cwd, env (no secrets), aliases and
+  history in `~/.zlom/sessions/<name>.rdza`, mux integration.
+  Also `zlom session`.
+- ZLOM Sysmon: `sysmon [--json] [--top] [--cpu-max PCT]
+  [--mem-max PCT] [--disk-max PCT]` — system monitoring from
+  /proc: CPU, RAM, disk, network, processes; threshold breach
+  prints ALERT and exits 2. Also `zlom sysmon`.
