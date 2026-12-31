@@ -1,3 +1,5 @@
+[ENGLISH](https://gitlab.com/c4hwdp-group/ZLOM-Rust-shell/-/blob/main/CHANGELOG.en.md?ref_type=heads)
+
 # ZLOM — powłoka w Rust
 
 ZLOM to powłoka w stylu bash/sh, w całości napisana w Rust.
