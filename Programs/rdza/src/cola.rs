@@ -139,6 +139,7 @@ pub enum Route {
     Chimera(Vec<String>),
     Maltego(Vec<String>),
     Doctor(Vec<String>),
+    Watch(Vec<String>),
     Help(Option<String>),
     InstallAlias,
     Error(String),
@@ -152,8 +153,17 @@ fn is_var(arg: &str) -> bool {
     })
 }
 
+/// Argumenty przed `--`: po `--` idą do programu użytkownika
+/// i nie mogą zmieniać routingu (np. `cola run -- --release`).
+fn before_dashdash(args: &[String]) -> &[String] {
+    match args.iter().position(|a| a == "--") {
+        Some(pos) => &args[..pos],
+        None => args,
+    }
+}
+
 fn has_cargo_flag(args: &[String]) -> bool {
-    args.iter().any(|a| {
+    before_dashdash(args).iter().any(|a| {
         CARGO_FLAGS.contains(&a.as_str())
             || CARGO_FLAGS.iter().any(|f| a.starts_with(&format!("{f}=")))
     })
@@ -167,6 +177,10 @@ pub fn map_target_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0;
     while i < args.len() {
+        if args[i] == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
         if args[i] == "--target" {
             if let Some(v) = args.get(i + 1) {
                 if let Some(p) = crate::platform::Platform::parse(v) {
@@ -210,6 +224,7 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
     let rest = &args[1..];
     match cmd {
         "doctor" => return Route::Doctor(rest.to_vec()),
+        "watch" => return Route::Watch(rest.to_vec()),
         "chimera" => return Route::Chimera(rest.to_vec()),
         "maltego" => return Route::Maltego(rest.to_vec()),
         "apk" => {
@@ -239,20 +254,36 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
     if cmd == "-f" || is_var(cmd) {
         return Route::Make(args.to_vec());
     }
-    if args.iter().any(|a| is_var(a)) && project.makefile && !project.cargo_toml {
+    if before_dashdash(args).iter().any(|a| is_var(a)) && project.makefile && !project.cargo_toml {
         return Route::Make(args.to_vec());
     }
     if CARGO_COMMANDS.contains(&cmd) {
-        if cmd == "publish" && !rest.iter().any(|a| a == "--yes" || a == "--dry-run") {
+        if cmd == "publish"
+            && !before_dashdash(rest)
+                .iter()
+                .any(|a| a == "--yes" || a == "--dry-run")
+        {
             return Route::Error(
                 "cola publish: publikacja jest nieodwracalna; dodaj --yes (albo --dry-run do próby)".into(),
             );
         }
-        let cleaned: Vec<String> = args.iter().filter(|a| *a != "--yes").cloned().collect();
+        let mut cleaned: Vec<String> = Vec::with_capacity(args.len());
+        let mut literal = false;
+        for arg in args {
+            if arg == "--" {
+                literal = true;
+            }
+            // --yes to flaga cola, nie cargo: zdejmij ją tylko
+            // sprzed `--`; po `--` należy do użytkownika.
+            if arg == "--yes" && !literal {
+                continue;
+            }
+            cleaned.push(arg.clone());
+        }
         return Route::Cargo(cleaned);
     }
     if SHARED_COMMANDS.contains(&cmd) {
-        if rest.iter().any(|a| a == "--apk") {
+        if before_dashdash(rest).iter().any(|a| a == "--apk") {
             let action = match cmd {
                 "build" => "build",
                 "check" => "check",
@@ -263,7 +294,17 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
                     ))
                 }
             };
-            let extra: Vec<String> = rest.iter().filter(|a| *a != "--apk").cloned().collect();
+            let mut extra: Vec<String> = Vec::new();
+            let mut literal = false;
+            for arg in rest {
+                if arg == "--" {
+                    literal = true;
+                }
+                if arg == "--apk" && !literal {
+                    continue;
+                }
+                extra.push(arg.clone());
+            }
             return Route::Apk(action.into(), extra);
         }
         if has_cargo_flag(rest) {
@@ -292,21 +333,48 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
     Route::Cargo(args.to_vec())
 }
 
-/// Wyciąga -C/--dir z argumentów; reszta bez zmian.
-fn split_root(args: &[String]) -> (PathBuf, Vec<String>) {
+/// Wyciąga -C/--dir (też `-Cdir` i `--dir=dir`) z argumentów;
+/// reszta bez zmian. Po `--` nic nie wyciągamy: `cola run -- -C x`
+/// przekazuje `-C x` programowi. Brak wartości to błąd, nie ciche
+/// przekazanie `-C` dalej do cargo/make.
+fn split_root(args: &[String]) -> Result<(PathBuf, Vec<String>), String> {
     let mut root = PathBuf::from(".");
     let mut rest = Vec::new();
+    let mut literal = false;
     let mut i = 0;
     while i < args.len() {
-        if (args[i] == "-C" || args[i] == "--dir") && i + 1 < args.len() {
-            root = PathBuf::from(&args[i + 1]);
+        let arg = &args[i];
+        if literal {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            literal = true;
+            rest.push(arg.clone());
+            i += 1;
+        } else if arg == "-C" || arg == "--dir" {
+            let value = args
+                .get(i + 1)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("cola: {arg} requires a directory"))?;
+            root = PathBuf::from(value);
             i += 2;
+        } else if let Some(value) = arg.strip_prefix("--dir=") {
+            if value.is_empty() {
+                return Err("cola: --dir requires a directory".into());
+            }
+            root = PathBuf::from(value);
+            i += 1;
+        } else if arg.len() > 2 && arg.starts_with("-C") {
+            root = PathBuf::from(&arg[2..]);
+            i += 1;
         } else {
-            rest.push(args[i].clone());
+            rest.push(arg.clone());
             i += 1;
         }
     }
-    (root, rest)
+    Ok((root, rest))
 }
 
 fn find_tool(env_key: &str, name: &str) -> Option<PathBuf> {
@@ -403,6 +471,10 @@ MODUŁY:
                            rustdoc/make/cc, targety, manifest/
                            workspace, SWAPSRV; kod 1 tylko przy FAIL
   cola chimera             Chimera CI z bloku chimera w Cola.rdza
+  cola watch [--once] [--interval 500ms] [--command check|build|test]
+                           [--path ŚCIEŻKA]... [-- ARGUMENTY]
+                           obserwuje pliki projektu i ponawia komendę
+                           po zmianie (cola watch --help)
   cola maltego export      encje i transformy Maltego
   cola --install-alias     jak postawić cola w miejscu cargo
   cola --sandbox=full|limits|off <KOMENDA>
@@ -450,6 +522,10 @@ MODULES:
                            rustdoc/make/cc, targets, manifest/
                            workspace, SWAPSRV; exit 1 only on FAIL
   cola chimera             Chimera CI from the chimera block
+  cola watch [--once] [--interval 500ms] [--command check|build|test]
+                           [--path PATH]... [-- ARGS]
+                           watch project files, re-run command on
+                           change (cola watch --help)
   cola maltego export      Maltego entities and transforms
   cola --install-alias     put cola in place of cargo
   cola --sandbox=full|limits|off <COMMAND>
@@ -480,6 +556,81 @@ fn install_alias_text() -> String {
         .to_string()
 }
 
+fn watch_english() -> bool {
+    std::env::var("COLA_LANG").as_deref() == Ok("en")
+        || std::env::var("LANG")
+            .map(|l| l.starts_with("en"))
+            .unwrap_or(false)
+}
+
+/// `cola watch [--once] [--interval CZAS] [--command KOMENDA]
+/// [--path ŚCIEŻKA]... [-- ARGUMENTY]`: komenda cola (check/build/
+/// test/run/clean) idzie przez ten sam routing co ręczne wywołanie
+/// (native/deskryptor/cargo/make), komenda ze spacjami przez shell.
+/// Zwraca kod ostatniego uruchomienia.
+pub fn watch_command(root: &Path, args: &[String]) -> Result<i32, String> {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        if watch_english() {
+            println!("{}", crate::watch::WATCH_HELP_EN);
+        } else {
+            println!("{}", crate::watch::WATCH_HELP_PL);
+        }
+        return Ok(0);
+    }
+    let opts = crate::watch::parse_watch_args(args)?;
+    if !root.is_dir() {
+        return Err(format!("cola watch: {} is not a directory", root.display()));
+    }
+    // Walidacja ścieżek przed pierwszym uruchomieniem komendy:
+    // literówka w --path ma być błędem od razu, nie po buildzie.
+    crate::watch::snapshot(root, &opts.paths)?;
+    if !opts.once {
+        eprintln!(
+            "[cola watch] watching {} (every {:?}), command: {}; Ctrl-C to stop",
+            root.display(),
+            opts.interval,
+            opts.command
+        );
+    }
+    let command = opts.command.clone();
+    let extra = opts.extra_args.clone();
+    let root_owned = root.to_path_buf();
+    let mut runner = move || -> Result<i32, String> {
+        if command.contains(char::is_whitespace) {
+            // Komenda shella użytkownika, w katalogu projektu.
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut cmd = Command::new("cmd");
+                cmd.args(["/C", &command]);
+                cmd
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", &command]);
+                cmd
+            };
+            let status = cmd
+                .args(&extra)
+                .current_dir(&root_owned)
+                .status()
+                .map_err(|e| format!("cola watch: cannot run shell command: {e}"))?;
+            return Ok(status.code().unwrap_or(1));
+        }
+        let mut nested = vec![
+            "-C".to_string(),
+            root_owned.to_string_lossy().into_owned(),
+            command.clone(),
+        ];
+        nested.extend(extra.iter().cloned());
+        cola_command(&nested)
+    };
+    crate::watch::run_watch(root, &opts, None, &mut runner)
+}
+
 /// Program `cola`: komendy cargo, make, deskryptora i modułów.
 /// Zwraca kod wyjścia delegowanego narzędzia.
 pub fn cola_command(args: &[String]) -> Result<i32, String> {
@@ -488,7 +639,7 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
         std::env::set_var("RDZA_SANDBOX", mode.as_str());
         std::env::set_var("RDZA_SANDBOX_CLI", "1");
     }
-    let (root, rest) = split_root(&args);
+    let (root, rest) = split_root(&args)?;
     let project = ProjectKind::detect(&root);
     // Konflikt języka: obcy entrypoint bez Cargo.toml — cola
     // build|run|test|check tłumaczy go na Rust automatycznie
@@ -557,6 +708,7 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
             apk_command_root(&apk_args, &root).map(|()| 0)
         }
         Route::Doctor(extra) => crate::native::doctor_command(&root, &extra),
+        Route::Watch(extra) => watch_command(&root, &extra),
         Route::Chimera(extra) => {
             let mut a = extra;
             a.push("--dir".into());
@@ -564,12 +716,18 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
             chimera_command(&a).map(|()| 0)
         }
         Route::Maltego(extra) => maltego_command(&extra).map(|()| 0),
-        Route::Help(_) => {
-            if std::env::var("COLA_LANG").as_deref() == Ok("en")
+        Route::Help(topic) => {
+            let english = std::env::var("COLA_LANG").as_deref() == Ok("en")
                 || std::env::var("LANG")
                     .map(|l| l.starts_with("en"))
-                    .unwrap_or(false)
-            {
+                    .unwrap_or(false);
+            if topic.as_deref() == Some("watch") {
+                if english {
+                    println!("{}", crate::watch::WATCH_HELP_EN);
+                } else {
+                    println!("{}", crate::watch::WATCH_HELP_PL);
+                }
+            } else if english {
                 println!("{HELP_EN}");
             } else {
                 println!("{HELP_PL}");
@@ -603,7 +761,9 @@ pub fn clean(root: &Path) -> Result<(), String> {
 }
 
 fn dir_arg(args: &[String]) -> PathBuf {
-    split_root(args).0
+    split_root(args)
+        .map(|(root, _)| root)
+        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// Entrypoint w obcym języku (main.py, main.rb, ...) tłumaczy na Rust
@@ -704,7 +864,7 @@ fn find_apk(root: &Path) -> Option<PathBuf> {
 
 /// `cola apk build|check|install|run [--dir KATALOG]`
 pub fn apk_command(args: &[String]) -> Result<(), String> {
-    let (root, rest) = split_root(args);
+    let (root, rest) = split_root(args)?;
     apk_command_root(&rest, &root)
 }
 
@@ -1098,6 +1258,57 @@ mod tests {
             Route::Doctor(args(&["--offline"]))
         );
         assert!(HELP_PL.contains("cola doctor") && HELP_EN.contains("cola doctor"));
+    }
+
+    #[test]
+    fn watch_route_and_help() {
+        assert_eq!(
+            route(&args(&["watch", "--once"]), proj(false, true, false)),
+            Route::Watch(args(&["--once"]))
+        );
+        assert_eq!(
+            route(&args(&["help", "watch"]), proj(false, true, false)),
+            Route::Help(Some("watch".into()))
+        );
+        assert!(HELP_PL.contains("cola watch") && HELP_EN.contains("cola watch"));
+        assert!(crate::watch::WATCH_HELP_PL.contains("--once"));
+        assert!(crate::watch::WATCH_HELP_EN.contains("--interval"));
+    }
+
+    #[test]
+    fn split_root_stops_at_dashdash() {
+        // Regresja: `cola run -- -C x` gubiło argumenty programu.
+        let (root, rest) = split_root(&args(&["run", "--", "-C", "x"])).unwrap();
+        assert_eq!(root, PathBuf::from("."));
+        assert_eq!(rest, args(&["run", "--", "-C", "x"]));
+        let (root, rest) = split_root(&args(&["-C", "proj", "build"])).unwrap();
+        assert_eq!(root, PathBuf::from("proj"));
+        assert_eq!(rest, args(&["build"]));
+        let (root, _) = split_root(&args(&["--dir=proj", "check"])).unwrap();
+        assert_eq!(root, PathBuf::from("proj"));
+        let (root, _) = split_root(&args(&["-Cproj", "check"])).unwrap();
+        assert_eq!(root, PathBuf::from("proj"));
+        assert!(split_root(&args(&["build", "-C"])).is_err());
+        assert!(split_root(&args(&["--dir="])).is_err());
+    }
+
+    #[test]
+    fn dashdash_args_do_not_change_routing() {
+        // --yes po -- nie jest zgodą na publikację.
+        assert!(matches!(
+            route(&args(&["publish", "--", "--yes"]), proj(false, true, false)),
+            Route::Error(_)
+        ));
+        // VAR=wartość po -- nie robi z komendy celu make.
+        assert_eq!(
+            route(&args(&["run", "--", "FOO=bar"]), proj(false, false, true)),
+            Route::Cargo(args(&["run", "--", "FOO=bar"]))
+        );
+        // --target po -- należy do programu, nie do cola.
+        assert_eq!(
+            map_target_args(&args(&["run", "--", "--target", "termux"])),
+            args(&["run", "--", "--target", "termux"])
+        );
     }
 
     #[test]

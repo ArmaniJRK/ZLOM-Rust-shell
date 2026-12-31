@@ -615,8 +615,8 @@ impl<'a> ArithParser<'a> {
                 }
                 let text: String = self.chars[start..=i].iter().collect();
                 self.pos = i + 1;
-                let word = crate::lexer::lex_fragment(&text)
-                    .map_err(|e| e.message().to_string())?;
+                let word =
+                    crate::lexer::lex_fragment(&text).map_err(|e| e.message().to_string())?;
                 let value = crate::expand::expand_word_single(self.shell, &word);
                 self.value_to_int(&value)
             }
@@ -644,8 +644,8 @@ impl<'a> ArithParser<'a> {
                 }
                 let text: String = self.chars[start..=i].iter().collect();
                 self.pos = i + 1;
-                let word = crate::lexer::lex_fragment(&text)
-                    .map_err(|e| e.message().to_string())?;
+                let word =
+                    crate::lexer::lex_fragment(&text).map_err(|e| e.message().to_string())?;
                 let value = crate::expand::expand_word_single(self.shell, &word);
                 self.value_to_int(&value)
             }
@@ -682,9 +682,7 @@ impl<'a> ArithParser<'a> {
                 if self.peek() == Some('[') {
                     self.pos += 1;
                     if self.shell.is_assoc(&name) {
-                        let key = self
-                            .read_assoc_key()
-                            .ok_or("brak ] w arytmetyce")?;
+                        let key = self.read_assoc_key().ok_or("brak ] w arytmetyce")?;
                         return self.get_lvalue(&LValue::AssocElem(name, key));
                     }
                     let index = self.parse_assign()?;
@@ -700,9 +698,7 @@ impl<'a> ArithParser<'a> {
     fn parse_number(&mut self) -> Result<i64, String> {
         let start = self.pos;
         // 0x.., 0.. (ósemkowa), baza#liczba, zwykła dziesiętna.
-        if self.peek() == Some('0')
-            && matches!(self.peek_at(1), Some('x') | Some('X'))
-        {
+        if self.peek() == Some('0') && matches!(self.peek_at(1), Some('x') | Some('X')) {
             self.pos += 2;
             let digits_start = self.pos;
             while matches!(self.peek(), Some(c) if c.is_ascii_hexdigit()) {
@@ -712,8 +708,15 @@ impl<'a> ArithParser<'a> {
             if text.is_empty() {
                 return Err("zła liczba szesnastkowa".to_string());
             }
-            return i64::from_str_radix(&text, 16)
-                .map_err(|_| format!("zła liczba: 0x{text}"));
+            // Przepełnienie zawija się modulo 2^64 jak w bashu
+            // (0xffffffffffffffff = -1), nie jest błędem.
+            let mut value: i64 = 0;
+            for c in text.chars() {
+                value = value
+                    .wrapping_mul(16)
+                    .wrapping_add(c.to_digit(16).unwrap() as i64);
+            }
+            return Ok(value);
         }
         while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '#' || c == '@' || c == '_')
         {
@@ -732,24 +735,41 @@ impl<'a> ArithParser<'a> {
                 let digit = digit_value(c)
                     .filter(|d| *d < base)
                     .ok_or_else(|| format!("zła cyfra w liczbie: {text}"))?;
-                value = value
-                    .wrapping_mul(base as i64)
-                    .wrapping_add(digit as i64);
+                value = value.wrapping_mul(base as i64).wrapping_add(digit as i64);
             }
             return Ok(value);
         }
         if text.len() > 1 && text.starts_with('0') {
-            // Ósemkowa; 08/09 to błąd jak w bashu.
-            return i64::from_str_radix(&text, 8)
-                .map_err(|_| format!("zła liczba ósemkowa: {text}"));
+            // Ósemkowa; 08/09 to błąd jak w bashu. Przepełnienie
+            // zawija się modulo 2^64 (01000000000000000000000 =
+            // i64::MIN), więc `-9223372036854775808` też działa.
+            let mut value: i64 = 0;
+            for c in text.chars() {
+                let digit = c
+                    .to_digit(8)
+                    .ok_or_else(|| format!("zła liczba ósemkowa: {text}"))?;
+                value = value.wrapping_mul(8).wrapping_add(digit as i64);
+            }
+            return Ok(value);
         }
-        text.parse::<i64>()
-            .map_err(|_| format!("zła liczba: {text}"))
+        if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+            return Err(format!("zła liczba: {text}"));
+        }
+        let mut value: i64 = 0;
+        for c in text.chars() {
+            value = value
+                .wrapping_mul(10)
+                .wrapping_add(c.to_digit(10).unwrap() as i64);
+        }
+        Ok(value)
     }
 
     fn get_lvalue(&mut self, lvalue: &LValue) -> Result<i64, String> {
         let text = match lvalue {
-            LValue::Var(name) => self.shell.get_var(name).unwrap_or("").to_string(),
+            LValue::Var(name) => self
+                .shell
+                .dynamic_var(name)
+                .unwrap_or_else(|| self.shell.get_var(name).unwrap_or("").to_string()),
             LValue::AssocElem(name, key) => {
                 let resolved = self.shell.resolve_name(name);
                 self.shell
@@ -964,5 +984,20 @@ mod tests {
         assert_eq!(eval(&mut shell, "0x10 + 010 + 2#101").unwrap(), 16 + 8 + 5);
         assert!(eval(&mut shell, "1 / 0").is_err());
         assert!(eval(&mut shell, "2 ** -1").is_err());
+    }
+
+    #[test]
+    fn literals_wrap_like_bash() {
+        let mut shell = Shell::new(false);
+        assert_eq!(eval(&mut shell, "-9223372036854775808").unwrap(), i64::MIN);
+        assert_eq!(eval(&mut shell, "9223372036854775808").unwrap(), i64::MIN);
+        assert_eq!(eval(&mut shell, "18446744073709551616").unwrap(), 0);
+        assert_eq!(eval(&mut shell, "0xffffffffffffffff").unwrap(), -1);
+        assert_eq!(
+            eval(&mut shell, "01000000000000000000000").unwrap(),
+            i64::MIN
+        );
+        assert!(eval(&mut shell, "08").is_err());
+        assert!(eval(&mut shell, "123abc").is_err());
     }
 }

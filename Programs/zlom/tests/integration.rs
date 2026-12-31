@@ -1811,3 +1811,137 @@ fn shift_too_much_is_silent() {
     let out = zlom("set -- a; shift 2; echo rc=$?; echo $1");
     assert_eq!(stdout(&out), "rc=1\na\n");
 }
+
+#[test]
+fn dangling_connectors_and_empty_segments_are_syntax_errors() {
+    // Wiszący &&/|| i pusty segment przed ; nie mogą cicho znikać
+    // przy dzieleniu na segmenty (wcześniej: rc=0).
+    for bad in [
+        "echo hi &&",
+        "echo hi ||",
+        "; echo hi",
+        ";",
+        "echo hi && ; echo bye",
+        "echo a && && echo b",
+        "echo hi &; echo bye",
+    ] {
+        let out = zlom(bad);
+        assert_eq!(out.status.code(), Some(2), "wejście: {bad}");
+    }
+    // Poprawne łańcuchy nadal działają, też przez nową linię.
+    let out = zlom("echo a &&\necho b");
+    assert_eq!(stdout(&out), "a\nb\n");
+    let out = zlom("false && echo nie || echo tak");
+    assert_eq!(stdout(&out), "tak\n");
+}
+
+#[test]
+fn syntax_error_stops_source_and_keeps_code_2() {
+    // Późniejszy segment nie przykrywa błędu składni kodem 0
+    // i nie wykonuje się po nim.
+    let out = zlom("echo a; fi; echo b");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "a\n");
+    // Pominięty segment &&/|| też musi być poprawny składniowo.
+    let out = zlom("false && fi; echo b");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(stdout(&out), "");
+    // Błąd w eval nie zabija zewnętrznego źródła.
+    let out = zlom("eval 'echo a; fi; echo b'; echo outer");
+    assert_eq!(stdout(&out), "a\nouter\n");
+}
+
+#[test]
+fn double_negation_and_empty_constructs() {
+    let out = zlom("! ! true; echo $?; ! ! ! false; echo $?");
+    assert_eq!(stdout(&out), "0\n0\n");
+    for bad in ["()", "( ; )", "case x esac", "{ echo a; ; }"] {
+        let out = zlom(bad);
+        assert_eq!(out.status.code(), Some(2), "wejście: {bad}");
+    }
+    let out = zlom("case in in esac; echo ok");
+    assert_eq!(stdout(&out), "ok\n");
+}
+
+#[test]
+fn dynamic_variables() {
+    // RANDOM: ziarno daje powtarzalną sekwencję w zakresie 0..32767.
+    let out = zlom("RANDOM=42; echo $RANDOM; RANDOM=42; echo $RANDOM");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], lines[1]);
+    let value: i64 = lines[0].parse().unwrap();
+    assert!((0..32768).contains(&value));
+    let out = zlom("SECONDS=100; echo $SECONDS $PPID $UID $HOSTNAME");
+    let text = stdout(&out);
+    let fields: Vec<&str> = text.split_whitespace().collect();
+    assert_eq!(fields.len(), 4, "wynik: {text}");
+    assert_eq!(fields[0], "100");
+    assert!(fields[1].parse::<i64>().unwrap() > 0);
+    assert!(fields[2].parse::<i64>().is_ok());
+    assert!(!fields[3].is_empty());
+    let out = zlom("f() { echo $FUNCNAME; }; f; echo \"[$FUNCNAME]\"; echo $ZLOM_VERSION");
+    let text = stdout(&out);
+    assert!(text.starts_with("f\n[]\n"), "wynik: {text}");
+    assert!(text.lines().nth(2).is_some_and(|v| v.contains('.')));
+}
+
+#[test]
+fn tilde_user_plus_minus_and_case_pattern() {
+    let out = zlom("echo ~root ~nosuchuser-zlom-xyz");
+    assert_eq!(stdout(&out), "/root ~nosuchuser-zlom-xyz\n");
+    let out = zlom("cd /; echo ~+; cd /tmp; echo ~-");
+    assert_eq!(stdout(&out), "/\n/\n");
+    let out = zlom("x=hello; echo ${x^^l} ${x^h}; y=HELLO; echo ${y,,L}");
+    assert_eq!(stdout(&out), "heLLo Hello\nHEllO\n");
+}
+
+#[test]
+fn doctor_fix_creates_safe_defaults() {
+    let home = std::env::temp_dir().join(format!("zlom-it-doctor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("doctor")
+        .arg("--fix")
+        .env("HOME", &home)
+        .env_remove("ALL_PROXY")
+        .output()
+        .expect("doctor --fix");
+    let text = stdout(&out);
+    assert!(text.contains("config zlom"), "wynik: {text}");
+    assert!(home.join(".zlom/config.rdza").is_file());
+    assert!(home.join(".zlomrc").is_file());
+    assert!(home.join(".zlom_history").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(home.join(".zlom/config.rdza"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let mode = std::fs::metadata(home.join(".zlom"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    // Drugi przebieg nie nadpisuje istniejącego .zlomrc.
+    std::fs::write(home.join(".zlomrc"), "# moje\n").unwrap();
+    let _ = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg("doctor")
+        .arg("--fix")
+        .env("HOME", &home)
+        .env_remove("ALL_PROXY")
+        .output()
+        .expect("doctor --fix 2");
+    assert_eq!(
+        std::fs::read_to_string(home.join(".zlomrc")).unwrap(),
+        "# moje\n"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

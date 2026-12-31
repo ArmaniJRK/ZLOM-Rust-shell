@@ -19,40 +19,65 @@ pub fn serialize(document: &Document) -> String {
 }
 
 fn write_block(out: &mut String, block: &Block, depth: usize) {
-    let pad = "    ".repeat(depth);
-    out.push_str(&pad);
-    out.push_str(&block.name);
-    out.push_str(" {\n");
-    for assignment in &block.assignments {
-        out.push_str(&pad);
-        out.push_str("    ");
-        out.push_str(&assignment.key);
-        out.push_str(" = ");
-        write_value(out, &assignment.value);
-        out.push('\n');
+    // Iteracyjnie, nie rekurencyjnie: głęboko zagnieżdżony dokument
+    // (zbudowany programowo, parser ma limit MAX_DEPTH) nie może
+    // przepełnić stosu przy zapisie.
+    enum Step<'a> {
+        Enter(&'a Block, usize),
+        Exit(usize),
     }
-    for child in &block.children {
-        write_block(out, child, depth + 1);
+    let mut stack = vec![Step::Enter(block, depth)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Enter(block, depth) => {
+                let pad = "    ".repeat(depth);
+                out.push_str(&pad);
+                out.push_str(&block.name);
+                out.push_str(" {\n");
+                for assignment in &block.assignments {
+                    out.push_str(&pad);
+                    out.push_str("    ");
+                    out.push_str(&assignment.key);
+                    out.push_str(" = ");
+                    write_value(out, &assignment.value);
+                    out.push('\n');
+                }
+                stack.push(Step::Exit(depth));
+                for child in block.children.iter().rev() {
+                    stack.push(Step::Enter(child, depth + 1));
+                }
+            }
+            Step::Exit(depth) => {
+                out.push_str(&"    ".repeat(depth));
+                out.push_str("}\n");
+            }
+        }
     }
-    out.push_str(&pad);
-    out.push_str("}\n");
 }
 
 fn write_value(out: &mut String, value: &Value) {
-    match value {
-        Value::String(s) => write_string(out, s),
-        Value::Number(n) => out.push_str(n),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Ident(name) => out.push_str(name),
-        Value::List(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
+    enum Step<'a> {
+        Value(&'a Value),
+        Text(&'static str),
+    }
+    let mut stack = vec![Step::Value(value)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Text(t) => out.push_str(t),
+            Step::Value(Value::String(s)) => write_string(out, s),
+            Step::Value(Value::Number(n)) => out.push_str(n),
+            Step::Value(Value::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
+            Step::Value(Value::Ident(name)) => out.push_str(name),
+            Step::Value(Value::List(items)) => {
+                stack.push(Step::Text("]"));
+                for (i, item) in items.iter().enumerate().rev() {
+                    stack.push(Step::Value(item));
+                    if i > 0 {
+                        stack.push(Step::Text(", "));
+                    }
                 }
-                write_value(out, item);
+                out.push('[');
             }
-            out.push(']');
         }
     }
 }

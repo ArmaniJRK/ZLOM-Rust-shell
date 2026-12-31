@@ -64,7 +64,10 @@ mod ffi {
         pub fn tcsetattr(fd: c_int, action: c_int, termios: *const u8) -> c_int;
         pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
         pub fn getuid() -> u32;
+        pub fn geteuid() -> u32;
         pub fn getgid() -> u32;
+        pub fn getppid() -> c_int;
+        pub fn gethostname(name: *mut u8, len: usize) -> c_int;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         #[cfg(target_os = "android")]
         pub fn __errno() -> *mut c_int;
@@ -443,6 +446,46 @@ pub fn getuid() -> u32 {
     #[cfg(not(unix))]
     {
         0
+    }
+}
+
+pub fn geteuid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { ffi::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+pub fn getppid() -> i32 {
+    #[cfg(unix)]
+    {
+        unsafe { ffi::getppid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Nazwa hosta (gethostname); pusta, gdy niedostępna.
+pub fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { ffi::gethostname(buf.as_mut_ptr(), buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            return String::from_utf8_lossy(&buf[..end]).to_string();
+        }
+        String::new()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
     }
 }
 

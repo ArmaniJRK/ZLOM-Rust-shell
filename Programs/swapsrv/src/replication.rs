@@ -109,7 +109,10 @@ pub fn parse_manifest(text: &str) -> Result<Vec<ManifestEntry>, String> {
             Some(crate::format::Value::Number(n)) => n
                 .parse::<u64>()
                 .map_err(|_| "manifest: zły size".to_string())?,
-            _ => 0,
+            // Brak size tolerowany (stare manifesty), ale obecny
+            // o złym typie to malformed manifest, nie size=0.
+            Some(_) => return Err("manifest: zły size".to_string()),
+            None => 0,
         };
         let entry = ManifestEntry {
             name: b.get_str("name").unwrap_or("").to_string(),

@@ -7,7 +7,9 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use translations::cli::{err_line, read_source, write_output, write_stdout, VERSION};
+use translations::cli::{
+    err_line, read_source, run_translated, write_output, write_stdout, VERSION,
+};
 use translations::{translate, Language};
 
 fn help() -> String {
@@ -17,19 +19,23 @@ translate {VERSION} — tłumacz kodu między Rust, Python, Kotlin, JavaScript, 
 
 Użycie:
   translate --from <język> --to <język> [plik] [-o plik-wyjściowy]
+  translate --from <język> --to <język> [plik] --run [-- argumenty...]
   translate --list
   translate --help
   translate --version
 
-Bez pliku wejściowego czyta ze stdin. Bez -o pisze na stdout.
+Bez pliku wejściowego (albo z -) czyta ze stdin. Bez -o (albo z -o -)
+pisze na stdout. --run tłumaczy i uruchamia wynik w języku docelowym.
 Język źródłowy można pominąć, gdy plik ma znane rozszerzenie
-(.py .rs .kt .js .c .cpp .rb); docelowy domyślnie rust.
-Po -- następny argument jest plikiem, nawet gdy zaczyna się od -.
+(.py .rs .kt .js .c .cpp .rb .mould); docelowy domyślnie rust.
+Po -- następny argument jest plikiem, nawet gdy zaczyna się od -
+(z --run: argumentami uruchamianego programu).
 
 Przykłady:
   translate --from python --to rust skrypt.py
   translate --to python program.rs -o program.py
   cat skrypt.rb | translate --from ruby --to rust
+  echo 'print(40 + 2)' | translate --from python --to rust --run
 "
     )
 }
@@ -42,6 +48,9 @@ fn main() -> ExitCode {
     let mut input: Option<PathBuf> = None;
     let mut seen_input = false;
     let mut output: Option<PathBuf> = None;
+    let mut seen_output = false;
+    let mut run = false;
+    let mut run_args: Vec<OsString> = Vec::new();
     let mut only_positional = false;
     let mut i = 0;
     while i < args.len() {
@@ -96,17 +105,28 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            Some("--run") => run = true,
             Some("-o" | "--output") => {
                 i += 1;
                 match args.get(i) {
-                    Some(path) => output = Some(PathBuf::from(path)),
+                    // `-o -` to stdout (konwencja), nie plik o nazwie "-".
+                    Some(path) => {
+                        seen_output = true;
+                        output = (path.to_str() != Some("-")).then(|| PathBuf::from(path));
+                    }
                     None => {
                         err_line("translate: -o wymaga nazwy pliku");
                         return ExitCode::from(2);
                     }
                 }
             }
-            Some("--") => only_positional = true,
+            Some("--") => {
+                if run {
+                    run_args.extend_from_slice(&args[i + 1..]);
+                    break;
+                }
+                only_positional = true;
+            }
             Some("-") => {
                 if seen_input {
                     err_line("translate: za dużo plików wejściowych (zobacz --help)");
@@ -131,10 +151,18 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 seen_input = true;
-                input = Some(PathBuf::from(&args[i]));
+                // `-` znaczy stdin także po `--` (wcześniej próbował
+                // otworzyć plik o nazwie "-").
+                if args[i].to_str() != Some("-") {
+                    input = Some(PathBuf::from(&args[i]));
+                }
             }
         }
         i += 1;
+    }
+    if run && seen_output {
+        err_line("translate: --run i -o wykluczają się");
+        return ExitCode::from(2);
     }
 
     let source = match read_source(input.as_deref()) {
@@ -164,7 +192,21 @@ fn main() -> ExitCode {
     };
     let to = to.unwrap_or(Language::Rust);
 
-    match translate(&source, from, to) {
+    // MOULD z pliku: import/use rozwiązuje względem katalogu pliku
+    // (jak programy język2język; ze stdin względem bieżącego katalogu).
+    let translated = match (from, &input) {
+        (Language::Mould, Some(path)) => {
+            let base = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            translations::translate_mould_at(&source, &base, to)
+        }
+        _ => translate(&source, from, to),
+    };
+    match translated {
+        Ok(result) if run => run_translated("translate", to, &result, &run_args),
         Ok(result) => match output {
             Some(path) => match write_output(&path, &result) {
                 Ok(()) => ExitCode::SUCCESS,

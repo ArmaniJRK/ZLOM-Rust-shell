@@ -32,10 +32,13 @@ impl Value {
     }
 
     pub fn as_string_list(&self) -> Option<Vec<String>> {
-        self.as_list().map(|items| {
+        // Ścisła lista stringów: element innego typu to błąd typu
+        // (None), nie ciche pominięcie — `tools = [123, "git"]`
+        // nie może po cichu stać się `tools = ["git"]`.
+        self.as_list().and_then(|items| {
             items
                 .iter()
-                .filter_map(|item| item.as_str().map(str::to_string))
+                .map(|item| item.as_str().map(str::to_string))
                 .collect()
         })
     }
@@ -224,7 +227,20 @@ impl Parser {
                     if matches!(next.map(|t| &t.kind), Some(TokenKind::LBrace)) {
                         children.push(self.parse_block()?);
                     } else {
-                        assignments.push(self.parse_assignment()?);
+                        let assignment = self.parse_assignment()?;
+                        // Duplikat klucza jest niejednoznaczny (get
+                        // brał pierwszy, więc drugie `tor = false`
+                        // po `tor = true` było ignorowane): błąd.
+                        if assignments
+                            .iter()
+                            .any(|a: &Assignment| a.key == assignment.key)
+                        {
+                            return Err(format!(
+                                "duplicate key '{}' at line {}",
+                                assignment.key, assignment.line
+                            ));
+                        }
+                        assignments.push(assignment);
                     }
                 }
                 _ => return Err(self.error("expected property name or nested block")),
@@ -387,6 +403,27 @@ requirements {
     #[test]
     fn rejects_missing_equal() {
         assert!(parse("package {\n name \"x\"\n}\n").is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_keys() {
+        assert!(parse("transport {\n tor = true\n tor = false\n}\n").is_err());
+        // Ten sam klucz w różnych blokach jest w porządku.
+        assert!(parse("a {\n x = 1\n}\nb {\n x = 2\n}\n").is_ok());
+    }
+
+    #[test]
+    fn string_list_rejects_non_string_items() {
+        let doc = parse("requirements {\n tools = [123, \"git\"]\n}\n").unwrap();
+        assert_eq!(
+            doc.block("requirements").unwrap().get_string_list("tools"),
+            None
+        );
+        let doc = parse("requirements {\n tools = [\"git\"]\n}\n").unwrap();
+        assert_eq!(
+            doc.block("requirements").unwrap().get_string_list("tools"),
+            Some(vec!["git".to_string()])
+        );
     }
 
     #[test]

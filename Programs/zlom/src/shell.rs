@@ -194,6 +194,19 @@ pub struct Shell {
     pub source_depth: usize,
     /// Zagnieżdżenie podstawiania komend `$(...)`.
     pub cmdsub_depth: usize,
+    /// Bieżący segment miał błąd składni: `run_source` przerywa
+    /// dalsze segmenty tego źródła (jak bash nieinteraktywny).
+    /// Zagnieżdżone `run_source` (eval/trap/cmdsub) zapisuje i
+    /// przywraca flagę, więc błąd w środku nie zabija zewnętrznego.
+    pub syntax_error: bool,
+    /// Start powłoki / ostatnie przypisanie SECONDS (dynamiczna $SECONDS).
+    pub started: std::time::Instant,
+    pub seconds_base: i64,
+    /// Stan generatora $RANDOM (xorshift64; przypisanie = ziarno).
+    pub random_state: u64,
+    /// Linia bieżącego segmentu źródła (dynamiczna $LINENO; wewnątrz
+    /// funkcji to linia wywołania segmentu, nie definicji — limit).
+    pub current_line: usize,
     next_job_id: usize,
 }
 
@@ -244,6 +257,17 @@ impl Shell {
             alias_depth: 0,
             source_depth: 0,
             cmdsub_depth: 0,
+            syntax_error: false,
+            started: std::time::Instant::now(),
+            seconds_base: 0,
+            random_state: {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9E37_79B9_7F4A_7C15);
+                (nanos ^ ((sys::getpid() as u64) << 32) ^ 0x2545_F491_4F6C_DD1D) | 1
+            },
+            current_line: 1,
             next_job_id: 1,
         };
         // Środowisko procesu staje się wyeksportowanymi zmiennymi powłoki.
@@ -264,6 +288,23 @@ impl Shell {
         }
         let bashpid = shell.pid.to_string();
         shell.set_var("BASHPID", &bashpid, false);
+        // Zmienne jak w bashu: UID/EUID/PPID tylko do odczytu,
+        // HOSTNAME ze środowiska albo gethostname, ZLOM_VERSION.
+        shell.vars.insert("UID".into(), sys::getuid().to_string());
+        shell.vars.insert("EUID".into(), sys::geteuid().to_string());
+        shell.vars.insert("PPID".into(), sys::getppid().to_string());
+        for name in ["UID", "EUID", "PPID"] {
+            shell.readonly.insert(name.to_string());
+        }
+        if shell.get_var("HOSTNAME").is_none() {
+            let host = sys::hostname();
+            if !host.is_empty() {
+                shell.vars.insert("HOSTNAME".into(), host);
+            }
+        }
+        shell
+            .vars
+            .insert("ZLOM_VERSION".into(), env!("CARGO_PKG_VERSION").to_string());
         shell.unsafe_mode = shell.get_var("ZLOM_UNSAFE") == Some("1");
         shell.strict_mode = shell.get_var("ZLOM_STRICT") == Some("1");
         shell
@@ -369,6 +410,53 @@ impl Shell {
         self.assoc.contains_key(name)
             || self.arrays.contains_key(name)
             || self.vars.contains_key(name)
+            || matches!(
+                name,
+                "RANDOM" | "SECONDS" | "EPOCHSECONDS" | "EPOCHREALTIME" | "LINENO"
+            )
+            || (name == "FUNCNAME" && self.frames.iter().any(|f| f.is_function))
+    }
+
+    /// Dynamiczne zmienne jak w bashu: każdy odczyt liczy wartość
+    /// od nowa. None = zwykła zmienna (czytaj z `vars`).
+    /// Przypisanie: RANDOM = ziarno, SECONDS = baza; EPOCH*/LINENO
+    /// przypisanie nie przykrywa (jak w bashu). FUNCNAME tylko
+    /// wewnątrz funkcji (poza nią zwykła zmienna / pusta).
+    pub fn dynamic_var(&mut self, name: &str) -> Option<String> {
+        match name {
+            "RANDOM" => {
+                // xorshift64*, wynik 0..32767 jak bash (15 bitów).
+                let mut x = self.random_state;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.random_state = x;
+                Some(((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 49) & 0x7fff).to_string())
+            }
+            "SECONDS" => {
+                Some((self.seconds_base + self.started.elapsed().as_secs() as i64).to_string())
+            }
+            "EPOCHSECONDS" => Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs().to_string())
+                    .unwrap_or_else(|_| "0".into()),
+            ),
+            "EPOCHREALTIME" => Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| format!("{}.{:06}", d.as_secs(), d.subsec_micros()))
+                    .unwrap_or_else(|_| "0.000000".into()),
+            ),
+            "LINENO" => Some(self.current_line.to_string()),
+            "FUNCNAME" => self
+                .frames
+                .iter()
+                .rev()
+                .find(|f| f.is_function)
+                .map(|f| f.name.clone()),
+            _ => None,
+        }
     }
 
     /// Ustawia zmienną skalarną. Jeśli istnieje tablica o tej nazwie,
@@ -407,6 +495,24 @@ impl Shell {
                 self.exported.insert(name.to_string());
             }
             return;
+        }
+        // Przypisanie do zmiennych dynamicznych: RANDOM ziarno,
+        // SECONDS nowa baza. Wartość też ląduje w vars (widoczna
+        // np. w `set`), ale odczyt zawsze liczy dynamic_var.
+        match name {
+            "RANDOM" => {
+                if let Ok(seed) = value.trim().parse::<i64>() {
+                    self.random_state =
+                        ((seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x2545_F491) | 1;
+                }
+            }
+            "SECONDS" => {
+                if let Ok(base) = value.trim().parse::<i64>() {
+                    self.seconds_base = base;
+                    self.started = std::time::Instant::now();
+                }
+            }
+            _ => {}
         }
         if let Some(map) = self.assoc.get_mut(name) {
             map.insert("0".to_string(), value.to_string());

@@ -9,6 +9,24 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+/// URL proxy bez danych logowania do wypisywania (doctor, tor
+/// status): `scheme://user:haslo@host` -> `scheme://***@host`.
+/// Samo hasło nigdy nie trafia do wyjścia ani JSON-a.
+pub fn redact_proxy_url(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            return format!(
+                "{scheme}://***@{}{}",
+                &authority[at + 1..],
+                &rest[authority_end..]
+            );
+        }
+    }
+    url.to_string()
+}
+
 pub fn json_escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -177,9 +195,493 @@ fn check(name: &str, status: Status, detail: String, fix: &str) -> Check {
     }
 }
 
+// --- Doctor --fix: pomocnicy bezpiecznych napraw ---
+// Zasady: nigdy nie nadpisujemy istniejącego pliku (create_new),
+// nigdy nie podążamy za symlinkiem (ani plik, ani katalog nadrzędny
+// pod HOME), chmod weryfikujemy ponownym odczytem trybu.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PathKind {
+    Missing,
+    Symlink,
+    File,
+    Dir,
+    Socket,
+    Other,
+}
+
+fn path_kind(path: &Path) -> PathKind {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => PathKind::Missing,
+        Ok(meta) if meta.file_type().is_symlink() => PathKind::Symlink,
+        Ok(meta) if meta.is_dir() => PathKind::Dir,
+        Ok(meta) if meta.is_file() => PathKind::File,
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if meta.file_type().is_socket() {
+                    return PathKind::Socket;
+                }
+            }
+            let _ = meta;
+            PathKind::Other
+        }
+    }
+}
+
+/// Czy któryś katalog nadrzędny `path` pod `home` jest symlinkiem
+/// (np. ~/.zlom -> /gdzieś): naprawy przez taki katalog są zakazane.
+fn has_symlink_ancestor(home: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(home) else {
+        return false;
+    };
+    let mut current = home.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    for component in &components[..components.len().saturating_sub(1)] {
+        current.push(component.as_os_str());
+        if path_kind(&current) == PathKind::Symlink {
+            return true;
+        }
+    }
+    false
+}
+
+fn set_mode(path: &Path, mode: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).is_ok()
+            && mode_of(path) == Some(mode)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        true
+    }
+}
+
+/// Tworzy plik tylko, gdy nie istnieje (create_new), z trybem 0600.
+/// Ok(true) = utworzony, Ok(false) = już istniał (nietknięty).
+fn create_file_0600(path: &Path, content: &str) -> std::io::Result<bool> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Katalog roboczy: twórz brakujący, napraw luźne uprawnienia.
+/// `private` = docelowo 0700; inaczej tylko zdejmij zapis grupy/innych.
+fn doctor_dir(home: &Path, rel: &str, private: bool, fix: bool) -> Check {
+    let path = home.join(rel);
+    let label = format!("katalog {rel}");
+    match path_kind(&path) {
+        PathKind::Symlink => check(
+            &label,
+            Status::Warn,
+            format!(
+                "{} jest symlinkiem — doctor nie podąża za symlinkami",
+                path.display()
+            ),
+            "usuń symlink ręcznie, jeśli to nie zamierzone",
+        ),
+        PathKind::File | PathKind::Socket | PathKind::Other => check(
+            &label,
+            Status::Fail,
+            format!("{} istnieje, ale nie jest katalogiem", path.display()),
+            "przenieś/usuń ten plik ręcznie",
+        ),
+        PathKind::Dir => {
+            let mode = mode_of(&path).unwrap_or(0);
+            let loose = if private {
+                mode & 0o077 != 0
+            } else {
+                mode & 0o022 != 0
+            };
+            if !loose {
+                return check(
+                    &label,
+                    Status::Ok,
+                    format!("{} ({mode:03o})", path.display()),
+                    "",
+                );
+            }
+            let target = if private { 0o700 } else { mode & !0o022 };
+            if fix && set_mode(&path, target) {
+                check(
+                    &label,
+                    Status::Ok,
+                    format!(
+                        "{} (chmod {target:03o} naprawione z {mode:03o})",
+                        path.display()
+                    ),
+                    "",
+                )
+            } else {
+                check(
+                    &label,
+                    Status::Warn,
+                    format!("{} ma luźne uprawnienia ({mode:03o})", path.display()),
+                    &format!("chmod {target:03o} {}", path.display()),
+                )
+            }
+        }
+        PathKind::Missing => {
+            if !fix {
+                return check(
+                    &label,
+                    Status::Warn,
+                    format!("brak {}", path.display()),
+                    "doctor --fix utworzy katalogi",
+                );
+            }
+            if has_symlink_ancestor(home, &path) {
+                return check(
+                    &label,
+                    Status::Warn,
+                    format!(
+                        "{}: katalog nadrzędny jest symlinkiem — nie tworzę",
+                        path.display()
+                    ),
+                    "usuń symlink ręcznie, jeśli to nie zamierzone",
+                );
+            }
+            match std::fs::create_dir_all(&path) {
+                Ok(()) => {
+                    let target = if private {
+                        0o700
+                    } else {
+                        mode_of(&path).unwrap_or(0o755) & !0o022
+                    };
+                    let _ = set_mode(&path, target);
+                    check(
+                        &label,
+                        Status::Ok,
+                        format!("utworzony {} ({target:03o})", path.display()),
+                        "",
+                    )
+                }
+                Err(e) => check(
+                    &label,
+                    Status::Fail,
+                    format!("nie można utworzyć {}: {e}", path.display()),
+                    "mkdir -p i chmod 700",
+                ),
+            }
+        }
+    }
+}
+
+/// Plik konfiguracyjny/historii: brakujący twórz z bezpieczną
+/// treścią domyślną (0600, nigdy nie nadpisuj), luźne uprawnienia
+/// istniejącego napraw do 0600.
+fn doctor_file(home: &Path, label: &str, rel: &str, default_content: &str, fix: bool) -> Check {
+    let path = home.join(rel);
+    match path_kind(&path) {
+        PathKind::Symlink => check(
+            label,
+            Status::Warn,
+            format!("{} jest symlinkiem — doctor go nie rusza", path.display()),
+            "usuń symlink ręcznie, jeśli to nie zamierzone",
+        ),
+        PathKind::Dir | PathKind::Socket | PathKind::Other => check(
+            label,
+            Status::Fail,
+            format!("{} istnieje, ale nie jest plikiem", path.display()),
+            "przenieś/usuń ręcznie",
+        ),
+        PathKind::File => {
+            let mode = mode_of(&path).unwrap_or(0);
+            if mode & 0o077 == 0 {
+                return check(
+                    label,
+                    Status::Ok,
+                    format!("{} ({mode:03o})", path.display()),
+                    "",
+                );
+            }
+            if fix && set_mode(&path, 0o600) {
+                check(
+                    label,
+                    Status::Ok,
+                    format!("{} (chmod 600 naprawione z {mode:03o})", path.display()),
+                    "",
+                )
+            } else {
+                check(
+                    label,
+                    Status::Warn,
+                    format!("{} dostępny dla grupy/innych ({mode:03o})", path.display()),
+                    &format!("chmod 600 {}", path.display()),
+                )
+            }
+        }
+        PathKind::Missing => {
+            if !fix {
+                return check(
+                    label,
+                    Status::Warn,
+                    format!("brak {}", path.display()),
+                    "doctor --fix utworzy z bezpiecznymi ustawieniami domyślnymi (0600)",
+                );
+            }
+            if has_symlink_ancestor(home, &path) {
+                return check(
+                    label,
+                    Status::Warn,
+                    format!(
+                        "{}: katalog nadrzędny jest symlinkiem — nie tworzę",
+                        path.display()
+                    ),
+                    "usuń symlink ręcznie, jeśli to nie zamierzone",
+                );
+            }
+            match create_file_0600(&path, default_content) {
+                Ok(true) => check(
+                    label,
+                    Status::Ok,
+                    format!("utworzony {} (0600, ustawienia domyślne)", path.display()),
+                    "",
+                ),
+                Ok(false) => check(
+                    label,
+                    Status::Ok,
+                    format!("{} już istnieje — nietknięty", path.display()),
+                    "",
+                ),
+                Err(e) => check(
+                    label,
+                    Status::Fail,
+                    format!("nie można utworzyć {}: {e}", path.display()),
+                    "sprawdź uprawnienia katalogu nadrzędnego",
+                ),
+            }
+        }
+    }
+}
+
+/// Pliki prywatne (sesje, tokeny mux, schowek): luźne uprawnienia
+/// napraw do 0600. Symlinki pomijamy i raportujemy, nie podążamy.
+fn doctor_private_files(home: &Path, fix: bool) -> Option<Check> {
+    let mut total = 0usize;
+    let mut loose = 0usize;
+    let mut fixed = 0usize;
+    let mut symlinks = 0usize;
+    for (dir_rel, suffix) in [
+        (".zlom/sessions", ".rdza"),
+        (".zlom/mux", ".token"),
+        (".zlom/mux", "clipboard.txt"),
+    ] {
+        let dir = home.join(dir_rel);
+        if path_kind(&dir) != PathKind::Dir {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let wanted = if suffix.starts_with('.') {
+                name.ends_with(suffix)
+            } else {
+                name == suffix
+            };
+            if !wanted {
+                continue;
+            }
+            total += 1;
+            match path_kind(&entry.path()) {
+                PathKind::Symlink => symlinks += 1,
+                PathKind::File => {
+                    let mode = mode_of(&entry.path()).unwrap_or(0);
+                    if mode & 0o077 != 0 {
+                        loose += 1;
+                        if fix && set_mode(&entry.path(), 0o600) {
+                            fixed += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    if loose == 0 && symlinks == 0 {
+        return Some(check(
+            "pliki sesji/tokeny",
+            Status::Ok,
+            format!("{total} plików, uprawnienia prywatne"),
+            "",
+        ));
+    }
+    if fix && fixed == loose && symlinks == 0 {
+        return Some(check(
+            "pliki sesji/tokeny",
+            Status::Ok,
+            format!("{total} plików, chmod 600 naprawione dla {fixed}"),
+            "",
+        ));
+    }
+    Some(check(
+        "pliki sesji/tokeny",
+        Status::Warn,
+        format!("{total} plików, {loose} z luźnymi uprawnieniami, {symlinks} symlinków (pomijane)"),
+        "doctor --fix ustawi chmod 600 (symlinki usuń ręcznie)",
+    ))
+}
+
+/// Martwe sockety mux (~/.zlom/mux/*.sock): żywy odpowiada PING/PONG,
+/// martwy odrzuca połączenie (ECONNREFUSED). Przy --fix usuwamy
+/// tylko sockety (nie zwykłe pliki ani symlinki) i ich tokeny,
+/// po ponownym sprawdzeniu tuż przed usunięciem.
+fn doctor_mux_sockets(home: &Path, fix: bool) -> Check {
+    let dir = home.join(".zlom").join("mux");
+    let mut live = 0usize;
+    let mut stale: Vec<PathBuf> = Vec::new();
+    let mut other = 0usize;
+    if path_kind(&dir) == PathKind::Dir {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".sock") {
+                    continue;
+                }
+                let path = entry.path();
+                if path_kind(&path) != PathKind::Socket {
+                    other += 1;
+                    continue;
+                }
+                match mux_socket_state(&path) {
+                    MuxSocket::Live => live += 1,
+                    MuxSocket::Stale => stale.push(path),
+                    MuxSocket::Unknown => other += 1,
+                }
+            }
+        }
+    }
+    if stale.is_empty() && other == 0 {
+        return check(
+            "sockety mux",
+            Status::Ok,
+            if live == 0 {
+                "brak socketów".into()
+            } else {
+                format!("{live} żywych sesji mux")
+            },
+            "",
+        );
+    }
+    if !fix {
+        return check(
+            "sockety mux",
+            Status::Warn,
+            format!(
+                "{live} żywych, {} martwych, {other} innych plików .sock (nie ruszam)",
+                stale.len()
+            ),
+            "doctor --fix usunie martwe sockety i ich tokeny",
+        );
+    }
+    let mut removed = 0usize;
+    for path in &stale {
+        // Wyścig ze startującym daemonem: przed usunięciem socket
+        // musi nadal być tym samym plikiem i nadal odrzucać.
+        let before = std::fs::symlink_metadata(path).ok();
+        if path_kind(path) != PathKind::Socket || mux_socket_state(path) != MuxSocket::Stale {
+            continue;
+        }
+        let after = std::fs::symlink_metadata(path).ok();
+        let same = match (&before, &after) {
+            (Some(a), Some(b)) => a.len() == b.len() && a.modified().ok() == b.modified().ok(),
+            _ => false,
+        };
+        if same && std::fs::remove_file(path).is_ok() {
+            removed += 1;
+            // Token martwej sesji to martwy sekret: usuń razem.
+            if let Some(stem) = path.file_stem() {
+                let token = dir.join(format!("{}.token", stem.to_string_lossy()));
+                if path_kind(&token) == PathKind::File {
+                    let _ = std::fs::remove_file(&token);
+                }
+            }
+        }
+    }
+    if removed == stale.len() && other == 0 {
+        check(
+            "sockety mux",
+            Status::Ok,
+            format!("{live} żywych, usunięto {removed} martwych socketów (z tokenami)"),
+            "",
+        )
+    } else {
+        check(
+            "sockety mux",
+            Status::Warn,
+            format!(
+                "{live} żywych, usunięto {removed} z {} martwych, {other} innych plików .sock (nie ruszam)",
+                stale.len()
+            ),
+            "sprawdź ręcznie ~/.zlom/mux",
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MuxSocket {
+    Live,
+    Stale,
+    Unknown,
+}
+
+fn mux_socket_state(path: &Path) -> MuxSocket {
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        let mut stream = match std::os::unix::net::UnixStream::connect(path) {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                return MuxSocket::Stale;
+            }
+            Err(_) => return MuxSocket::Unknown,
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+        if stream.write_all(b"PING\n").is_err() {
+            return MuxSocket::Unknown;
+        }
+        let mut buf = [0u8; 16];
+        match stream.read(&mut buf) {
+            Ok(n) if n >= 4 && &buf[..4] == b"PONG" => MuxSocket::Live,
+            // Połączenie przyjęte, ale to nie daemon mux: nie ruszamy.
+            _ => MuxSocket::Unknown,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        MuxSocket::Unknown
+    }
+}
+
 pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
     let home = home_of(shell);
-    let home_path = PathBuf::from(&home);
+    doctor_checks_at(Path::new(&home), shell, fix)
+}
+
+fn doctor_checks_at(home_path: &Path, shell: Option<&Shell>, fix: bool) -> Vec<Check> {
+    let home = home_path.display().to_string();
     let mut checks = Vec::new();
 
     // Platforma
@@ -238,104 +740,71 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
         }
     }
 
-    // Konfiguracje
-    for (label, rel, fix_hint) in [
-        ("config zlom", ".zlom/config.rdza", "config init"),
-        (
-            "config rdza",
-            ".rdza/config.rdza",
-            "rdza init / utwórz ~/.rdza/config.rdza",
-        ),
-        (
-            "config swapsrv",
-            ".swapsrv/config.rdza",
-            "utwórz ~/.swapsrv/config.rdza",
-        ),
-        ("zlomrc", ".zlomrc", "opcjonalny plik startowy, chmod 600"),
+    // Katalogi robocze najpierw (configi lądują w środku).
+    for (rel, private) in [
+        (".zlom", true),
+        (".zlom/plugins", true),
+        (".zlom/mux", true),
+        (".zlom/sessions", true),
+        (".rdza", false),
+        (".swapsrv", false),
     ] {
-        let path = home_path.join(rel);
-        if path.is_file() {
-            let mode = mode_of(&path).unwrap_or(0);
-            if mode & 0o022 != 0 {
-                if fix {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                    }
-                    checks.push(check(
-                        label,
-                        Status::Ok,
-                        format!("{} (chmod 600 naprawione)", path.display()),
-                        "",
-                    ));
-                } else {
-                    checks.push(check(
-                        label,
-                        Status::Warn,
-                        format!(
-                            "{} zapisywalny dla grupy/innych ({mode:03o})",
-                            path.display()
-                        ),
-                        "chmod 600 na pliku configu",
-                    ));
-                }
-            } else {
-                checks.push(check(label, Status::Ok, path.display().to_string(), ""));
-            }
-        } else {
-            checks.push(check(
-                label,
-                Status::Warn,
-                format!("brak {}", path.display()),
-                fix_hint,
-            ));
-        }
+        checks.push(doctor_dir(home_path, rel, private, fix));
     }
 
-    // Katalogi robocze
-    for rel in [
-        ".zlom",
-        ".zlom/plugins",
-        ".zlom/mux",
-        ".zlom/sessions",
-        ".rdza",
-    ] {
-        let path = home_path.join(rel);
-        if path.is_dir() {
-            checks.push(check(
-                &format!("katalog {rel}"),
-                Status::Ok,
-                path.display().to_string(),
-                "",
-            ));
-        } else if fix {
-            let created = std::fs::create_dir_all(&path).is_ok();
-            #[cfg(unix)]
-            if created {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-            }
-            checks.push(check(
-                &format!("katalog {rel}"),
-                if created { Status::Ok } else { Status::Fail },
-                if created {
-                    format!("utworzony {}", path.display())
-                } else {
-                    format!("nie można utworzyć {}", path.display())
-                },
-                "mkdir -p i chmod 700",
-            ));
-        } else {
-            checks.push(check(
-                &format!("katalog {rel}"),
-                Status::Warn,
-                format!("brak {}", path.display()),
-                "doctor --fix utworzy katalogi",
-            ));
-        }
+    // Konfiguracje: brakujące --fix tworzy z bezpiecznymi
+    // ustawieniami domyślnymi (0600), istniejących nigdy nie rusza
+    // poza naprawą luźnych uprawnień.
+    checks.push(doctor_file(
+        home_path,
+        "config zlom",
+        ".zlom/config.rdza",
+        &crate::config::example(),
+        fix,
+    ));
+    checks.push(doctor_file(
+        home_path,
+        "zlomrc",
+        ".zlomrc",
+        "# ~/.zlomrc — plik startowy ZLOM (chmod 600).\n\
+         # Komendy tu wpisane wykonują się przy starcie interaktywnej powłoki.\n",
+        fix,
+    ));
+    checks.push(doctor_file(
+        home_path,
+        "config rdza",
+        ".rdza/config.rdza",
+        "# Konfiguracja RDZA — ~/.rdza/config.rdza (chmod 600).\n\
+         # Brak aktywnych ustawień = wartości domyślne.\n\
+         # Domyślny zestaw repozytoriów zapisze: rdza init\n",
+        fix,
+    ));
+    checks.push(doctor_file(
+        home_path,
+        "config swapsrv",
+        ".swapsrv/config.rdza",
+        "# Konfiguracja SWAPSRV — ~/.swapsrv/config.rdza (chmod 600).\n\
+         # Brak aktywnych ustawień = domyślnie http://127.0.0.1:7421.\n\
+         # client {\n#     url = \"http://127.0.0.1:7421\"\n# }\n",
+        fix,
+    ));
+
+    // Historia: plik 0600 (tworzony pusty, gdy brak), lock tylko
+    // naprawiamy, gdy istnieje (powstaje przy użyciu).
+    checks.push(doctor_file(home_path, "historia", ".zlom_history", "", fix));
+    if path_kind(&home_path.join(".zlom_history.lock")) != PathKind::Missing {
+        checks.push(doctor_file(
+            home_path,
+            "historia lock",
+            ".zlom_history.lock",
+            "",
+            fix,
+        ));
     }
+    if let Some(check) = doctor_private_files(home_path, fix) {
+        checks.push(check);
+    }
+    checks.push(doctor_mux_sockets(home_path, fix));
 
     // PATH
     let path_var = shell
@@ -390,13 +859,16 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
         (Some(p), true) => checks.push(check(
             "tor",
             Status::Ok,
-            format!("ALL_PROXY={p}, SOCKS odpowiada"),
+            format!("ALL_PROXY={}, SOCKS odpowiada", redact_proxy_url(&p)),
             "",
         )),
         (Some(p), false) => checks.push(check(
             "tor",
             Status::Fail,
-            format!("ALL_PROXY={p}, ale 127.0.0.1:9050 nie odpowiada"),
+            format!(
+                "ALL_PROXY={}, ale 127.0.0.1:9050 nie odpowiada",
+                redact_proxy_url(&p)
+            ),
             "uruchom tor (pkg install tor; tor) albo tor off",
         )),
         (None, true) => checks.push(check(
@@ -413,15 +885,26 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
         )),
     }
 
-    // HOME uprawnienia i dysk
-    if let Some(mode) = mode_of(&home_path) {
+    // HOME uprawnienia i dysk. --fix zdejmuje tylko zapis
+    // grupy/innych (odczyt/wykonanie zostają: to decyzja użytkownika).
+    if let Some(mode) = mode_of(home_path) {
         if mode & 0o022 != 0 {
-            checks.push(check(
-                "HOME uprawnienia",
-                Status::Warn,
-                format!("{home} zapisywalny dla grupy/innych ({mode:03o})"),
-                "chmod 700 $HOME",
-            ));
+            let target = mode & !0o022;
+            if fix && path_kind(home_path) == PathKind::Dir && set_mode(home_path, target) {
+                checks.push(check(
+                    "HOME uprawnienia",
+                    Status::Ok,
+                    format!("{home} (chmod {target:03o} naprawione z {mode:03o})"),
+                    "",
+                ));
+            } else {
+                checks.push(check(
+                    "HOME uprawnienia",
+                    Status::Warn,
+                    format!("{home} zapisywalny dla grupy/innych ({mode:03o})"),
+                    &format!("chmod {target:03o} $HOME"),
+                ));
+            }
         } else {
             checks.push(check(
                 "HOME uprawnienia",
@@ -431,7 +914,7 @@ pub fn doctor_checks(shell: Option<&Shell>, fix: bool) -> Vec<Check> {
             ));
         }
     }
-    match disk_free_kb(&home_path) {
+    match disk_free_kb(home_path) {
         Some((avail, total)) if total > 0 => {
             let used_pct = 100.0 * (1.0 - avail as f64 / total as f64);
             let status = if used_pct > 95.0 {
@@ -1689,6 +2172,148 @@ mod tests {
         let _ = cmd_doctor(None, &["--json".into()], &mut out, &mut err);
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("{\"checks\":["));
+    }
+
+    #[test]
+    fn redact_proxy_hides_credentials() {
+        assert_eq!(
+            redact_proxy_url("socks5h://user:haslo@127.0.0.1:9050"),
+            "socks5h://***@127.0.0.1:9050"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:3128"),
+            "http://127.0.0.1:3128"
+        );
+        assert_eq!(redact_proxy_url("(brak)"), "(brak)");
+    }
+
+    #[cfg(unix)]
+    fn doctor_temp_home(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zlom-doctor-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_creates_configs_dirs_history_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = doctor_temp_home("create");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o777)).unwrap();
+        // Bez --fix nic nie powstaje.
+        let checks = doctor_checks_at(&home, None, false);
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "config zlom" && c.status == Status::Warn));
+        assert!(!home.join(".zlom").exists());
+        // Z --fix: katalogi, configi i historia, bezpieczne tryby.
+        let checks = doctor_checks_at(&home, None, true);
+        for name in [
+            "config zlom",
+            "zlomrc",
+            "config rdza",
+            "config swapsrv",
+            "historia",
+        ] {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.name == name && c.status == Status::Ok),
+                "brak OK dla {name}: {checks:?}"
+            );
+        }
+        for rel in [
+            ".zlom/config.rdza",
+            ".zlomrc",
+            ".rdza/config.rdza",
+            ".swapsrv/config.rdza",
+            ".zlom_history",
+        ] {
+            assert_eq!(mode_of(&home.join(rel)), Some(0o600), "{rel}");
+        }
+        for rel in [".zlom", ".zlom/plugins", ".zlom/mux", ".zlom/sessions"] {
+            assert_eq!(mode_of(&home.join(rel)), Some(0o700), "{rel}");
+        }
+        // HOME: zapis grupy/innych zdjęty, odczyt/wykonanie zostają.
+        assert_eq!(mode_of(&home), Some(0o755));
+        // Utworzony config zlom parsuje się bez ostrzeżeń o kluczach.
+        let cfg = crate::config::load(home.to_str().unwrap());
+        assert!(cfg.exists);
+        // Drugi --fix niczego nie nadpisuje.
+        std::fs::write(home.join(".zlomrc"), "# moje\n").unwrap();
+        std::fs::set_permissions(home.join(".zlomrc"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let _ = doctor_checks_at(&home, None, true);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".zlomrc")).unwrap(),
+            "# moje\n"
+        );
+        assert_eq!(mode_of(&home.join(".zlomrc")), Some(0o600));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_removes_stale_mux_socket_and_token_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = doctor_temp_home("mux");
+        let mux = home.join(".zlom/mux");
+        std::fs::create_dir_all(&mux).unwrap();
+        // Martwy socket: listener zamknięty, plik zostaje.
+        let dead = mux.join("dead.sock");
+        {
+            let _listener = std::os::unix::net::UnixListener::bind(&dead).unwrap();
+        }
+        std::fs::write(mux.join("dead.token"), "sekret guest\n").unwrap();
+        std::fs::set_permissions(
+            mux.join("dead.token"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        // Zwykły plik .sock i symlink: doctor ich nie usuwa.
+        std::fs::write(mux.join("plain.sock"), "nie socket").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", mux.join("link.sock")).unwrap();
+        // Bez --fix martwy socket zostaje.
+        let checks = doctor_checks_at(&home, None, false);
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "sockety mux" && c.status == Status::Warn));
+        assert!(dead.exists());
+        let checks = doctor_checks_at(&home, None, true);
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "sockety mux" && c.status == Status::Warn));
+        assert!(!dead.exists(), "martwy socket usunięty");
+        assert!(
+            !mux.join("dead.token").exists(),
+            "token martwej sesji usunięty"
+        );
+        assert!(mux.join("plain.sock").exists(), "zwykły plik nietknięty");
+        assert!(mux.join("link.sock").exists(), "symlink nietknięty");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_never_follows_symlinks() {
+        let home = doctor_temp_home("symlink");
+        let outside = doctor_temp_home("symlink-outside");
+        std::os::unix::fs::symlink(&outside, home.join(".zlom")).unwrap();
+        std::os::unix::fs::symlink(outside.join("rc"), home.join(".zlomrc")).unwrap();
+        let checks = doctor_checks_at(&home, None, true);
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "katalog .zlom" && c.status == Status::Warn));
+        assert!(checks
+            .iter()
+            .any(|c| c.name == "zlomrc" && c.status == Status::Warn));
+        // Nic nie powstało po drugiej stronie symlinków.
+        assert!(!outside.join("config.rdza").exists());
+        assert!(!outside.join("rc").exists());
+        assert!(!outside.join("plugins").exists());
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

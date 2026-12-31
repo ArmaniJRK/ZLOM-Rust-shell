@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Bug-hunt fixes + small features: `zlom doctor --fix` creates
+  missing configs (0600, never overwriting), directories and
+  history, fixes permissions and removes stale mux sockets;
+  ALL_PROXY passwords redacted in doctor/tor. ZLOM parser:
+  dangling &&/|| and syntax errors are rc=2, editor full
+  CSI/bracketed paste, dynamic variables
+  ($RANDOM/$SECONDS/$UID...), ~user, wrapping arithmetic like
+  bash. `cola watch` rebuilds on file changes. RDZA installs
+  .deb/.tar packages from the Termux index (local E2E test, no
+  network), resolver diamonds/provides/conflicts fixed.
+  `mouldc repl` interactive and piped. Translators: stdin
+  pipe, `-o -` to stdout, `translate --run` from stdin;
+  duplicate definitions and out-of-i64 literals are errors.
+  SWAPSRV: .rdza depth limit (no more stack overflow),
+  duplicate keys, HTTP header sanitization. Clippy: 0
+  warnings everywhere.
+
 - Shared mux history + man-page completions: `~/.zlom_history` is
   shared by mux panes/sessions and separate shells — writes and
   trimming under an `flock` lock (`~/.zlom_history.lock`, also

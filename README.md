@@ -25,6 +25,12 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   w kodzie, manifest `.rdza` w źródle
 - `Programs/swapsrv` — SWAPSRV, dwukierunkowy serwer modułów
   (put/get), nikto-audyt i burp proxy-audyt własnego serwera.
+- Małe funkcje po polowaniu na błędy: `zlom doctor --fix`
+  (configi/katalogi/uprawnienia/martwe sockety mux), `cola watch`
+  (przebudowa przy zmianie plików), instalacja .deb/.tar z
+  indeksu Termuxa w RDZA, `mouldc repl`, tłumacze ze stdin
+  pipe (`echo kod | py2rust --run`, `-o -` na stdout).
+
 - `SECURITY.md` — audyt bezpieczeństwa wszystkich programów
   (2026-12-30), raporty `docs/audit.md` w każdym programie.
 

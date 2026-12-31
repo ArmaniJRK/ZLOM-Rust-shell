@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Poprawki po polowaniu na błędy + małe funkcje: `zlom doctor
+  --fix` tworzy brakujące configi (0600, bez nadpisywania),
+  katalogi i historię, naprawia uprawnienia i usuwa martwe
+  sockety mux; hasła w ALL_PROXY redagowane w doctor/tor.
+  Parser ZLOM: wiszące &&/|| i błędy składni to rc=2, edytor
+  pełne CSI/bracketed paste, zmienne dynamiczne
+  ($RANDOM/$SECONDS/$UID...), ~user, arytmetyka wrap jak bash.
+  `cola watch` przebudowuje przy zmianie plików. RDZA instaluje
+  pakiety .deb/.tar z indeksu Termuxa (test E2E lokalnie, bez
+  sieci), resolver: diamenty/provides/conflicts poprawione.
+  `mouldc repl` interaktywny i z pipe. Tłumacze: stdin pipe,
+  `-o -` na stdout, `translate --run` ze stdin; duplikaty
+  definicji i literały poza i64 to błędy. SWAPSRV: limit
+  głębokości .rdza (koniec stack overflow), duplikaty kluczy,
+  sanityzacja nagłówków HTTP. Clippy: 0 warningów wszędzie.
+
 - Wspólna historia mux + dopełnianie ze stron man: `~/.zlom_history`
   współdzielona przez panele/sesje mux i osobne powłoki — zapis i
   przycinanie pod blokadą `flock` (`~/.zlom_history.lock`, chroni

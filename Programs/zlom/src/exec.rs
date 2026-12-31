@@ -402,16 +402,44 @@ fn flush_stdio() {
 pub fn run_source(shell: &mut Shell, input: &str) -> i32 {
     let segments = split_segments(input);
     let mut status = shell.last_status;
+    // Flaga błędu składni jest lokalna dla tego źródła: zagnieżdżone
+    // eval/trap/cmdsub nie przerywa zewnętrznego źródła.
+    let outer_syntax_error = std::mem::replace(&mut shell.syntax_error, false);
     for segment in segments {
         check_traps(shell);
         if shell.should_exit.is_some() || shell.flow != Flow::None {
             break;
         }
+        if let Some(message) = &segment.syntax_error {
+            eprintln!(
+                "zlom: błąd składni: linia {}, kolumna {}: {message}",
+                segment.line, segment.col
+            );
+            status = 2;
+            shell.last_status = status;
+            break;
+        }
         // Łącznik &&/||: segment warunkowy; pominięty nie zmienia
-        // statusu (jak w bashu `a && b || c`).
+        // statusu (jak w bashu `a && b || c`). Pominięty segment
+        // nadal musi być poprawny składniowo (`false && fi` to
+        // błąd składni, nie ciche pominięcie).
         match segment.connector {
-            Connector::And if status != 0 => continue,
-            Connector::Or if status == 0 => continue,
+            Connector::And if status != 0 => {
+                if !validate_segment(shell, &segment) {
+                    status = 2;
+                    shell.last_status = status;
+                    break;
+                }
+                continue;
+            }
+            Connector::Or if status == 0 => {
+                if !validate_segment(shell, &segment) {
+                    status = 2;
+                    shell.last_status = status;
+                    break;
+                }
+                continue;
+            }
             _ => {}
         }
         if guard::is_fork_bomb(&segment.text)
@@ -454,8 +482,48 @@ pub fn run_source(shell: &mut Shell, input: &str) -> i32 {
             shell.condition_depth -= 1;
         }
         shell.last_status = status;
+        if shell.syntax_error {
+            // Błąd składni przerywa resztę źródła (jak bash):
+            // późniejszy segment nie może przykryć kodu 2.
+            status = 2;
+            shell.last_status = status;
+            break;
+        }
     }
+    shell.syntax_error = outer_syntax_error;
     status
+}
+
+/// Sama walidacja składni pominiętego segmentu &&/|| (bez wykonania).
+/// False = błąd składni (już wypisany).
+fn validate_segment(shell: &Shell, segment: &Segment) -> bool {
+    let expanded = expand_aliases(shell, &segment.text);
+    if expanded.trim().is_empty() {
+        return true;
+    }
+    let tokens = match tokenize_pos(&expanded) {
+        Ok(tokens) => tokens,
+        Err(msg) => {
+            eprintln!("zlom: {}", msg.shifted(segment.line, segment.col));
+            return false;
+        }
+    };
+    if tokens
+        .iter()
+        .all(|(t, _)| matches!(t, Token::Newline | Token::Semi))
+    {
+        return true;
+    }
+    match parse_pos(tokens) {
+        Ok(_) => true,
+        Err(msg) => {
+            eprintln!(
+                "zlom: błąd składni: {}",
+                msg.shifted(segment.line, segment.col)
+            );
+            false
+        }
+    }
 }
 
 /// Jedna linia (REPL po zebraniu kontynuacji PS2).
@@ -501,11 +569,13 @@ pub fn run_script(shell: &mut Shell, content: &str) -> i32 {
 /// segmentu w całym źródle, żeby błędy składni wskazywały prawdziwą
 /// linię i kolumnę w skrypcie, nie w segmencie.
 fn run_parsed(shell: &mut Shell, text: &str, base_line: usize, base_col: usize) -> i32 {
+    shell.current_line = base_line;
     let tokens = match tokenize_pos(text) {
         Ok(tokens) => tokens,
         Err(msg) => {
             eprintln!("zlom: {}", msg.shifted(base_line, base_col));
             shell.last_status = 2;
+            shell.syntax_error = true;
             return 2;
         }
     };
@@ -520,6 +590,7 @@ fn run_parsed(shell: &mut Shell, text: &str, base_line: usize, base_col: usize) 
         Err(msg) => {
             eprintln!("zlom: błąd składni: {}", msg.shifted(base_line, base_col));
             shell.last_status = 2;
+            shell.syntax_error = true;
             return 2;
         }
     };
@@ -732,6 +803,10 @@ struct Segment {
     stdin_null: bool,
     /// Po segmencie stoi jeszcze &&/|| (set -e nie wychodzi na nim).
     chain_continues: bool,
+    /// Segment syntetyczny: błąd składni wykryty przy dzieleniu
+    /// (wiszący `&&`/`||`, pusty segment przed `;`), którego parser
+    /// by nie zobaczył, bo separator zniknął przy dzieleniu.
+    syntax_error: Option<String>,
 }
 
 /// Skaner współdzielony przez dzielenie na segmenty i ekspansję aliasów:
@@ -1037,9 +1112,31 @@ fn split_segments(input: &str) -> Vec<Segment> {
                 connector: next_connector,
                 stdin_null: next_stdin_null,
                 chain_continues: false,
+                syntax_error: None,
             });
             next_connector = Connector::Seq;
             next_stdin_null = false;
+        }};
+    }
+    // Segment-błąd składni w miejscu operatora (pozycja = scanner.i):
+    // wiszący &&/|| albo pusty segment przed `;`. Connector Seq, żeby
+    // błąd nie został pominięty przez warunek &&/||.
+    macro_rules! push_error_segment {
+        ($message:expr) => {{
+            let (line, col) = segment_pos(&scanner.chars, scanner.i);
+            segments.push(Segment {
+                text: String::new(),
+                line,
+                col,
+                background: false,
+                connector: Connector::Seq,
+                stdin_null: false,
+                chain_continues: false,
+                syntax_error: Some($message.to_string()),
+            });
+            next_connector = Connector::Seq;
+            next_stdin_null = false;
+            chain_start = None;
         }};
     }
 
@@ -1149,6 +1246,17 @@ fn split_segments(input: &str) -> Vec<Segment> {
                     seg_start = scanner.i;
                     seg_has_content = false;
                     chain_start = None;
+                } else if scanner.depth() == 0
+                    && !seg_has_content
+                    && scanner.pending_heredocs.is_empty()
+                {
+                    // Pusty segment przed `;` (`; echo`, `echo;;` to
+                    // osobny token, `echo &;`, `echo && ; echo`):
+                    // błąd składni jak w bashu, nie ciche pominięcie.
+                    push_error_segment!("nieoczekiwany token: ;");
+                    scanner.i += 1;
+                    seg_start = scanner.i;
+                    seg_has_content = false;
                 } else {
                     scanner.i += 1;
                 }
@@ -1194,7 +1302,22 @@ fn split_segments(input: &str) -> Vec<Segment> {
                         seg_start = scanner.i;
                         seg_has_content = false;
                         next_connector = Connector::And;
+                    } else if scanner.depth() == 0
+                        && !seg_has_content
+                        && scanner.pending_heredocs.is_empty()
+                        && matches!(next_connector, Connector::And | Connector::Or)
+                    {
+                        // `echo && && echo`: drugi operator bez komendy.
+                        push_error_segment!("nieoczekiwany token: &&");
+                        scanner.i += 2;
+                        seg_start = scanner.i;
+                        seg_has_content = false;
                     } else {
+                        // Wiodące `&&` zostaje w tekście segmentu —
+                        // parser zgłosi błąd z pozycją.
+                        if scanner.depth() == 0 && !seg_has_content {
+                            seg_has_content = true;
+                        }
                         scanner.i += 2;
                     }
                     scanner.at_command_start = true;
@@ -1249,6 +1372,7 @@ fn split_segments(input: &str) -> Vec<Segment> {
                                 connector,
                                 stdin_null: false,
                                 chain_continues: false,
+                                syntax_error: None,
                             });
                             next_connector = Connector::Seq;
                             next_stdin_null = false;
@@ -1284,7 +1408,19 @@ fn split_segments(input: &str) -> Vec<Segment> {
                         seg_start = scanner.i;
                         seg_has_content = false;
                         next_connector = Connector::Or;
+                    } else if scanner.depth() == 0
+                        && !seg_has_content
+                        && scanner.pending_heredocs.is_empty()
+                        && matches!(next_connector, Connector::And | Connector::Or)
+                    {
+                        push_error_segment!("nieoczekiwany token: ||");
+                        scanner.i += 2;
+                        seg_start = scanner.i;
+                        seg_has_content = false;
                     } else {
+                        if scanner.depth() == 0 && !seg_has_content {
+                            seg_has_content = true;
+                        }
                         scanner.i += 2;
                     }
                 } else if scanner.depth() == 0
@@ -1332,7 +1468,17 @@ fn split_segments(input: &str) -> Vec<Segment> {
             }
         }
     }
-    if seg_start < scanner.chars.len() {
+    if !seg_has_content && matches!(next_connector, Connector::And | Connector::Or) {
+        // Wiszący `&&`/`||` na końcu źródła (też po komentarzu albo
+        // nowej linii): brak komendy to błąd składni, nie sukces.
+        // Pozycja: koniec źródła.
+        scanner.i = scanner.chars.len();
+        push_error_segment!(if next_connector == Connector::And {
+            "brak komendy po &&"
+        } else {
+            "brak komendy po ||"
+        });
+    } else if seg_start < scanner.chars.len() {
         let text: String = scanner.chars[seg_start..].iter().collect();
         if !text.trim().is_empty() {
             let (line, col) = segment_pos(&scanner.chars, seg_start);
@@ -1344,6 +1490,7 @@ fn split_segments(input: &str) -> Vec<Segment> {
                 connector: next_connector,
                 stdin_null: next_stdin_null,
                 chain_continues: false,
+                syntax_error: None,
             });
         }
     }

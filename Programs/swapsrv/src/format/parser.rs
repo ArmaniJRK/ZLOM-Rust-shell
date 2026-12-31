@@ -135,9 +135,16 @@ impl Document {
     }
 }
 
+/// Maksymalna głębokość zagnieżdżenia bloków/list. Bez limitu
+/// malformed wejście (`a { a { a { ...` x100000, np. manifest
+/// z obcego serwera) przepełniało stos parsera i abortowało proces
+/// zamiast zwrócić błąd.
+pub const MAX_DEPTH: usize = 64;
+
 struct Parser {
     tokens: Vec<Token>,
     position: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -183,6 +190,16 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Block, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error("blocks nested too deeply"));
+        }
+        self.depth += 1;
+        let result = self.parse_block_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, String> {
         let token = self.advance();
         let name = match token.kind {
             TokenKind::Ident(name) => name,
@@ -200,12 +217,27 @@ impl Parser {
                 TokenKind::Eof => return Err(self.error("expected '}' to close block")),
                 TokenKind::Ident(_) => {
                     // Identyfikator + '{' to blok zagnieżdżony,
-                    // identyfikator + '=' to przypisanie.
-                    let next = self.tokens.get(self.position + 1);
+                    // identyfikator + '=' to przypisanie. '{' może być
+                    // w następnej linii (jak na poziomie głównym).
+                    let next = self.tokens[self.position + 1..]
+                        .iter()
+                        .find(|t| !matches!(t.kind, TokenKind::Newline));
                     if matches!(next.map(|t| &t.kind), Some(TokenKind::LBrace)) {
                         children.push(self.parse_block()?);
                     } else {
-                        assignments.push(self.parse_assignment()?);
+                        let assignment = self.parse_assignment()?;
+                        // Duplikat klucza: get() brał pierwszy po cichu,
+                        // więc np. drugi `token = ...` był ignorowany.
+                        if assignments
+                            .iter()
+                            .any(|a: &Assignment| a.key == assignment.key)
+                        {
+                            return Err(format!(
+                                "duplicate key '{}' at line {}",
+                                assignment.key, assignment.line
+                            ));
+                        }
+                        assignments.push(assignment);
                     }
                 }
                 _ => return Err(self.error("expected property name or nested block")),
@@ -259,6 +291,16 @@ impl Parser {
     }
 
     fn parse_list(&mut self) -> Result<Value, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error("lists nested too deeply"));
+        }
+        self.depth += 1;
+        let result = self.parse_list_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_list_inner(&mut self) -> Result<Value, String> {
         let mut values = Vec::new();
         self.skip_newlines();
         if matches!(self.current().kind, TokenKind::RBracket) {
@@ -290,6 +332,7 @@ pub fn parse(source: &str) -> Result<Document, String> {
     let mut parser = Parser {
         tokens,
         position: 0,
+        depth: 0,
     };
     parser.parse_document()
 }

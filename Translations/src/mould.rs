@@ -5124,12 +5124,7 @@ fn expr(e: &Expr) -> Result<String, Error> {
             }
         }
         Expr::Bin(a, op, b) => {
-            let op = match op.as_str() {
-                "&&" => "&&",
-                "||" => "||",
-                other => other,
-            };
-            format!("[{} {} {}]", expr(a)?, op, expr(b)?)
+            format!("[{} {} {}]", expr(a)?, op.as_str(), expr(b)?)
         }
         Expr::Unary(op, a) => format!("[{}{}]", op, expr(a)?),
         Expr::Call(name, args) => {

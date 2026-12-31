@@ -4,10 +4,10 @@ translate \- tłumacz kodu między językami przez wspólny IR
 .SH SKŁADNIA
 .B translate --from \fIjęzyk\fR --to \fIjęzyk\fR [plik] [-o wyjście]
 .br
-.B translate --run \fIplik\fR [-- argumenty]
+.B translate --from \fIjęzyk\fR --to \fIjęzyk\fR --run [-] [-- argumenty]
 .br
 .SH OPIS
-Translations tłumaczy podzbiór kodu między Rust, Python, Kotlin, JavaScript/Node, C, C++, Ruby i MOULD przez wspólny IR z analizą typów. To nie pełna kompatybilność języków; macierz konstrukcji jest w README Translations. Programy język2język (py2rust itd.) mają ustaloną parę.
+Translations tłumaczy podzbiór kodu między Rust, Python, Kotlin, JavaScript/Node, C, C++, Ruby i MOULD przez wspólny IR z analizą typów. To nie pełna kompatybilność języków; macierz konstrukcji jest w README Translations. Bez pliku albo z \- czyta stdin (pipe), \-o \- pisze na stdout, \-\-run tłumaczy i uruchamia także ze stdin. Programy język2język (py2rust itd.) mają ustaloną parę.
 .SH OPCJE
 .TP
 .B \-h, \-\-help

@@ -551,20 +551,28 @@ fn cmd_rdza(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
 /// to 1 i leci podpowiedź, jak go uruchomić. `off` zdejmuje
 /// zmienne. HTTPS bez Tora działa jak dotąd (curl/wget wprost).
 fn tor_socks_addr(shell: &Shell, arg: Option<&str>) -> String {
-    if let Some(addr) = arg {
-        return addr
+    // Zdejmij schemat i ewentualne user:haslo@ — adres SOCKS to
+    // samo host:port, a dane logowania nie mogą trafiać do wyjścia.
+    let strip = |addr: &str| -> String {
+        let addr = addr
             .trim()
             .trim_start_matches("socks5h://")
             .trim_start_matches("socks5://")
-            .trim_end_matches('/')
-            .to_string();
+            .trim_end_matches('/');
+        match addr.rfind('@') {
+            Some(at) => addr[at + 1..].to_string(),
+            None => addr.to_string(),
+        }
+    };
+    if let Some(addr) = arg {
+        return strip(addr);
     }
     if let Some(addr) = shell.get_var("ZLOM_TOR_SOCKS") {
-        return addr.to_string();
+        return strip(addr);
     }
     if let Some(proxy) = shell.get_var("ALL_PROXY") {
-        if let Some(rest) = proxy.strip_prefix("socks5h://") {
-            return rest.trim_end_matches('/').to_string();
+        if proxy.starts_with("socks5h://") || proxy.starts_with("socks5://") {
+            return strip(proxy);
         }
     }
     "127.0.0.1:9050".to_string()
@@ -629,7 +637,8 @@ fn cmd_tor(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dy
         }
         "status" => {
             let addr = tor_socks_addr(shell, args.get(1).map(|s| s.as_str()));
-            let proxy = shell.get_var("ALL_PROXY").unwrap_or("(brak)").to_string();
+            let proxy =
+                crate::tools::redact_proxy_url(shell.get_var("ALL_PROXY").unwrap_or("(brak)"));
             let _ = writeln!(
                 out,
                 "tor: ALL_PROXY={proxy} RDZA_TOR={}",

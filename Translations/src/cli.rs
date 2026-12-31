@@ -59,7 +59,7 @@ Użycie:
   {name} --help
   {name} --version
 
-Bez pliku wejściowego (albo z -) czyta ze stdin. Bez -o pisze na stdout.
+Bez pliku wejściowego (albo z -) czyta ze stdin. Bez -o (albo z -o -) pisze na stdout.
 --run tłumaczy i uruchamia wynik w języku docelowym ({to}).
 Kody wyjścia: 0 ok, 1 błąd tłumaczenia/uruchomienia, 2 błąd użycia.
 
@@ -237,6 +237,7 @@ pub fn run_pair_args_os(name: &str, from: Language, to: Language, args: &[OsStri
     let mut input: Option<PathBuf> = None;
     let mut seen_input = false;
     let mut output: Option<PathBuf> = None;
+    let mut seen_output = false;
     let mut run = false;
     let mut run_args: Vec<OsString> = Vec::new();
     let mut i = 0;
@@ -252,7 +253,11 @@ pub fn run_pair_args_os(name: &str, from: Language, to: Language, args: &[OsStri
             Some("-o" | "--output") => {
                 i += 1;
                 match args.get(i) {
-                    Some(path) => output = Some(PathBuf::from(path)),
+                    // `-o -` to stdout (konwencja), nie plik o nazwie "-".
+                    Some(path) => {
+                        seen_output = true;
+                        output = (path.to_str() != Some("-")).then(|| PathBuf::from(path));
+                    }
                     None => {
                         err_line(&format!("{name}: -o wymaga nazwy pliku"));
                         return ExitCode::from(2);
@@ -288,7 +293,7 @@ pub fn run_pair_args_os(name: &str, from: Language, to: Language, args: &[OsStri
         }
         i += 1;
     }
-    if run && output.is_some() {
+    if run && seen_output {
         err_line(&format!("{name}: --run i -o wykluczają się"));
         return ExitCode::from(2);
     }
@@ -479,7 +484,7 @@ fn run_command(name: &str, program: &str, args: &[OsString]) -> i32 {
 /// Tłumaczenie już wykonane; uruchamia wynik w języku docelowym.
 /// UWAGA: to wykonanie kodu z prawami użytkownika, nie sandbox —
 /// `--run` na niezaufanym źródle jest jak uruchomienie go wprost.
-fn run_translated(name: &str, to: Language, code: &str, run_args: &[OsString]) -> ExitCode {
+pub fn run_translated(name: &str, to: Language, code: &str, run_args: &[OsString]) -> ExitCode {
     if to == Language::Kotlin {
         err_line(&format!(
             "{name}: --run dla Kotlina nie jest obsługiwane (brak zakładanego kotlinc); \
@@ -546,7 +551,7 @@ fn run_translated(name: &str, to: Language, code: &str, run_args: &[OsString]) -
         Language::Mould => run_command(
             name,
             "mouldc",
-            &with_args(&OsString::from("run"), &[code_arg.clone()]),
+            &with_args(&OsString::from("run"), std::slice::from_ref(&code_arg)),
         ),
         Language::Kotlin => unreachable!("kotlin handled above"),
     };

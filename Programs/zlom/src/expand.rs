@@ -287,30 +287,59 @@ fn ifs_joiner(shell: &Shell) -> String {
     }
 }
 
-fn split_tilde(shell: &Shell, text: &str) -> Option<(String, String)> {
-    let home = shell.get_var("HOME")?.to_string();
-    if text == "~" {
-        Some((home, String::new()))
-    } else {
-        text.strip_prefix("~/")
-            .map(|rest| (home, format!("/{rest}")))
+/// Katalog domowy użytkownika z /etc/passwd (~user). Brak wpisu
+/// (albo brak pliku, np. Android) = None i tylda zostaje literalna,
+/// jak w bashu dla nieznanego użytkownika.
+fn user_home(user: &str) -> Option<String> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        if fields.next() == Some(user) {
+            // name:passwd:uid:gid:gecos:home:shell
+            return fields.nth(4).map(|home| home.to_string());
+        }
     }
+    None
+}
+
+/// Tylda na początku tekstu: `~`, `~/...`, `~user[/...]`,
+/// `~+[/...]` (PWD), `~-[/...]` (OLDPWD). Zwraca (katalog, reszta
+/// z wiodącym `/` albo pusta). Nieznany user / brak OLDPWD = None.
+fn split_tilde(shell: &Shell, text: &str) -> Option<(String, String)> {
+    let rest = text.strip_prefix('~')?;
+    let (name, tail) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let home = match name {
+        "" => shell.get_var("HOME")?.to_string(),
+        "+" => shell.get_var("PWD")?.to_string(),
+        "-" => shell.get_var("OLDPWD")?.to_string(),
+        user if user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) =>
+        {
+            user_home(user)?
+        }
+        _ => return None,
+    };
+    Some((home, tail.to_string()))
 }
 
 fn expand_tilde(shell: &Shell, text: &str, after_colon: bool) -> String {
-    let mut out = match split_tilde(shell, text) {
+    let expand_one = |part: &str| match split_tilde(shell, part) {
         Some((home, rest)) => format!("{home}{rest}"),
-        None => text.to_string(),
+        None => part.to_string(),
     };
     if after_colon {
-        if let Some(home) = shell.get_var("HOME").map(|s| s.to_string()) {
-            out = out.replace(":~/", &format!(":{home}/"));
-            if out.ends_with(":~") {
-                out = format!("{}:{home}", &out[..out.len() - 2]);
-            }
-        }
+        // Przypisanie: tylda też po każdym `:` (PATH=~/bin:~root/bin).
+        text.split(':')
+            .map(expand_one)
+            .collect::<Vec<_>>()
+            .join(":")
+    } else {
+        expand_one(text)
     }
-    out
 }
 
 fn eval_part(shell: &mut Shell, part: &Part) -> Expanded {
@@ -319,6 +348,9 @@ fn eval_part(shell: &mut Shell, part: &Part) -> Expanded {
         Part::Var { name, .. } => {
             if shell.nounset && !shell.is_set(name) {
                 set_expand_error(shell, format!("{name}: zmienna nieustawiona"));
+            }
+            if let Some(value) = shell.dynamic_var(name) {
+                return Expanded::Single(value);
             }
             Expanded::Single(shell.get_var(name).unwrap_or("").to_string())
         }
@@ -555,12 +587,19 @@ fn eval_param(shell: &mut Shell, raw: &str) -> Expanded {
         };
     }
 
-    // ${x^^} ${x,,} ${x^} ${x,} — wielkość liter.
+    // ${x^^} ${x,,} ${x^} ${x,} — wielkość liter, opcjonalnie tylko
+    // znaki pasujące do wzorca: ${x^^l}, ${x,,[A-M]}.
     if rest.starts_with('^') || rest.starts_with(',') {
         let upper = rest.starts_with('^');
         let all = rest.len() >= 2 && rest.chars().nth(1) == rest.chars().next();
+        let pattern_text = if all { &rest[2..] } else { &rest[1..] };
+        let pattern = if pattern_text.is_empty() {
+            None
+        } else {
+            Some(expand_fragment_pattern(shell, pattern_text))
+        };
         let value = single_of(base.expanded);
-        return Expanded::Single(change_case(&value, upper, all));
+        return Expanded::Single(change_case(&value, upper, all, pattern.as_deref()));
     }
 
     // ${x@Q} ${x@E} — cytowanie / sekwencje ucieczki.
@@ -683,6 +722,9 @@ fn eval_indirect(shell: &mut Shell, rest: &str) -> Option<Expanded> {
         if subscript.is_none() && tail.is_empty() && crate::lexer::is_valid_name(&name) {
             let target = shell.get_var(&name).unwrap_or("").to_string();
             if crate::lexer::is_valid_name(&target) {
+                if let Some(value) = shell.dynamic_var(&target) {
+                    return Some(Expanded::Single(value));
+                }
                 return Some(Expanded::Single(
                     shell.get_var(&target).unwrap_or("").to_string(),
                 ));
@@ -803,6 +845,15 @@ fn base_value(shell: &mut Shell, name: &str, subscript: Option<&str>) -> BaseVal
             is_set,
             expanded: Expanded::Single(value),
         };
+    }
+    if subscript.is_none() {
+        if let Some(value) = shell.dynamic_var(name) {
+            return BaseVal {
+                is_null: value.is_empty(),
+                is_set: true,
+                expanded: Expanded::Single(value),
+            };
+        }
     }
     // Nameref: ${ref[...]} czyta cel; tablica asocjacyjna ma własne
     // wartości/klucze zamiast indeksów liczbowych.
@@ -1161,10 +1212,13 @@ fn replace_pattern(
     out
 }
 
-fn change_case(value: &str, upper: bool, all: bool) -> String {
+fn change_case(value: &str, upper: bool, all: bool, pattern: Option<&str>) -> String {
     let mut out = String::new();
     for (idx, c) in value.chars().enumerate() {
-        if all || idx == 0 {
+        let matches = pattern
+            .map(|pattern| pattern_match(pattern, &c.to_string()))
+            .unwrap_or(true);
+        if (all || idx == 0) && matches {
             if upper {
                 out.extend(c.to_uppercase());
             } else {

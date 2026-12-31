@@ -61,6 +61,15 @@ pub enum Key {
     CtrlG,
     /// Goły ESC (bez sekwencji): anuluj reverse-i-search.
     Escape,
+    /// Ctrl/Alt+strzałka, Alt+b/f: ruch o słowo.
+    WordLeft,
+    WordRight,
+    /// Alt+d: usuń słowo w przód.
+    DeleteWord,
+    /// Początek/koniec bracketed paste (ESC[200~ / ESC[201~):
+    /// treść wklejki wstawiamy, nigdy nie wykonujemy po drodze.
+    PasteStart,
+    PasteEnd,
     Unknown,
 }
 
@@ -74,41 +83,78 @@ pub enum Action {
     ClearScreen,
 }
 
-/// Dekoduje sekwencję escape po ESC (bez samego ESC): `[A` itd.
-/// Zwraca klawisz i liczbę zużytych bajtów; None = za mało danych.
+/// Dekoduje sekwencję escape po ESC (bez samego ESC): `[A`,
+/// `[1;5C` (Ctrl+Right), `[3;5~`, `[200~` (bracketed paste),
+/// `OA`, Alt+b/f/d itd. Zwraca klawisz i liczbę zużytych bajtów;
+/// None = za mało danych (czekamy na resztę sekwencji).
+/// Cała sekwencja CSI jest zawsze konsumowana — wcześniej
+/// `[1;5D` zostawiało `5D` do wstawienia jako tekst.
 pub fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
     if bytes.is_empty() {
         return None;
     }
     match bytes[0] {
         b'[' => {
-            if bytes.len() < 2 {
+            // CSI: parametry 0x30-0x3f, pośrednie 0x20-0x2f,
+            // bajt końcowy 0x40-0x7e.
+            let mut i = 1;
+            while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+                i += 1;
+            }
+            let params = &bytes[1..i];
+            while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i >= bytes.len() {
                 return None;
             }
-            match bytes[1] {
-                b'A' => Some((Key::Up, 2)),
-                b'B' => Some((Key::Down, 2)),
-                b'C' => Some((Key::Right, 2)),
-                b'D' => Some((Key::Left, 2)),
-                b'H' => Some((Key::Home, 2)),
-                b'F' => Some((Key::End, 2)),
-                b'1'..=b'8' => {
-                    if bytes.len() < 3 {
-                        return None;
-                    }
-                    if bytes[2] != b'~' {
-                        return Some((Key::Unknown, 3));
-                    }
-                    let key = match bytes[1] {
-                        b'1' | b'7' => Key::Home,
-                        b'4' | b'8' => Key::End,
-                        b'3' => Key::Delete,
-                        _ => Key::Unknown,
-                    };
-                    Some((key, 3))
-                }
-                _ => Some((Key::Unknown, 2)),
+            let final_byte = bytes[i];
+            if !(0x40..=0x7e).contains(&final_byte) {
+                return Some((Key::Unknown, i + 1));
             }
+            let consumed = i + 1;
+            // Parametry liczbowe rozdzielone ';' (np. "1;5", "200").
+            let fields: Vec<Option<u32>> = params
+                .split(|b| *b == b';')
+                .map(|field| {
+                    std::str::from_utf8(field)
+                        .ok()
+                        .and_then(|text| text.parse().ok())
+                })
+                .collect();
+            let first = fields.first().copied().flatten();
+            let modifier = fields.get(1).copied().flatten().unwrap_or(1);
+            let word_motion = modifier >= 3; // Alt=3, Ctrl=5, kombinacje wyżej
+            let key = match final_byte {
+                b'A' => Key::Up,
+                b'B' => Key::Down,
+                b'C' if word_motion => Key::WordRight,
+                b'C' => Key::Right,
+                b'D' if word_motion => Key::WordLeft,
+                b'D' => Key::Left,
+                b'H' => Key::Home,
+                b'F' => Key::End,
+                b'~' => match first {
+                    Some(1 | 7) => Key::Home,
+                    Some(4 | 8) => Key::End,
+                    Some(3) => Key::Delete,
+                    Some(200) => Key::PasteStart,
+                    Some(201) => Key::PasteEnd,
+                    // Insert/PgUp/PgDn/F1-F12: konsumujemy bez akcji.
+                    _ => Key::Unknown,
+                },
+                // Kitty keyboard protocol: CSI kod;modyfikator u.
+                b'u' => match first {
+                    Some(13) => Key::Enter,
+                    Some(9) => Key::Tab,
+                    Some(27) => Key::Escape,
+                    Some(127) => Key::Backspace,
+                    _ => Key::Unknown,
+                },
+                // Shift-Tab (Z), raporty myszy (M/m), reszta: bez akcji.
+                _ => Key::Unknown,
+            };
+            Some((key, consumed))
         }
         b'O' => {
             if bytes.len() < 2 {
@@ -125,6 +171,13 @@ pub fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
             };
             Some((key, 2))
         }
+        // Alt+klawisz (ESC + znak): b/f ruch o słowo, d usuń słowo,
+        // Backspace jak Ctrl-W. Inne Alt+znak konsumujemy bez akcji,
+        // żeby znak nie wpadł do linii.
+        b'b' | b'B' => Some((Key::WordLeft, 1)),
+        b'f' | b'F' => Some((Key::WordRight, 1)),
+        b'd' | b'D' => Some((Key::DeleteWord, 1)),
+        0x7f | 0x08 => Some((Key::CtrlW, 1)),
         _ => Some((Key::Unknown, 1)),
     }
 }
@@ -229,6 +282,8 @@ impl Editor {
     /// Obsługuje klawisz. `history` = historia sesji (do góra/dół,
     /// podpowiedzi i Ctrl-R).
     pub fn handle(&mut self, key: Key, history: &[String]) -> Action {
+        // pos jest publiczne: przytnij, żeby cudzy stan nie panikował.
+        self.pos = self.pos.min(self.buf.len());
         if key != Key::Tab {
             self.tab_pending = false;
         }
@@ -289,6 +344,19 @@ impl Editor {
                 }
                 Action::None
             }
+            Key::WordLeft => {
+                self.pos = self.word_left_pos();
+                Action::None
+            }
+            Key::WordRight => {
+                self.pos = self.word_right_pos();
+                Action::None
+            }
+            Key::DeleteWord => {
+                let end = self.word_right_pos();
+                self.buf.drain(self.pos..end);
+                Action::None
+            }
             Key::CtrlK => {
                 self.buf.truncate(self.pos);
                 Action::None
@@ -299,12 +367,12 @@ impl Editor {
                 Action::None
             }
             Key::CtrlW => {
-                // Usuń słowo wstecz (z poprzedzającymi spacjami).
+                // Usuń słowo wstecz (z poprzedzającymi białymi znakami).
                 let mut end = self.pos;
-                while end > 0 && self.buf[end - 1] == ' ' {
+                while end > 0 && matches!(self.buf[end - 1], ' ' | '\t') {
                     end -= 1;
                 }
-                while end > 0 && self.buf[end - 1] != ' ' {
+                while end > 0 && !matches!(self.buf[end - 1], ' ' | '\t') {
                     end -= 1;
                 }
                 self.buf.drain(end..self.pos);
@@ -327,16 +395,21 @@ impl Editor {
             Key::Tab => Action::Complete,
             Key::Up => {
                 if !history.is_empty() {
+                    // Historia mogła się skurczyć (history -c):
+                    // indeks poza zakresem traktujemy jak start.
                     match self.history_index {
                         None => {
                             self.saved_line = self.line();
                             self.history_index = Some(history.len() - 1);
                         }
+                        Some(i) if i >= history.len() => {
+                            self.history_index = Some(history.len() - 1);
+                        }
                         Some(0) => {}
                         Some(i) => self.history_index = Some(i - 1),
                     }
-                    if let Some(i) = self.history_index {
-                        let entry = history[i].clone();
+                    if let Some(entry) = self.history_index.and_then(|i| history.get(i)) {
+                        let entry = entry.clone();
                         self.set_line(&entry);
                     }
                 }
@@ -358,9 +431,39 @@ impl Editor {
                 }
                 Action::None
             }
-            // CtrlR obsłużony wyżej; CtrlG/Escape poza wyszukiwaniem nic nie robią.
-            Key::CtrlR | Key::CtrlG | Key::Escape | Key::Unknown => Action::None,
+            // CtrlR obsłużony wyżej; CtrlG/Escape poza wyszukiwaniem
+            // nic nie robią; PasteStart/End obsługuje pętla IO.
+            Key::CtrlR
+            | Key::CtrlG
+            | Key::Escape
+            | Key::PasteStart
+            | Key::PasteEnd
+            | Key::Unknown => Action::None,
         }
+    }
+
+    /// Początek poprzedniego słowa (Ctrl/Alt+Left, Alt+b).
+    fn word_left_pos(&self) -> usize {
+        let mut pos = self.pos.min(self.buf.len());
+        while pos > 0 && matches!(self.buf[pos - 1], ' ' | '\t') {
+            pos -= 1;
+        }
+        while pos > 0 && !matches!(self.buf[pos - 1], ' ' | '\t') {
+            pos -= 1;
+        }
+        pos
+    }
+
+    /// Koniec następnego słowa (Ctrl/Alt+Right, Alt+f/d).
+    fn word_right_pos(&self) -> usize {
+        let mut pos = self.pos.min(self.buf.len());
+        while pos < self.buf.len() && matches!(self.buf[pos], ' ' | '\t') {
+            pos += 1;
+        }
+        while pos < self.buf.len() && !matches!(self.buf[pos], ' ' | '\t') {
+            pos += 1;
+        }
+        pos
     }
 
     /// Klawisze w trybie Ctrl-R. Enter wykonuje dopasowanie (jak bash),
@@ -1243,6 +1346,70 @@ fn redraw(
     let _ = stdout.flush();
 }
 
+/// Czyta treść bracketed paste do ESC[201~ i wstawia znaki do
+/// edytora. Nowe linie zostają w buforze (komenda wielolinijkowa
+/// wykona się dopiero po Enter), znaki sterujące poza tab/newline
+/// są odrzucane, a wklejka ma limit 1M znaków (reszta jest
+/// konsumowana i odrzucana, żeby nie zalać pamięci).
+fn read_paste(editor: &mut Editor, history: &[String]) {
+    const END: &[u8] = b"\x1b[201~";
+    const LIMIT: usize = 1_000_000;
+    let mut matched = 0usize;
+    let mut inserted = 0usize;
+    let mut utf8: Vec<u8> = Vec::new();
+    let mut insert = |editor: &mut Editor, byte: u8, inserted: &mut usize| {
+        if *inserted >= LIMIT {
+            return;
+        }
+        match byte {
+            b'\r' | b'\n' => {
+                editor.handle(Key::Char('\n'), history);
+                *inserted += 1;
+            }
+            b'\t' => {
+                editor.handle(Key::Char('\t'), history);
+                *inserted += 1;
+            }
+            0x00..=0x1f | 0x7f => {}
+            _ => {
+                utf8.push(byte);
+                if let Ok(text) = std::str::from_utf8(&utf8) {
+                    for c in text.chars() {
+                        editor.handle(Key::Char(c), history);
+                        *inserted += 1;
+                    }
+                    utf8.clear();
+                } else if utf8.len() >= 4 {
+                    utf8.clear();
+                }
+            }
+        }
+    };
+    loop {
+        let Some(byte) = crate::exec::read_fd_byte(0) else {
+            return;
+        };
+        if byte == END[matched] {
+            matched += 1;
+            if matched == END.len() {
+                return;
+            }
+            continue;
+        }
+        // Niedopasowany prefiks terminatora to treść wklejki
+        // (sam ESC odrzucamy jako znak sterujący).
+        for &prefix_byte in &END[..matched] {
+            insert(editor, prefix_byte, &mut inserted);
+        }
+        matched = 0;
+        if byte == END[0] {
+            matched = 1;
+        } else {
+            insert(editor, byte, &mut inserted);
+        }
+    }
+}
+
 /// Czyta jedną fizyczną linię edytorem raw (bez prawego promptu).
 #[allow(dead_code)]
 pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
@@ -1273,6 +1440,18 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
     let color = colors_enabled(shell.get_var("ZLOM_NO_COLOR"), shell.get_var("NO_COLOR"));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    // Bracketed paste: terminal otacza wklejkę ESC[200~ .. ESC[201~,
+    // więc nowe linie w środku wstawiamy do bufora zamiast wykonywać.
+    // Wyłączamy przy każdym wyjściu z funkcji (Drop strażnika).
+    struct PasteGuard;
+    impl Drop for PasteGuard {
+        fn drop(&mut self) {
+            print!("\x1b[?2004l");
+            let _ = std::io::stdout().flush();
+        }
+    }
+    let _paste_guard = PasteGuard;
+    let _ = write!(out, "\x1b[?2004h");
     redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
     let mut pending: Vec<u8> = Vec::new();
     loop {
@@ -1303,7 +1482,7 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
                 } else {
                     pending.clear();
                     let mut key = Key::Unknown;
-                    for _ in 0..8 {
+                    for _ in 0..32 {
                         match crate::exec::read_fd_byte(0) {
                             Some(next) => {
                                 pending.push(next);
@@ -1342,6 +1521,11 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
                 }
             }
         };
+        if key == Key::PasteStart {
+            read_paste(&mut editor, &shell.history);
+            redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
+            continue;
+        }
         match editor.handle(key, &shell.history) {
             Action::Submit => {
                 // Ostatnie rysowanie bez ducha i prawego promptu,
@@ -1789,5 +1973,64 @@ mod tests {
         ed.handle(Key::CtrlC, &history);
         assert!(ed.reverse.is_none());
         assert_eq!(ed.line(), "echo alfa");
+    }
+    #[test]
+    fn decode_csi_with_modifiers_consumes_whole_sequence() {
+        // Ctrl+strzałki: ruch o słowo, bez wycieku "5D"/"5C" do linii.
+        assert_eq!(decode_escape(b"[1;5D"), Some((Key::WordLeft, 5)));
+        assert_eq!(decode_escape(b"[1;5C"), Some((Key::WordRight, 5)));
+        assert_eq!(decode_escape(b"[1;3D"), Some((Key::WordLeft, 5)));
+        assert_eq!(decode_escape(b"[3;5~"), Some((Key::Delete, 5)));
+        assert_eq!(decode_escape(b"[200~"), Some((Key::PasteStart, 5)));
+        assert_eq!(decode_escape(b"[201~"), Some((Key::PasteEnd, 5)));
+        assert_eq!(decode_escape(b"[Z"), Some((Key::Unknown, 2)));
+        assert_eq!(decode_escape(b"[11~"), Some((Key::Unknown, 4)));
+        assert_eq!(decode_escape(b"[<0;10;20M"), Some((Key::Unknown, 10)));
+        assert_eq!(decode_escape(b"[A"), Some((Key::Up, 2)));
+        // Niedokończona sekwencja: czekamy na resztę.
+        assert_eq!(decode_escape(b"["), None);
+        assert_eq!(decode_escape(b"[1;"), None);
+        assert_eq!(decode_escape(b"[200"), None);
+        // Alt+b/f/d, Alt+Backspace.
+        assert_eq!(decode_escape(b"b"), Some((Key::WordLeft, 1)));
+        assert_eq!(decode_escape(b"f"), Some((Key::WordRight, 1)));
+        assert_eq!(decode_escape(b"d"), Some((Key::DeleteWord, 1)));
+        assert_eq!(decode_escape(&[0x7f]), Some((Key::CtrlW, 1)));
+    }
+
+    #[test]
+    fn word_motion_and_delete() {
+        let mut ed = Editor::new();
+        type_text(&mut ed, "echo  alfa\tbeta");
+        ed.handle(Key::WordLeft, &[]);
+        assert_eq!(ed.pos, 11);
+        ed.handle(Key::WordLeft, &[]);
+        assert_eq!(ed.pos, 6);
+        ed.handle(Key::WordRight, &[]);
+        assert_eq!(ed.pos, 10);
+        ed.handle(Key::DeleteWord, &[]);
+        assert_eq!(ed.line(), "echo  alfa");
+        // Ctrl-W zjada też tabulatory.
+        let mut ed = Editor::new();
+        type_text(&mut ed, "echo\talfa  ");
+        ed.handle(Key::CtrlW, &[]);
+        assert_eq!(ed.line(), "echo\t");
+    }
+
+    #[test]
+    fn history_index_clamped_and_pos_clamped() {
+        let history = vec!["jeden".to_string(), "dwa".to_string()];
+        let mut ed = Editor::new();
+        ed.handle(Key::Up, &history);
+        ed.handle(Key::Up, &history);
+        assert_eq!(ed.line(), "jeden");
+        // Historia skurczona pod edytorem nie panikuje.
+        ed.handle(Key::Up, &[]);
+        ed.handle(Key::Down, &[]);
+        let mut ed = Editor::new();
+        type_text(&mut ed, "abc");
+        ed.pos = 999;
+        ed.handle(Key::Backspace, &[]);
+        assert_eq!(ed.line(), "ab");
     }
 }

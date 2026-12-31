@@ -146,10 +146,89 @@ fn fail(message: impl std::fmt::Display) -> ! {
     process::exit(1);
 }
 fn valid_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
+    // Pierwszy znak alfanumeryczny: nazwa `-foo` byłaby opcją
+    // w kolejnych wywołaniach, a samo `-`/`_` nie jest nazwą.
+    // Cyfra na początku jest OK (Termux: 0verkill, 2048-c, 7zip).
+    s.len() <= 64
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Normalizacja wymagania wersji z indeksu do semver VersionReq.
+/// Indeks Termux (repo/termux-index.json) ma zależności w stylu
+/// Debiana: puste wymaganie (dowolna wersja), `= 1.2.3-4`,
+/// `>= 1.2`, `>>`/`<<`. Puste/`*` = dowolna, operatory debiana
+/// mapowane na semver, spacje usuwane.
+fn normalize_version_req(requirement: &str) -> String {
+    let requirement = requirement.trim();
+    if requirement.is_empty() || requirement == "*" {
+        return "*".to_string();
+    }
+    requirement
+        .split(',')
+        .map(|part| {
+            let part = part.trim();
+            for (debian, semver) in [(">>", ">"), ("<<", "<")] {
+                if let Some(rest) = part.strip_prefix(debian) {
+                    return format!("{semver}{}", rest.trim());
+                }
+            }
+            part.replace(' ', "")
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn parse_version_req(requirement: &str) -> Result<VersionReq, String> {
+    VersionReq::parse(&normalize_version_req(requirement))
+        .map_err(|e| format!("invalid version requirement '{requirement}': {e}"))
+}
+
+/// Czy wersja spełnia wymaganie. Wersje z indeksu Termux niosą
+/// rewizję debiana jako prerelease semver (`4.6.1-1`); czysty semver
+/// odrzuca taki prerelease dla `*`/`^4`/`>=4`, więc pakietu nie dało
+/// się zainstalować w ogóle. Rewizja czysto numeryczna (`-1`, `-13`)
+/// nie jest prerelease'em: porównujemy wtedy wersję bazową.
+/// Prawdziwe prerelease'y (`-rc.1`, `-alpha`) zachowują reguły semver.
+fn req_matches(req: &VersionReq, version: &Version) -> bool {
+    if req.matches(version) {
+        return true;
+    }
+    let revision_only = !version.pre.is_empty()
+        && version
+            .pre
+            .as_str()
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    if revision_only {
+        let base = Version::new(version.major, version.minor, version.patch);
+        return req.matches(&base);
+    }
+    false
+}
+
+/// Porządek wersji z rewizją debiana: `4.6.1-1` > `4.6.1` (rewizja
+/// pakietu), odwrotnie niż semver prerelease. Reszta jak semver.
+fn cmp_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
+    let core = (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch));
+    if core != std::cmp::Ordering::Equal {
+        return core;
+    }
+    let revision = |v: &Version| -> Option<Vec<u64>> {
+        if v.pre.is_empty() {
+            return Some(Vec::new());
+        }
+        v.pre
+            .as_str()
+            .split('.')
+            .map(|part| part.parse::<u64>().ok())
+            .collect()
+    };
+    match (revision(a), revision(b)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        _ => a.cmp(b),
+    }
 }
 /// Zapis prywatny i atomowy: plik tymczasowy 0600 w tym samym
 /// katalogu + rename. Nie podąża za symlinkiem celu (rename go
@@ -445,6 +524,14 @@ fn url_is_loopback(url: &str) -> bool {
     )
 }
 
+fn valid_url_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port
+            .parse::<u32>()
+            .is_ok_and(|port| (1..=65535).contains(&port))
+}
+
 fn validate_download_url(url: &str) -> Result<(), String> {
     let clean = !url.is_empty()
         && url.len() <= 4096
@@ -462,9 +549,27 @@ fn validate_download_url(url: &str) -> Result<(), String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._[]:".contains(&b))
     });
+    // Port, jeśli podany, musi być liczbą 1..=65535
+    // (`https://host:99999/...` przechodził walidację).
+    let port_ok = authority.is_none_or(|authority| {
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        if let Some(rest) = host_port.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((_, "")) => true,
+                Some((_, port)) => port.strip_prefix(':').is_some_and(valid_url_port),
+                None => false,
+            }
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((_, port)) => valid_url_port(port),
+                None => true,
+            }
+        }
+    });
     if clean
         && !has_userinfo
         && host_ok
+        && port_ok
         && (url.starts_with("https://")
             || (url.starts_with("http://") && (url_is_onion(url) || url_is_loopback(url))))
     {
@@ -759,48 +864,67 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             dependencies.insert(assignment.key.clone(), requirement.to_string());
         }
     }
-    let requirements = match document.block("requirements") {
-        Some(block) => SystemRequirements {
-            tools: block.get_string_list("tools").unwrap_or_default(),
-            libraries: block.get_string_list("libraries").unwrap_or_default(),
-            runtimes: block.get_string_list("runtimes").unwrap_or_default(),
-        },
-        None => SystemRequirements::default(),
+    // Listy stringów są ścisłe: zły typ elementu to błąd manifestu,
+    // nie ciche pominięcie (np. tools = [123] nie może znaczyć
+    // "brak wymaganych narzędzi").
+    fn strict_list(
+        block: Option<&format::Block>,
+        key: &str,
+        context: &str,
+    ) -> Result<Vec<String>, String> {
+        match block {
+            None => Ok(Vec::new()),
+            Some(block) => match block.get(key) {
+                None => Ok(Vec::new()),
+                Some(_) => block
+                    .get_string_list(key)
+                    .ok_or_else(|| format!("{context}.{key} must be a list of strings")),
+            },
+        }
+    }
+    let requirements_block = document.block("requirements");
+    let requirements = SystemRequirements {
+        tools: strict_list(requirements_block, "tools", "requirements")?,
+        libraries: strict_list(requirements_block, "libraries", "requirements")?,
+        runtimes: strict_list(requirements_block, "runtimes", "requirements")?,
     };
     let relations = document.block("relations");
-    let rel_list = |key: &str| -> Vec<String> {
-        relations
-            .and_then(|block| block.get_string_list(key))
-            .unwrap_or_default()
-    };
+    let conflicts = strict_list(relations, "conflicts", "relations")?;
+    let provides = strict_list(relations, "provides", "relations")?;
+    let recommends = strict_list(relations, "recommends", "relations")?;
+    let suggests = strict_list(relations, "suggests", "relations")?;
     let mut scripts = BTreeMap::new();
     if let Some(block) = document.block("scripts") {
         for assignment in &block.assignments {
-            if let Some(path) = assignment.value.as_str() {
-                scripts.insert(assignment.key.clone(), path.to_string());
-            }
+            let path = assignment
+                .value
+                .as_str()
+                .ok_or_else(|| format!("scripts.{} must be a string path", assignment.key))?;
+            scripts.insert(assignment.key.clone(), path.to_string());
         }
     }
-    let conffiles = document
-        .block("conffiles")
-        .and_then(|block| block.get_string_list("files"))
-        .unwrap_or_default();
+    let conffiles = strict_list(document.block("conffiles"), "files", "conffiles")?;
+    let platforms = strict_list(Some(package), "platforms", "package")?;
     Ok(Manifest {
-        conflicts: rel_list("conflicts"),
-        provides: rel_list("provides"),
-        recommends: rel_list("recommends"),
-        suggests: rel_list("suggests"),
+        conflicts,
+        provides,
+        recommends,
+        suggests,
         scripts,
         conffiles,
         package: Package {
             name: required_str(package, "name", "package")?,
             version: required_str(package, "version", "package")?,
             description: optional_str(package, "description").unwrap_or_default(),
-            kind: optional_str(package, "kind").unwrap_or_else(default_kind),
-            language: optional_str(package, "language").unwrap_or_else(default_language),
+            kind: optional_str(package, "kind")
+                .unwrap_or_else(default_kind)
+                .to_ascii_lowercase(),
+            language: optional_str(package, "language")
+                .unwrap_or_else(default_language)
+                .to_ascii_lowercase(),
             rust_version: optional_str(package, "rust-version"),
             target: optional_str(package, "target"),
-            platforms: package.get_string_list("platforms").unwrap_or_default(),
+            platforms,
             license: optional_str(package, "license").unwrap_or_default(),
         },
         application,
@@ -864,7 +988,19 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
         return Err(format!("unsupported package.kind: {}", m.package.kind));
     }
     if ![
-        "rust", "python", "node", "nodejs", "kotlin", "c", "cpp", "ruby", "native",
+        "rust",
+        "python",
+        "node",
+        "nodejs",
+        "javascript",
+        "js",
+        "kotlin",
+        "c",
+        "cpp",
+        "c++",
+        "ruby",
+        "native",
+        "mould",
     ]
     .contains(&m.package.language.as_str())
     {
@@ -877,7 +1013,7 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
         if !valid_name(dependency) {
             return Err(format!("invalid dependency name: {dependency}"));
         }
-        VersionReq::parse(requirement)
+        parse_version_req(requirement)
             .map_err(|e| format!("invalid version requirement for {dependency}: {e}"))?;
     }
     if m.package.kind == "application" {
@@ -885,7 +1021,7 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
             .application
             .as_ref()
             .ok_or("application packages must declare an application block")?;
-        if m.package.language != "rust" && m.package.language != "native" {
+        if !matches!(m.package.language.as_str(), "rust" | "native" | "mould") {
             if app.runtime.as_deref().unwrap_or("").is_empty() {
                 return Err("non-Rust applications must declare application.runtime".into());
             }
@@ -893,8 +1029,13 @@ fn read_manifest(path: &Path) -> Result<Manifest, String> {
                 return Err("non-Rust applications must declare application.entrypoint".into());
             }
         }
-        if m.package.language == "native" && app.entrypoint.as_deref().unwrap_or("").is_empty() {
-            return Err("native applications must declare application.entrypoint".into());
+        if matches!(m.package.language.as_str(), "native" | "mould")
+            && app.entrypoint.as_deref().unwrap_or("").is_empty()
+        {
+            return Err(format!(
+                "{} applications must declare application.entrypoint",
+                m.package.language
+            ));
         }
     }
     // Ścieżki z manifestu nie mogą wychodzić poza pakiet: conffiles
@@ -1368,6 +1509,12 @@ fn validate_archive(bytes: &[u8]) -> Result<(), String> {
 
 fn unpack_archive(bytes: &[u8], dest: &Path) -> Result<(), String> {
     extract_tar_reader(GzDecoder::new(bytes), dest)?;
+    flatten_single_top_dir(dest)
+}
+
+/// Archiwum rejestru może mieć jeden katalog na górze
+/// (`pakiet-1.0/...`): spłaszcz go do katalogu docelowego.
+fn flatten_single_top_dir(dest: &Path) -> Result<(), String> {
     // Registry archives may have a single top-level directory.
     let entries: Vec<_> = fs::read_dir(dest)
         .map_err(|e| e.to_string())?
@@ -1391,6 +1538,235 @@ fn unpack_archive(bytes: &[u8], dest: &Path) -> Result<(), String> {
         fs::remove_dir(nested).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Nazwa pliku cache dla wydania z rejestru: rozszerzenie z URL-a
+/// (`.deb` z indeksu Termux nie może lądować w cache jako `.tar.gz`).
+fn cache_file_name(release: &RegistryPackage) -> String {
+    let path = release
+        .url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&release.url)
+        .to_ascii_lowercase();
+    let extension = if path.ends_with(".deb") {
+        "deb"
+    } else if path.ends_with(".tar") {
+        "tar"
+    } else if path.ends_with(".tgz") {
+        "tgz"
+    } else {
+        "tar.gz"
+    };
+    format!("{}-{}.{}", release.name, release.version, extension)
+}
+
+/// Rozpakowane wydanie z rejestru: manifest (z archiwum albo
+/// syntetyczny) i opcjonalny katalog control `.deb` ze skryptami
+/// maintainerów (poza katalogiem danych; wołający sprząta).
+struct UnpackedRegistryPackage {
+    manifest: Manifest,
+    control_dir: Option<PathBuf>,
+}
+
+/// Entrypoint syntetycznego manifestu: preferuj `bin/<nazwa>`
+/// (też `usr/bin/`, prefiks Termuxa), potem wykonywalny plik
+/// w dowolnym `bin/`, potem pierwszy plik pakietu.
+fn find_entrypoint(dest: &Path, name: &str) -> Option<String> {
+    let mut files = Vec::new();
+    walk_files(dest, dest, &mut files);
+    files.sort();
+    let preferred = [
+        format!("bin/{name}"),
+        format!("usr/bin/{name}"),
+        format!("data/data/com.termux/files/usr/bin/{name}"),
+    ];
+    for candidate in &preferred {
+        if files.iter().any(|file| file == candidate) {
+            return Some(candidate.clone());
+        }
+    }
+    let in_bin: Vec<&String> = files
+        .iter()
+        .filter(|file| file.split('/').any(|part| part == "bin") && !file.ends_with(".rdza"))
+        .collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for file in &in_bin {
+            if fs::metadata(dest.join(file))
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+            {
+                return Some((*file).clone());
+            }
+        }
+    }
+    if let Some(file) = in_bin.first() {
+        return Some((*file).clone());
+    }
+    files
+        .into_iter()
+        .find(|file| file != "rdza.rdza" && !file.starts_with(".rdza-"))
+}
+
+/// Syntetyczny manifest dla pakietu bez rdza.rdza (`.deb` z indeksu
+/// Termux, goły tar): tożsamość i zależności z indeksu, nie z nazwy
+/// pliku ani control (wersja debiana `1:0.16-1` != wersja indeksu
+/// `0.16.0-1`). Zapisywany serializerem formatu, walidowany przez
+/// read_manifest jak każdy manifest.
+fn synthesize_registry_manifest(
+    dest: &Path,
+    release: &RegistryPackage,
+) -> Result<Manifest, String> {
+    let entrypoint = find_entrypoint(dest, &release.name);
+    let mut package = format::Block {
+        name: "package".into(),
+        assignments: Vec::new(),
+        children: Vec::new(),
+        line: 0,
+    };
+    package.set("name", format::Value::String(release.name.clone()));
+    package.set("version", format::Value::String(release.version.clone()));
+    package.set(
+        "description",
+        format::Value::String(release.description.lines().next().unwrap_or("").to_string()),
+    );
+    let mut blocks = Vec::new();
+    if let Some(entrypoint) = &entrypoint {
+        package.set("kind", format::Value::String("application".into()));
+        package.set("language", format::Value::String("native".into()));
+        package.set("target", format::Value::String(host_target().to_string()));
+        blocks.push(package);
+        let mut application = format::Block {
+            name: "application".into(),
+            assignments: Vec::new(),
+            children: Vec::new(),
+            line: 0,
+        };
+        application.set("entrypoint", format::Value::String(entrypoint.clone()));
+        blocks.push(application);
+    } else {
+        package.set("kind", format::Value::String("library".into()));
+        package.set("language", format::Value::String("rust".into()));
+        blocks.push(package);
+    }
+    if !release.depends.is_empty() {
+        let mut dependencies = format::Block {
+            name: "dependencies".into(),
+            assignments: Vec::new(),
+            children: Vec::new(),
+            line: 0,
+        };
+        for (dep, requirement) in &release.depends {
+            dependencies.set(
+                dep,
+                format::Value::String(normalize_version_req(requirement)),
+            );
+        }
+        blocks.push(dependencies);
+    }
+    let relation = |key: &str, items: &[String]| -> Option<format::Block> {
+        if items.is_empty() {
+            return None;
+        }
+        let mut block = format::Block {
+            name: "relations".into(),
+            assignments: Vec::new(),
+            children: Vec::new(),
+            line: 0,
+        };
+        block.set(
+            key,
+            format::Value::List(
+                items
+                    .iter()
+                    .map(|item| format::Value::String(item.clone()))
+                    .collect(),
+            ),
+        );
+        Some(block)
+    };
+    // Jeden blok relations ze wszystkimi listami, nie kilka bloków.
+    let mut relations = format::Block {
+        name: "relations".into(),
+        assignments: Vec::new(),
+        children: Vec::new(),
+        line: 0,
+    };
+    for (key, items) in [
+        ("conflicts", &release.conflicts),
+        ("provides", &release.provides),
+        ("recommends", &release.recommends),
+        ("suggests", &release.suggests),
+    ] {
+        if let Some(block) = relation(key, items) {
+            relations.assignments.extend(block.assignments);
+        }
+    }
+    if !relations.assignments.is_empty() {
+        blocks.push(relations);
+    }
+    let text = format::serialize(&format::Document { blocks });
+    fs::write(dest.join("rdza.rdza"), text).map_err(|e| e.to_string())?;
+    read_manifest(dest)
+}
+
+/// Rozpakowuje payload wydania z rejestru do `dest`: `.deb`
+/// (indeks Termux), `.tar.gz`/`.tgz` i goły `.tar`. Pakiet
+/// z rdza.rdza zachowuje własny manifest (tożsamość musi zgadzać
+/// się z indeksem); pakiet bez manifestu dostaje syntetyczny.
+fn unpack_registry_package(
+    bytes: &[u8],
+    release: &RegistryPackage,
+    dest: &Path,
+) -> Result<UnpackedRegistryPackage, String> {
+    validate_registry_package(release)?;
+    let url_path = release
+        .url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&release.url)
+        .to_ascii_lowercase();
+    let mut control_dir = None;
+    if bytes.starts_with(b"!<arch>\n") || url_path.ends_with(".deb") {
+        // .deb: data.tar.* do dest, control poza dest. Bez
+        // spłaszczania jednego katalogu: `usr/` w debie to układ
+        // systemu plików, nie opakowanie archiwum.
+        let (_control, dir) = extract_deb(bytes, dest)?;
+        control_dir = Some(dir);
+    } else if bytes.starts_with(&[0x1f, 0x8b])
+        || url_path.ends_with(".tar.gz")
+        || url_path.ends_with(".tgz")
+    {
+        unpack_archive(bytes, dest)?;
+    } else if url_path.ends_with(".tar") || bytes.get(257..262) == Some(b"ustar".as_slice()) {
+        extract_tar_reader(bytes, dest)?;
+        flatten_single_top_dir(dest)?;
+    } else {
+        return Err(format!(
+            "unsupported registry payload for {} {} (expected .deb, .tar.gz or .tar): {}",
+            release.name,
+            release.version,
+            sanitize_url_for_display(&release.url)
+        ));
+    }
+    let manifest = if dest.join("rdza.rdza").is_file() {
+        let manifest = read_manifest(dest)?;
+        if manifest.package.name != release.name || manifest.package.version != release.version {
+            return Err(format!(
+                "registry metadata does not match manifest for {}@{}",
+                release.name, release.version
+            ));
+        }
+        manifest
+    } else {
+        synthesize_registry_manifest(dest, release)?
+    };
+    Ok(UnpackedRegistryPackage {
+        manifest,
+        control_dir,
+    })
 }
 
 fn require_registry_signatures() -> bool {
@@ -1966,25 +2342,43 @@ fn choose_version(
     name: &str,
     requirement: &str,
 ) -> Result<RegistryPackage, String> {
-    let req = VersionReq::parse(requirement)
-        .map_err(|e| format!("invalid version requirement '{requirement}': {e}"))?;
+    let req = parse_version_req(requirement)?;
     index
         .packages
         .iter()
         .filter(|p| validate_registry_package(p).is_ok())
-        .filter(|p| {
-            p.name == name
-                || p.provides.iter().any(|provided| {
-                    provided.split_once('@').map(|(n, _)| n).unwrap_or(provided) == name
-                })
-        })
         .filter_map(|p| {
-            Version::parse(&p.version)
-                .ok()
-                .filter(|v| req.matches(v))
-                .map(|v| (p.priority, v, p))
+            // Kandydat po nazwie albo przez provides. Provides
+            // z wersją (`virt@1.0.0`) spełnia tylko wymagania tej
+            // wersji; gołe provides dziedziczy wersję pakietu.
+            let provided_version = if p.name == name {
+                Some(p.version.clone())
+            } else {
+                p.provides.iter().find_map(|provided| {
+                    let (provided_name, provided_req) = spec_parse(provided);
+                    if provided_name != name {
+                        return None;
+                    }
+                    if provided.contains('@') {
+                        // spec_parse daje wymaganie; dla provides
+                        // traktujemy je jako deklarowaną wersję,
+                        // o ile samo jest wersją semver.
+                        if Version::parse(&provided_req).is_ok() {
+                            return Some(provided_req);
+                        }
+                        return None;
+                    }
+                    Some(p.version.clone())
+                })
+            }?;
+            let version = Version::parse(&provided_version).ok()?;
+            if !req_matches(&req, &version) {
+                return None;
+            }
+            let own_version = Version::parse(&p.version).ok()?;
+            Some((p.priority, own_version, p))
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)))
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| cmp_versions(&a.1, &b.1)))
         .map(|(_, _, p)| p.clone())
         .ok_or_else(|| format!("no registry release found for {name} {requirement}"))
 }
@@ -2068,13 +2462,11 @@ fn preflight_release(
     let temp = temp_dir("rdza-preflight");
     let _ = fs::remove_dir_all(&temp);
     let result = (|| -> Result<(), String> {
-        unpack_archive(&bytes, &temp)?;
-        let manifest = read_manifest(&temp)?;
-        if manifest.package.name != release.name || manifest.package.version != release.version {
-            return Err(format!(
-                "registry metadata does not match manifest for {identity}"
-            ));
+        let unpacked = unpack_registry_package(&bytes, release, &temp)?;
+        if let Some(control_dir) = &unpacked.control_dir {
+            let _ = fs::remove_dir_all(control_dir);
         }
+        let manifest = unpacked.manifest;
         check_system_requirements(&manifest)?;
         for (dep, requirement) in &manifest.dependencies {
             if !valid_name(dep) {
@@ -2117,9 +2509,11 @@ fn resolve_release_graph(
         }
         let temp = temp_dir("rdza-lock-resolve");
         let _ = fs::remove_dir_all(&temp);
-        unpack_archive(&bytes, &temp)?;
-        let manifest = read_manifest(&temp)?;
-        (manifest, Some(temp))
+        let unpacked = unpack_registry_package(&bytes, release, &temp)?;
+        if let Some(control_dir) = &unpacked.control_dir {
+            let _ = fs::remove_dir_all(control_dir);
+        }
+        (unpacked.manifest, Some(temp))
     };
     let result = (|| -> Result<(), String> {
         if manifest.package.name != release.name || manifest.package.version != release.version {
@@ -2479,9 +2873,7 @@ fn install_registry_release(
     if dest.exists() {
         return Ok(());
     }
-    let cache_file = root()
-        .join("cache")
-        .join(format!("{}-{}.tar.gz", release.name, release.version));
+    let cache_file = root().join("cache").join(cache_file_name(release));
     let cached = fs::read(&cache_file).ok().filter(|bytes| {
         release.sha256.len() == 64 && sha256(bytes) == release.sha256.to_ascii_lowercase()
     });
@@ -2498,15 +2890,33 @@ fn install_registry_release(
     }
     let temp = temp_dir(&release.name);
     let _ = fs::remove_dir_all(&temp);
-    unpack_archive(&bytes, &temp)?;
-    let manifest = read_manifest(&temp)?;
-    if manifest.package.name != release.name || manifest.package.version != release.version {
-        let _ = fs::remove_dir_all(&temp);
-        return Err("registry metadata does not match package manifest".into());
-    }
-    install_local(&temp, visiting, Some(index))?;
+    let result = (|| -> Result<(), String> {
+        let unpacked = unpack_registry_package(&bytes, release, &temp)?;
+        let control_dir = unpacked.control_dir;
+        let result = (|| -> Result<(), String> {
+            // Skrypty .deb jak przy instalacji archiwum: preinst
+            // przed, postinst po, zawsze za zgodą użytkownika
+            // (run_maintainer_script pyta / RDZA_ALLOW_SCRIPTS=1).
+            if let Some(control_dir) = &control_dir {
+                if control_dir.join("preinst").exists() {
+                    run_maintainer_script(control_dir, "preinst", "pre_install", &release.name)?;
+                }
+            }
+            install_local(&temp, visiting, Some(index))?;
+            if let Some(control_dir) = &control_dir {
+                if control_dir.join("postinst").exists() {
+                    run_maintainer_script(control_dir, "postinst", "post_install", &release.name)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Some(control_dir) = &control_dir {
+            let _ = fs::remove_dir_all(control_dir);
+        }
+        result
+    })();
     let _ = fs::remove_dir_all(&temp);
-    Ok(())
+    result
 }
 fn validate_git_url(url: &str) -> Result<(), String> {
     // Tylko https/ssh/git@host:path, bez opcji git/ssh wstrzykniętych
@@ -2681,7 +3091,7 @@ fn download_package(spec: &str) -> Result<PathBuf, String> {
     }
     let cache = root().join("cache");
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
-    let path = cache.join(format!("{name}-{}.tar.gz", release.version));
+    let path = cache.join(cache_file_name(&release));
     fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path)
 }
@@ -3682,10 +4092,19 @@ struct AptOpts {
 fn parse_opts(args: &[String]) -> Result<(AptOpts, Vec<String>), String> {
     let mut opts = AptOpts::default();
     let mut rest = Vec::new();
+    let mut literal = false;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        if literal {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
         match arg.as_str() {
+            // `--` kończy opcje: dalsze argumenty to pakiety/ścieżki
+            // bez zmian (też zaczynające się od `-`).
+            "--" => literal = true,
             "-y" | "--yes" | "--assume-yes" => opts.yes = true,
             "-s" | "--simulate" | "--dry-run" => opts.simulate = true,
             "--no-recommends" => opts.no_recommends = true,
@@ -3708,10 +4127,37 @@ fn parse_opts(args: &[String]) -> Result<(AptOpts, Vec<String>), String> {
             }
             "--prefix" => {
                 i += 1;
-                opts.prefix = Some(args.get(i).ok_or("--prefix requires a directory")?.clone());
+                let value = args
+                    .get(i)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("--prefix requires a directory")?;
+                opts.prefix = Some(value.clone());
             }
             _ if arg.starts_with("--prefix=") => {
-                opts.prefix = Some(arg["--prefix=".len()..].to_string());
+                let value = &arg["--prefix=".len()..];
+                if value.is_empty() {
+                    return Err("--prefix requires a directory".into());
+                }
+                opts.prefix = Some(value.to_string());
+            }
+            // Złączone krótkie flagi apt: -ys, -sy.
+            _ if arg.len() > 2
+                && arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..].bytes().all(|b| b == b'y' || b == b's') =>
+            {
+                for flag in arg[1..].bytes() {
+                    match flag {
+                        b'y' => opts.yes = true,
+                        _ => opts.simulate = true,
+                    }
+                }
+            }
+            // Nieznana opcja to błąd, nie nazwa pakietu: literówka
+            // `--yes=true` / `--bogus` nie może po cichu stać się
+            // żądaniem pakietu o takiej nazwie.
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(format!("unknown option: {arg}"));
             }
             _ => rest.push(arg.clone()),
         }
@@ -3943,10 +4389,10 @@ fn spec_matches(spec: &str, name: &str, version: &str) -> bool {
     if spec_name != name {
         return false;
     }
-    VersionReq::parse(&req)
+    parse_version_req(&req)
         .map(|r| {
             Version::parse(version)
-                .map(|v| r.matches(&v))
+                .map(|v| req_matches(&r, &v))
                 .unwrap_or(false)
         })
         .unwrap_or(false)
@@ -3955,8 +4401,9 @@ fn spec_matches(spec: &str, name: &str, version: &str) -> bool {
 /// Konflikty: pakiet nie może współistnieć z zainstalowanym/planowanym.
 fn check_conflicts(
     name: &str,
+    version: &str,
     conflicts: &[String],
-    planned: &[(String, String)],
+    planned: &[(String, String, Vec<String>)],
 ) -> Result<(), String> {
     for manifest in installed_manifests() {
         if manifest.package.name == name {
@@ -3978,22 +4425,37 @@ fn check_conflicts(
                 ));
             }
         }
+        // Odwrotny kierunek z wersją kandydata: zainstalowany
+        // konflikt `foo@^2` nie blokuje instalacji foo 1.x
+        // (wcześniej sama nazwa blokowała każdą wersję).
         for spec in &manifest.conflicts {
-            if spec_matches(spec, name, "0.0.0") || spec_parse(spec).0 == name {
+            if spec_matches(spec, name, version) {
                 return Err(format!(
-                    "installed {} conflicts with {name}",
+                    "installed {} conflicts with {name} {version}",
                     manifest.package.name
                 ));
             }
         }
     }
-    for (planned_name, planned_version) in planned {
-        if planned_name != name
-            && conflicts
-                .iter()
-                .any(|spec| spec_matches(spec, planned_name, planned_version))
+    for (planned_name, planned_version, planned_conflicts) in planned {
+        if planned_name == name {
+            continue;
+        }
+        if conflicts
+            .iter()
+            .any(|spec| spec_matches(spec, planned_name, planned_version))
         {
             return Err(format!("{name} conflicts with planned {planned_name}"));
+        }
+        // Symetrycznie: zaplanowany pakiet może konfliktować
+        // z kandydatem, nawet gdy kandydat nie deklaruje konfliktu.
+        if planned_conflicts
+            .iter()
+            .any(|spec| spec_matches(spec, name, version))
+        {
+            return Err(format!(
+                "planned {planned_name} conflicts with {name} {version}"
+            ));
         }
     }
     Ok(())
@@ -4015,17 +4477,34 @@ fn resolve_plan(
         plan: &mut Vec<RegistryPackage>,
     ) -> Result<(), String> {
         let release = choose_version(index, name, req)?;
-        if plan.iter().any(|p| p.name == release.name) {
+        if let Some(existing) = plan.iter().find(|p| p.name == release.name) {
+            // Diament zależności: zaplanowana wersja musi spełniać
+            // też to wymaganie, inaczej plan byłby niespójny
+            // (wcześniej drugie wymaganie było po cichu ignorowane).
+            let parsed = parse_version_req(req)?;
+            let existing_version = Version::parse(&existing.version)
+                .map_err(|e| format!("invalid planned version: {e}"))?;
+            if existing.version != release.version && !req_matches(&parsed, &existing_version) {
+                return Err(format!(
+                    "conflicting requirements for {}: planned {} does not satisfy '{req}' (needed by {name})",
+                    release.name, existing.version
+                ));
+            }
             return Ok(());
         }
         if !visiting.insert(release.name.clone()) {
             return Err(format!("dependency cycle at {}", release.name));
         }
-        let planned: Vec<(String, String)> = plan
+        let planned: Vec<(String, String, Vec<String>)> = plan
             .iter()
-            .map(|p| (p.name.clone(), p.version.clone()))
+            .map(|p| (p.name.clone(), p.version.clone(), p.conflicts.clone()))
             .collect();
-        check_conflicts(&release.name, &release.conflicts, &planned)?;
+        check_conflicts(
+            &release.name,
+            &release.version,
+            &release.conflicts,
+            &planned,
+        )?;
         for (dep, dep_req) in &release.depends {
             visit(index, dep, dep_req, opts, visiting, plan)?;
         }
@@ -4079,7 +4558,7 @@ fn prefetch_plan(plan: &[RegistryPackage]) {
             if validate_registry_package(release).is_err() {
                 continue;
             }
-            let path = cache.join(format!("{}-{}.tar.gz", release.name, release.version));
+            let path = cache.join(cache_file_name(release));
             if path.exists() {
                 continue;
             }
@@ -4351,7 +4830,12 @@ fn apt_install(args: &[String]) -> Result<(), String> {
                 continue;
             }
             let manifest = read_manifest(path)?;
-            check_conflicts(&manifest.package.name, &manifest.conflicts, &[])?;
+            check_conflicts(
+                &manifest.package.name,
+                &manifest.package.version,
+                &manifest.conflicts,
+                &[],
+            )?;
             install_transaction(|| install_local(path, &mut BTreeSet::new(), idx.as_ref()))?;
             sync_status(std::slice::from_ref(&manifest.package.name), &[])?;
         } else if let Some(rest) = source.strip_prefix("swapsrv:") {
@@ -4431,7 +4915,22 @@ fn apt_install(args: &[String]) -> Result<(), String> {
     for release in &plan {
         install_registry_transaction(release, &index)?;
     }
-    let manual: Vec<String> = registry_requests.iter().map(|r| spec_parse(r).0).collect();
+    // Ręczne = pakiety z planu odpowiadające żądaniom, też przez
+    // provides (żądanie aliasu nie może oznaczyć pakietu jako auto).
+    let manual: Vec<String> = plan
+        .iter()
+        .filter(|release| {
+            registry_requests.iter().any(|request| {
+                let requested = spec_parse(request).0;
+                release.name == requested
+                    || release
+                        .provides
+                        .iter()
+                        .any(|provided| spec_parse(provided).0 == requested)
+            })
+        })
+        .map(|release| release.name.clone())
+        .collect();
     let auto: Vec<String> = plan
         .iter()
         .map(|p| p.name.clone())
@@ -4638,8 +5137,9 @@ fn apt_policy(args: &[String]) -> Result<(), String> {
             .unwrap_or_default()
             .iter()
             .filter(|r| r.0 == name)
-            .map(|r| r.1.clone())
-            .max()
+            .filter_map(|r| Version::parse(&r.1).ok().map(|v| (v, r.1.clone())))
+            .max_by(|a, b| cmp_versions(&a.0, &b.0))
+            .map(|(_, version)| version)
             .unwrap_or_else(|| "(none)".into());
         let entry = status_entry(&name);
         println!("{name}:");
@@ -4669,7 +5169,14 @@ fn apt_policy(args: &[String]) -> Result<(), String> {
         }
         let mut versions: Vec<&RegistryPackage> =
             index.packages.iter().filter(|p| p.name == name).collect();
-        versions.sort_by(|a, b| b.priority.cmp(&a.priority).then(b.version.cmp(&a.version)));
+        versions.sort_by(|a, b| {
+            b.priority.cmp(&a.priority).then_with(|| {
+                match (Version::parse(&a.version), Version::parse(&b.version)) {
+                    (Ok(left), Ok(right)) => cmp_versions(&right, &left),
+                    _ => b.version.cmp(&a.version),
+                }
+            })
+        });
         for release in versions {
             println!(
                 "  {} {} {}",
@@ -4828,11 +5335,7 @@ fn apt_clean(args: &[String], autoclean: bool) -> Result<(), String> {
     }
     // autoclean: usuwa tylko archiwa wersji już nieobecnych w indeksie.
     let index = fetch_index()?;
-    let keep: BTreeSet<String> = index
-        .packages
-        .iter()
-        .map(|p| format!("{}-{}.tar.gz", p.name, p.version))
-        .collect();
+    let keep: BTreeSet<String> = index.packages.iter().map(cache_file_name).collect();
     let mut removed = 0;
     for entry in fs::read_dir(&cache).map_err(|e| e.to_string())?.flatten() {
         let file_name = entry.file_name().to_string_lossy().to_string();
@@ -5208,10 +5711,28 @@ fn extract_zip_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
     let search_start = bytes.len().saturating_sub(65_557);
     let mut eocd = None;
     for offset in (search_start..bytes.len().saturating_sub(21)).rev() {
-        if &bytes[offset..offset + 4] == b"PK\x05\x06" {
-            eocd = Some(offset);
-            break;
+        if &bytes[offset..offset + 4] != b"PK\x05\x06" {
+            continue;
         }
+        // Komentarz zipa może zawierać sygnaturę EOCD: kandydat jest
+        // prawdziwy tylko, gdy długość komentarza zgadza się z
+        // resztą pliku, a central directory kończy się przed nim.
+        let Some(comment_len) = u16le(offset + 20).map(usize::from) else {
+            continue;
+        };
+        if offset + 22 + comment_len != bytes.len() {
+            continue;
+        }
+        let central_size = u32le(offset + 12).unwrap_or(0) as usize;
+        let central_offset = u32le(offset + 16).unwrap_or(0) as usize;
+        if central_offset
+            .checked_add(central_size)
+            .is_none_or(|end| end > offset)
+        {
+            continue;
+        }
+        eocd = Some(offset);
+        break;
     }
     let eocd = eocd.ok_or("invalid zip: end of central directory not found")?;
     let total_entries = u16le(eocd + 10).ok_or("invalid zip")? as usize;
@@ -5839,7 +6360,15 @@ fn sanitize_version(version: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     for part in without_epoch.split(|c: char| !c.is_ascii_digit()) {
         if !part.is_empty() {
-            parts.push(part.to_string());
+            // Semver nie pozwala na zera wiodące: 26.07 -> 26.7,
+            // inaczej manifest miał wersję nie-semver i pakiet
+            // znikał z listy zainstalowanych.
+            let trimmed = part.trim_start_matches('0');
+            parts.push(if trimmed.is_empty() {
+                "0".to_string()
+            } else {
+                trimmed.to_string()
+            });
         }
     }
     while parts.len() < 3 {
@@ -6157,9 +6686,9 @@ fn pack_command(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     if i18n::language() == "pl" {
-        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove|enable|disable\n  rdza repo keygen [--id ID] [--out-dir DIR] [--force]  # klucz Ed25519 do ~/.rdza/keys\n  rdza repo sign <INDEX.json> --key-file <ID.key> [--repository NAME] [--expires-days N] [-o OUT]\n  rdza repo verify <INDEX.json> [--repository NAME] [--key-file <ID.pub>]\n  rdza module search|install|update|publish|sign|verify|list|info  # Module Registry (SWAPSRV)\n  rdza release sign <PLIK> --version X [--channel stable|beta|nightly] --key-file K [-o MANIFEST]\n  rdza release verify <MANIFEST> [--key-file K] [--require-signature]\n  rdza release check <MANIFEST> [--channel K] [--current X]  # kanał aktualizacji\n  rdza ffi info|call|gen <deskryptor.rdza> [funkcja] [argumenty...]  # Universal FFI\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
+        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove|enable|disable\n  rdza repo keygen [--id ID] [--out-dir DIR] [--force]  # klucz Ed25519 do ~/.rdza/keys\n  rdza repo sign <INDEX.json> --key-file <ID.key> [--repository NAME] [--expires-days N] [-o OUT]\n  rdza repo verify <INDEX.json> [--repository NAME] [--key-file <ID.pub>]\n  rdza module search|install|update|publish|sign|verify|list|info  # Module Registry (SWAPSRV)\n  rdza release sign <PLIK> --version X [--channel stable|beta|nightly] --key-file K [-o MANIFEST]\n  rdza release verify <MANIFEST> [--key-file K] [--require-signature]\n  rdza release check <MANIFEST> [--channel K] [--current X]  # kanał aktualizacji\n  rdza ffi info|call|gen <deskryptor.rdza> [funkcja] [argumenty...]  # Universal FFI\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola watch [--once] [--interval 500ms] [--command check|build|test] [--path ŚCIEŻKA]... [-- ARGUMENTY]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
     } else {
-        println!("RDZA 0.7.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <FILE|DIR> [--json] | timeline <DIR> | hash <FILE>\n  rdza translate [--from LANG] [--to LANG] [FILE] [-o OUT]\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAME]|list|restore <NAME> [-y]|delete <NAME>\n  rdza why <PACKAGE>\n  rdza size [PACKAGE]\n  rdza bundle export <FILE.tar.gz> [PACKAGES...] | bundle import <FILE> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PACKAGE] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFILE.rdza> [-y]\n  rdza verify [PACKAGE]\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir DIR]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n  cola apk <build|check|install|run> [--dir DIR]\n  cola chimera [--dir DIR]\n  cola maltego export [-o FILE]\n  rdza backend list|new <NAME> [DIR]|detect|run <build|test|install|clean> [--system BACKEND] [--dir DIR]\n\nCOLA reads Cola.rdza (legacy OdRdza.rdza for configuration compatibility). The package manifest is rdza.rdza.\nMaintainer-script/build sandbox: --sandbox=full|limits|off (default limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full never silently downgrades.");
+        println!("RDZA 0.7.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <FILE|DIR> [--json] | timeline <DIR> | hash <FILE>\n  rdza translate [--from LANG] [--to LANG] [FILE] [-o OUT]\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAME]|list|restore <NAME> [-y]|delete <NAME>\n  rdza why <PACKAGE>\n  rdza size [PACKAGE]\n  rdza bundle export <FILE.tar.gz> [PACKAGES...] | bundle import <FILE> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PACKAGE] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFILE.rdza> [-y]\n  rdza verify [PACKAGE]\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir DIR]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n  cola apk <build|check|install|run> [--dir DIR]\n  cola chimera [--dir DIR]\n  cola watch [--once] [--interval 500ms] [--command check|build|test] [--path PATH]... [-- ARGS]\n  cola maltego export [-o FILE]\n  rdza backend list|new <NAME> [DIR]|detect|run <build|test|install|clean> [--system BACKEND] [--dir DIR]\n\nCOLA reads Cola.rdza (legacy OdRdza.rdza for configuration compatibility). The package manifest is rdza.rdza.\nMaintainer-script/build sandbox: --sandbox=full|limits|off (default limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full never silently downgrades.");
     }
 }
 
@@ -6341,7 +6870,14 @@ fn main() {
                         .contains(&query)
                 })
                 .collect();
-            found.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+            found.sort_by(|a, b| {
+                a.name.cmp(&b.name).then_with(|| {
+                    match (Version::parse(&a.version), Version::parse(&b.version)) {
+                        (Ok(left), Ok(right)) => cmp_versions(&left, &right),
+                        _ => a.version.cmp(&b.version),
+                    }
+                })
+            });
             for p in found {
                 println!("{} {}  {}", p.name, p.version, p.url);
             }
@@ -6992,9 +7528,172 @@ mod tests {
         };
         let plan = resolve_plan(&index, &["app".into()], &AptOpts::default()).unwrap();
         assert!(plan.iter().any(|p| p.name == "impl"));
-        assert!(
-            check_conflicts("x", &["core".into()], &[("core".into(), "1.0.0".into())]).is_err()
+        assert!(check_conflicts(
+            "x",
+            "1.0.0",
+            &["core".into()],
+            &[("core".into(), "1.0.0".into(), Vec::new())]
+        )
+        .is_err());
+        // Symetrycznie: zaplanowany konfliktuje z kandydatem.
+        assert!(check_conflicts(
+            "x",
+            "1.0.0",
+            &[],
+            &[("core".into(), "1.0.0".into(), vec!["x".into()])]
+        )
+        .is_err());
+        // Konflikt wersjonowany nie blokuje innej wersji.
+        assert!(check_conflicts(
+            "x",
+            "1.0.0",
+            &[],
+            &[("core".into(), "1.0.0".into(), vec!["x@^2".into()])]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn termux_debian_requirements_and_revision_versions() {
+        // Indeks Termux: puste wymaganie, `= wersja`, wersja
+        // z rewizją debiana jako prerelease semver.
+        assert_eq!(normalize_version_req(""), "*");
+        assert_eq!(normalize_version_req("= 4.6.1-1"), "=4.6.1-1");
+        assert_eq!(normalize_version_req(">> 1.0.0"), ">1.0.0");
+        assert_eq!(normalize_version_req("<< 2.0.0"), "<2.0.0");
+        let mut app = release("app", "1.0.0-2");
+        app.depends.insert("lib".into(), "".into());
+        app.depends.insert("pinned".into(), "= 2.0.0-1".into());
+        let index = RegistryIndex {
+            packages: vec![app, release("lib", "3.1.0-5"), release("pinned", "2.0.0-1")],
+        };
+        // `*` znajduje wersję z rewizją (czysty semver by ją odrzucił).
+        assert_eq!(
+            choose_version(&index, "app", "*").unwrap().version,
+            "1.0.0-2"
         );
+        assert_eq!(
+            choose_version(&index, "lib", ">=3").unwrap().version,
+            "3.1.0-5"
+        );
+        // Prawdziwy prerelease dalej pod regułami semver.
+        let index = RegistryIndex {
+            packages: vec![release("beta", "1.0.0-rc.1")],
+        };
+        assert!(choose_version(&index, "beta", "*").is_err());
+        assert!(choose_version(&index, "beta", ">=1.0.0-rc.1").is_ok());
+        // Rewizja jest nowsza od wersji bazowej.
+        assert_eq!(
+            cmp_versions(
+                &Version::parse("4.6.1-1").unwrap(),
+                &Version::parse("4.6.1").unwrap()
+            ),
+            std::cmp::Ordering::Greater
+        );
+        let plan = resolve_plan(
+            &RegistryIndex {
+                packages: vec![
+                    {
+                        let mut app = release("app", "1.0.0-2");
+                        app.depends.insert("lib".into(), "".into());
+                        app
+                    },
+                    release("lib", "3.1.0-5"),
+                ],
+            },
+            &["app".into()],
+            &AptOpts::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.len(), 2);
+    }
+
+    #[test]
+    fn resolver_rejects_incompatible_diamond() {
+        // a chce core ^1, b chce core ^2: plan z jedną wersją core
+        // nie może po cichu spełniać tylko pierwszego wymagania.
+        let mut a = release("a", "1.0.0");
+        a.depends.insert("core".into(), "^1".into());
+        let mut b = release("b", "1.0.0");
+        b.depends.insert("core".into(), "^2".into());
+        let index = RegistryIndex {
+            packages: vec![a, b, release("core", "1.5.0"), release("core", "2.1.0")],
+        };
+        let error =
+            resolve_plan(&index, &["a".into(), "b".into()], &AptOpts::default()).unwrap_err();
+        assert!(error.contains("conflicting requirements"), "{error}");
+    }
+
+    #[test]
+    fn provides_version_is_honored() {
+        let mut impl_pkg = release("impl", "2.0.0");
+        impl_pkg.provides.push("virtual-thing@1.0.0".into());
+        let index = RegistryIndex {
+            packages: vec![impl_pkg],
+        };
+        assert!(choose_version(&index, "virtual-thing", "^1").is_ok());
+        assert!(choose_version(&index, "virtual-thing", "^2").is_err());
+    }
+
+    #[test]
+    fn parse_opts_rejects_unknown_and_supports_dashdash() {
+        let args: Vec<String> = ["-ys", "core"].iter().map(|s| s.to_string()).collect();
+        let (opts, rest) = parse_opts(&args).unwrap();
+        assert!(opts.yes && opts.simulate);
+        assert_eq!(rest, vec!["core"]);
+        let args: Vec<String> = ["--bogus", "core"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_opts(&args).is_err());
+        let args: Vec<String> = ["--yes=true"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_opts(&args).is_err());
+        let args: Vec<String> = ["--", "-weird-path"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (_, rest) = parse_opts(&args).unwrap();
+        assert_eq!(rest, vec!["-weird-path"]);
+        let args: Vec<String> = ["--prefix="].iter().map(|s| s.to_string()).collect();
+        assert!(parse_opts(&args).is_err());
+    }
+
+    #[test]
+    fn manifest_strict_lists_and_mould_language() {
+        // tools = [123] nie znaczy "brak narzędzi".
+        assert!(parse_manifest(
+            "package {\n name = \"x\"\n version = \"1.0.0\"\n}\nrequirements {\n tools = [123]\n}\n"
+        )
+        .is_err());
+        assert!(parse_manifest(
+            "package {\n name = \"x\"\n version = \"1.0.0\"\n}\nscripts {\n post_install = 42\n}\n"
+        )
+        .is_err());
+        // MOULD jest wspieranym językiem pakietu (auto-translate),
+        // nie może być odrzucany przez walidację manifestu.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("rdza.rdza"),
+            "package {\n name = \"x\"\n version = \"1.0.0\"\n kind = \"application\"\n language = \"mould\"\n}\napplication {\n entrypoint = \"main.mould\"\n}\n",
+        )
+        .unwrap();
+        assert_eq!(read_manifest(dir.path()).unwrap().package.language, "mould");
+    }
+
+    #[test]
+    fn sanitize_version_strips_leading_zeros() {
+        assert_eq!(sanitize_version("26.07"), "26.7.0");
+        assert_eq!(sanitize_version("1:0.16-1"), "0.16.1");
+        assert!(Version::parse(&sanitize_version("01.02.03")).is_ok());
+        assert!(!valid_name("-foo"));
+        assert!(!valid_name("_"));
+        assert!(valid_name("7zip"));
+        assert!(valid_name("0verkill"));
+    }
+
+    #[test]
+    fn download_url_rejects_bad_port() {
+        assert!(validate_download_url("https://example.test:99999/x.deb").is_err());
+        assert!(validate_download_url("https://example.test:abc/x.deb").is_err());
+        assert!(validate_download_url("http://[::1]:7421/index.json").is_ok());
+        assert!(validate_download_url("https://example.test:8443/x.deb").is_ok());
     }
 
     #[test]
@@ -7258,6 +7957,17 @@ mod tests {
         let traversal = stored_zip(&[("../evil.txt", b"evil", 0o100644)]);
         assert!(extract_zip_bytes(&traversal, &dir.path().join("bad1")).is_err());
         assert!(!dir.path().join("evil.txt").exists());
+
+        // Komentarz zawierający fałszywą sygnaturę EOCD nie może
+        // przesłonić prawdziwego końca central directory.
+        let mut commented = stored_zip(&[("hello.txt", b"hello", 0o100644)]);
+        let comment = b"PK\x05\x06 fake end of central directory";
+        let comment_len_at = commented.len() - 2;
+        commented[comment_len_at..].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        commented.extend_from_slice(comment);
+        let dest = dir.path().join("commented");
+        extract_zip_bytes(&commented, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("hello.txt")).unwrap(), "hello");
 
         // Symlink jako pierwszy wpis, potem plik przez niego (zip-slip).
         let slip = stored_zip(&[

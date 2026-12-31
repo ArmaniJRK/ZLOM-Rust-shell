@@ -113,7 +113,10 @@ pub fn valid_repo_name(name: &str) -> bool {
 }
 
 /// URL repo: HTTPS, http tylko dla .onion (Tor) albo loopback
-/// (lokalny SWAPSRV). Bez poświadczeń w URL.
+/// (lokalny SWAPSRV). Bez poświadczeń w URL. Host i port są
+/// walidowane wprost, też dla IPv6 (`http://[::1]:7421` to
+/// loopback; wcześniej parser hosta gubił się na dwukropkach IPv6
+/// i taki adres był odrzucany, a `https://host:99999` przechodził).
 pub fn validate_repo_url(url: &str) -> Result<(), String> {
     let clean = !url.is_empty()
         && url.len() <= 4096
@@ -125,24 +128,33 @@ pub fn validate_repo_url(url: &str) -> Result<(), String> {
         .nth(1)
         .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""));
     let has_userinfo = authority.is_some_and(|a| a.contains('@'));
-    let host = authority
-        .map(|a| a.rsplit(':').next_back().unwrap_or(a))
-        .unwrap_or("");
-    let host = if authority.is_some_and(|a| a.contains(':')) && !a_starts_bracket(authority) {
-        authority
-            .unwrap_or("")
-            .rsplit_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or("")
-    } else {
-        host
+    let (host, port_ok) = match authority {
+        Some(authority) if authority.starts_with('[') => match authority.find(']') {
+            Some(end) => {
+                let host = &authority[..=end];
+                let rest = &authority[end + 1..];
+                let port_ok = rest.is_empty() || rest.strip_prefix(':').is_some_and(valid_port);
+                (host, port_ok)
+            }
+            None => ("", false),
+        },
+        Some(authority) => match authority.rsplit_once(':') {
+            Some((host, port)) => (host, valid_port(port)),
+            None => (authority, true),
+        },
+        None => ("", false),
     };
-    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    let host_ok = !host.is_empty()
+        && port_ok
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._[]:".contains(&b));
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
     let onion = host.ends_with(".onion");
     if clean
         && !has_userinfo
-        && ((url.starts_with("https://") && !host.is_empty())
-            || (url.starts_with("http://") && (onion || loopback)))
+        && host_ok
+        && (url.starts_with("https://") || (url.starts_with("http://") && (onion || loopback)))
     {
         Ok(())
     } else {
@@ -152,8 +164,12 @@ pub fn validate_repo_url(url: &str) -> Result<(), String> {
     }
 }
 
-fn a_starts_bracket(authority: Option<&str>) -> bool {
-    authority.is_some_and(|a| a.starts_with('['))
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port
+            .parse::<u32>()
+            .is_ok_and(|port| (1..=65535).contains(&port))
 }
 
 fn repo_from_block(block: &Block) -> Result<Repository, String> {
@@ -358,6 +374,17 @@ mod tests {
         assert!(validate_repo_url("http://example.test/i.json").is_err());
         assert!(validate_repo_url("https://user:pass@example.test/i.json").is_err());
         assert!(validate_repo_url("http://127.0.0.1.evil.test/i.json").is_err());
+        // IPv6 loopback z portem to loopback (SWAPSRV na ::1).
+        assert!(validate_repo_url("http://[::1]:7421/index.json").is_ok());
+        assert!(validate_repo_url("http://[::1]/index.json").is_ok());
+        assert!(validate_repo_url("http://[2001:db8::1]:7421/i.json").is_err());
+        // Zły port / niedomknięty nawias IPv6 / pusty host.
+        assert!(validate_repo_url("https://example.test:99999/i.json").is_err());
+        assert!(validate_repo_url("https://example.test:0/i.json").is_err());
+        assert!(validate_repo_url("https://example.test:abc/i.json").is_err());
+        assert!(validate_repo_url("https://[::1/i.json").is_err());
+        assert!(validate_repo_url("https:///i.json").is_err());
+        assert!(validate_repo_url("https://example.test:8443/i.json").is_ok());
     }
 
     #[test]

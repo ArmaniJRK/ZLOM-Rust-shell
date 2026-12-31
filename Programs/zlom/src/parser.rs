@@ -366,8 +366,17 @@ impl Parser {
         }
     }
 
+    /// Jeden separator (`;` albo nowa linia) + dalsze nowe linie:
+    /// nagłówek `for x; do`. Drugi `;` zostaje i zgłasza błąd dalej.
+    fn skip_one_separator(&mut self) {
+        if matches!(self.peek(), Some(Token::Semi) | Some(Token::Newline)) {
+            self.next();
+        }
+        self.skip_newlines();
+    }
+
     fn expect_keyword(&mut self, keyword: &str) -> Result<(), ParseError> {
-        self.skip_separators();
+        self.skip_newlines();
         match self.peek_keyword() {
             Some(word) if word == keyword => {
                 self.next();
@@ -398,7 +407,13 @@ impl Parser {
     fn parse_list(&mut self, stop: &[&str]) -> Result<CommandList, ParseError> {
         let mut items = Vec::new();
         loop {
-            self.skip_separators();
+            // Tylko nowe linie mogą stać przed komendą: samotny `;`
+            // (na początku, po `;`, po `then`/`do`) to błąd składni
+            // jak w bashu, nie pusty separator.
+            self.skip_newlines();
+            if matches!(self.peek(), Some(Token::Semi)) {
+                return Err(self.err_syntax("nieoczekiwany token: ;"));
+            }
             match self.peek() {
                 None => break,
                 Some(
@@ -419,6 +434,11 @@ impl Parser {
                 Some(_) => {}
             }
             let item = self.parse_and_or()?;
+            let background = item
+                .rest
+                .last()
+                .map(|(_, pipeline)| pipeline.background)
+                .unwrap_or(item.first.background);
             items.push(item);
             match self.peek() {
                 None => break,
@@ -426,12 +446,19 @@ impl Parser {
                     self.next();
                 }
                 Some(Token::Word(_)) => {
-                    // Poprzedni and_or skończył się na & (tło) albo słowem
-                    // stop — następna komenda może stać bez separatora.
+                    // Bez separatora może stać tylko słowo stop albo
+                    // komenda po `&` (tło); `if true then ...` i
+                    // `{ echo; } echo` to błędy jak w bashu.
                     if let Some(word) = self.peek_keyword() {
                         if stop.contains(&word.as_str()) {
                             break;
                         }
+                    }
+                    if !background {
+                        return Err(self.err_syntax(format!(
+                            "nieoczekiwany token: {} (brak separatora ; albo nowej linii)",
+                            describe(self.peek().unwrap())
+                        )));
                     }
                 }
                 Some(
@@ -485,8 +512,9 @@ impl Parser {
 
     fn parse_pipeline(&mut self) -> Result<Pipeline, ParseError> {
         let mut negate = false;
-        if self.peek_keyword().as_deref() == Some("!") {
-            negate = true;
+        // `! ! cmd` neguje dwukrotnie (jak w bashu).
+        while self.peek_keyword().as_deref() == Some("!") {
+            negate = !negate;
             self.next();
             self.skip_newlines();
         }
@@ -562,6 +590,7 @@ impl Parser {
             Some(Token::LParen) => {
                 self.next();
                 let list = self.parse_list(&[])?;
+                self.require_nonempty(&list, "pusta podpowłoka ( ) (użyj `:`)")?;
                 match self.next() {
                     Some(Token::RParen) => {}
                     None => return Err(self.err_incomplete("brak `)`")),
@@ -667,7 +696,7 @@ impl Parser {
                     [a, b, c] => (a.clone(), b.clone(), c.clone()),
                     _ => return Err(self.err_syntax("for ((...)) wymaga init; warunek; krok")),
                 };
-                self.skip_separators();
+                self.skip_one_separator();
                 self.expect_keyword("do")?;
                 let body = self.parse_list(&["done"])?;
                 self.require_nonempty(&body, "puste ciało pętli (użyj `:`)")?;
@@ -724,7 +753,7 @@ impl Parser {
         } else {
             self.pos = save;
         }
-        self.skip_separators();
+        self.skip_one_separator();
         self.expect_keyword("do")?;
         let body = self.parse_list(&["done"])?;
         self.require_nonempty(&body, "puste ciało pętli (użyj `:`)")?;
@@ -767,6 +796,13 @@ impl Parser {
         self.skip_newlines();
         if self.peek_keyword().as_deref() == Some("in") {
             self.next();
+        } else if self.peek().is_none() {
+            return Err(self.err_incomplete("brak `in` w case"));
+        } else {
+            return Err(self.err_syntax(format!(
+                "oczekiwano `in` w case, jest: {}",
+                describe(self.peek().unwrap())
+            )));
         }
         let mut arms = Vec::new();
         loop {
@@ -1421,6 +1457,47 @@ mod tests {
         assert!(parse(tokenize("echo >").unwrap()).is_err());
         assert!(parse(tokenize("fi").unwrap()).is_err());
         assert!(parse(tokenize("if true; then fi").unwrap()).is_err());
+        // Samotny/podwójny `;`, pusta podpowłoka, case bez `in`,
+        // brak separatora przed komendą — błędy jak w bashu.
+        for bad in [
+            "; echo hi",
+            "{ echo a; ; }",
+            "()",
+            "( ; )",
+            "case x esac",
+            "case in esac",
+            "for x; ; do echo; done",
+            "if true; then echo a; fi echo b",
+        ] {
+            assert!(
+                parse(tokenize(bad).unwrap()).is_err(),
+                "powinno być błędem: {bad}"
+            );
+        }
+        // Poprawne odpowiedniki nadal działają.
+        for good in [
+            "echo a; echo b",
+            "(echo a)",
+            "case in in esac",
+            "case x in esac",
+            "echo a & echo b",
+            "if true\nthen\necho a\nfi",
+        ] {
+            assert!(
+                parse(tokenize(good).unwrap()).is_ok(),
+                "powinno działać: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn double_negation() {
+        let list = parse_line("! ! true");
+        assert!(!list.items[0].first.negate);
+        let list = parse_line("! ! ! false");
+        assert!(list.items[0].first.negate);
+        let list = parse_line("! false | true");
+        assert!(list.items[0].first.negate);
     }
 
     #[test]

@@ -14,6 +14,7 @@ fn usage_to(err: bool) {
         mouldc emit plik.mould [-o plik.rs]\n\
         mouldc fmt plik.mould [--check] [-o plik.mould]\n\
         mouldc suggest [prefiks] [--file plik.mould] [--json]\n\
+        mouldc repl\n\
         mouldc -h | --help\n\
         mouldc --version\n")
         .to_string();
@@ -62,11 +63,19 @@ fn main() -> ExitCode {
         usage_to(false);
         return ExitCode::SUCCESS;
     }
-    if matches!(cmd, "build" | "run" | "check" | "emit" | "fmt" | "suggest")
-        && matches!(args.get(1).map(|s| s.as_str()), Some("-h" | "--help"))
+    if matches!(
+        cmd,
+        "build" | "run" | "check" | "emit" | "fmt" | "suggest" | "repl"
+    ) && matches!(args.get(1).map(|s| s.as_str()), Some("-h" | "--help"))
     {
         usage_to(false);
         return ExitCode::SUCCESS;
+    }
+    if cmd == "repl" {
+        if args.len() > 1 {
+            return usage();
+        }
+        return cmd_repl();
     }
     if cmd == "fmt" {
         return cmd_fmt(&args[1..]);
@@ -311,4 +320,287 @@ fn cmd_suggest(args: &[String]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+// ---------- REPL ----------
+//
+// `mouldc repl`: interaktywna sesja MOULD. Definicje (fn/class/
+// mould/...) i instrukcje akumulują się; gołe wyrażenie jest
+// ewaluowane i wypisywane. Każda udana porcja kodu dokleja się do
+// sesji i cała sesja jest kompilowana (mould -> Rust -> rustc)
+// i uruchamiana od nowa, a wypisywana jest tylko nowa część
+// wyjścia — dzięki temu `let x = 40;` potem `x + 2` działa,
+// a wcześniejsze printy się nie powtarzają. Porcja, która się
+// nie kompiluje albo kończy błędem wykonania, NIE wchodzi do
+// sesji (nie zatruwa kolejnych ewaluacji).
+//
+// Działa też z rurą: `printf '40 + 2\n' | mouldc repl` wypisuje
+// tylko wyniki (prompt i baner tylko na terminalu).
+// Komendy: :help, :quit (też :exit), :clear.
+
+const REPL_HELP: &str = "\
+mouldc repl — interaktywna sesja MOULD
+  <wyrażenie>        ewaluuj i wypisz wartość, np. 40 + 2
+  let x = 40;        instrukcje i definicje zostają w sesji
+  fn f[a: int] -> int { return a * 2; }
+                     definicja może zajmować kilka linii
+  :help              ta pomoc
+  :clear             wyczyść sesję (definicje i zmienne)
+  :quit              koniec (też :exit, Ctrl-D)
+Porcja kodu z błędem kompilacji/wykonania nie wchodzi do sesji.
+";
+
+/// Bilans nawiasów {} [] () poza stringami i komentarzami.
+/// >0: porcja niedokończona (czytaj dalej), <0: nadmiar zamknięć.
+fn repl_balance(src: &str) -> i32 {
+    let mut depth: i32 = 0;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            '#' => {
+                for ch in chars.by_ref() {
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for ch in chars.by_ref() {
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+            }
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+fn repl_first_word(src: &str) -> &str {
+    let s = src.trim_start();
+    let end = s
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+/// Czy porcja może być gołym wyrażeniem do wypisania (a nie
+/// instrukcją/definicją)? Kandydat i tak jest weryfikowany
+/// kompilacją, z fallbackiem na postać surową (np. `x = 5`).
+fn repl_maybe_expr(src: &str) -> bool {
+    !matches!(
+        repl_first_word(src),
+        "fn" | "class"
+            | "mould"
+            | "let"
+            | "var"
+            | "const"
+            | "if"
+            | "while"
+            | "for"
+            | "return"
+            | "print"
+            | "try"
+            | "throw"
+            | "break"
+            | "continue"
+            | "manifest"
+            | "capabilities"
+            | "import"
+            | "use"
+            | "else"
+    ) && !src.trim_start().starts_with('@')
+}
+
+/// Kompiluje i uruchamia całą sesję; zwraca jej stdout.
+fn repl_run_session(chunks: &[String], counter: usize) -> Result<String, String> {
+    let mut source = chunks.join("\n");
+    // Instrukcja poziomu głównego: bez niej sesja z samym `fn main`
+    // wywołałaby main przy definicji (compile_to_rust dokleja
+    // wywołanie, gdy nie ma instrukcji). W REPL main woła użytkownik.
+    source.push_str("\nlet __mould_repl_noop = 0;\n");
+    let rust = mould::compile_to_rust(&source)?;
+    let stem = format!("repl-{counter}");
+    let rs = temp_rs(&stem);
+    let bin = std::env::temp_dir().join(format!("mouldc-{}-{stem}", std::process::id()));
+    let cleanup = |rs: &Path, bin: &Path| {
+        let _ = std::fs::remove_file(rs);
+        let _ = std::fs::remove_file(bin);
+    };
+    if let Err(e) = std::fs::write(&rs, &rust) {
+        return Err(e.to_string());
+    }
+    let compiled = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+        .arg("--edition=2021")
+        .arg(&rs)
+        .arg("-o")
+        .arg(&bin)
+        .output();
+    let compiled = match compiled {
+        Ok(o) => o,
+        Err(e) => {
+            cleanup(&rs, &bin);
+            return Err(format!("cannot start rustc: {e}"));
+        }
+    };
+    if !compiled.status.success() {
+        cleanup(&rs, &bin);
+        let stderr = String::from_utf8_lossy(&compiled.stderr);
+        // Pierwsza linia może być warningiem — pokaż właściwy error.
+        let first = stderr
+            .lines()
+            .find(|l| l.starts_with("error"))
+            .unwrap_or_else(|| stderr.lines().next().unwrap_or("rustc failed"));
+        return Err(format!("rustc: {first}"));
+    }
+    let ran = Command::new(&bin).output();
+    cleanup(&rs, &bin);
+    match ran {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            let detail = stderr
+                .lines()
+                .find(|l| l.contains("panicked") || l.contains("error"))
+                .unwrap_or_else(|| {
+                    stderr
+                        .lines()
+                        .next()
+                        .unwrap_or("program zakończył się błędem")
+                });
+            Err(detail.trim().to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn cmd_repl() -> ExitCode {
+    use std::io::{BufRead, IsTerminal, Write};
+    let stdin = std::io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut lines = stdin.lock().lines();
+    if interactive {
+        println!("mouldc repl — :help po pomoc, :quit kończy");
+    }
+    let mut chunks: Vec<String> = Vec::new();
+    let mut prev_stdout = String::new();
+    let mut counter = 0usize;
+    let mut pending = String::new();
+    loop {
+        if interactive {
+            print!(
+                "{}",
+                if pending.is_empty() {
+                    "mould> "
+                } else {
+                    "...> "
+                }
+            );
+            let _ = std::io::stdout().flush();
+        }
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            Some(Err(e)) => {
+                eprintln!("mouldc repl: {e}");
+                return ExitCode::FAILURE;
+            }
+            None => break, // EOF: dokończ pending poniżej
+        };
+        if pending.is_empty() {
+            match line.trim() {
+                ":quit" | ":exit" => return ExitCode::SUCCESS,
+                ":help" => {
+                    print!("{REPL_HELP}");
+                    continue;
+                }
+                ":clear" => {
+                    chunks.clear();
+                    prev_stdout.clear();
+                    if interactive {
+                        println!("(sesja wyczyszczona)");
+                    }
+                    continue;
+                }
+                other if other.starts_with(':') => {
+                    eprintln!("mouldc repl: nieznana komenda {other} (:help)");
+                    continue;
+                }
+                "" => continue,
+                _ => {}
+            }
+        }
+        if !pending.is_empty() {
+            pending.push('\n');
+        }
+        pending.push_str(&line);
+        if pending.len() > 64 * 1024 {
+            eprintln!("mouldc repl: porcja kodu za duża (limit 64 KiB)");
+            pending.clear();
+            continue;
+        }
+        if repl_balance(&pending) > 0 {
+            continue; // niedokończona definicja/blok: czytaj dalej
+        }
+        let chunk = std::mem::take(&mut pending);
+        repl_eval(&chunk, &mut chunks, &mut prev_stdout, &mut counter);
+    }
+    if !pending.trim().is_empty() {
+        repl_eval(&pending, &mut chunks, &mut prev_stdout, &mut counter);
+    }
+    ExitCode::SUCCESS
+}
+
+fn repl_eval(chunk: &str, chunks: &mut Vec<String>, prev_stdout: &mut String, counter: &mut usize) {
+    let trimmed = chunk.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') && !trimmed.contains('\n') {
+        // Sam komentarz: nic do ewaluacji (shebang też).
+        if !trimmed.contains('\n') {
+            return;
+        }
+    }
+    // Kandydaci: gołe wyrażenie najpierw jako print[...], potem
+    // surowa porcja (instrukcja/definicja/przypisanie).
+    let mut candidates: Vec<String> = Vec::new();
+    if repl_maybe_expr(trimmed) {
+        let expr = trimmed.trim_end_matches(';').trim();
+        if !expr.is_empty() {
+            candidates.push(format!("print[{expr}];"));
+        }
+    }
+    candidates.push(chunk.to_string());
+
+    let mut last_err = String::new();
+    for candidate in candidates {
+        let mut trial = chunks.clone();
+        trial.push(candidate.clone());
+        *counter += 1;
+        match repl_run_session(&trial, *counter) {
+            Ok(stdout) => {
+                // Tylko nowa część wyjścia sesji.
+                let delta = stdout.strip_prefix(prev_stdout.as_str()).unwrap_or(&stdout);
+                print!("{delta}");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                *prev_stdout = stdout;
+                chunks.push(candidate);
+                return;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    eprintln!("mouldc repl: {last_err}");
 }

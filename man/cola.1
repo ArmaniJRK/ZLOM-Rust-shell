@@ -16,8 +16,10 @@ cola \- natywny builder w miejscu cargo i make
 .br
 .B cola doc
 .br
+.B cola watch [--once] [--interval 500ms] [--command check|build|test|run]
+.br
 .SH OPIS
-COLA buduje projekty z manifestem Cola.rdza/Cargo.rdza bezpośrednio przez rustc, bez cargo i bez TOML. Zależności path: i swapsrv:nazwa@wersja (semver), workspace'y, cache przyrostowy, lockfile cola.lock.rdza. Komendy cargo deleguje do prawdziwego cargo tylko w trybie zgodności.
+COLA buduje projekty z manifestem Cola.rdza/Cargo.rdza bezpośrednio przez rustc, bez cargo i bez TOML. Zależności path: i swapsrv:nazwa@wersja (semver), workspace'y, cache przyrostowy, lockfile cola.lock.rdza. cola watch przebudowuje projekt przy zmianie plików. Komendy cargo deleguje do prawdziwego cargo tylko w trybie zgodności.
 .SH OPCJE
 .TP
 .B \-h, \-\-help

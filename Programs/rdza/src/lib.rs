@@ -18,3 +18,4 @@ pub mod platform;
 pub mod release;
 pub mod repositories;
 pub mod sandbox;
+pub mod watch;

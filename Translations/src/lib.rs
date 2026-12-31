@@ -183,11 +183,234 @@ pub fn parse(source: &str, from: Language) -> Result<Program, Error> {
             source.len()
         )));
     }
-    match from {
+    let mut program = match from {
         Language::Python => python::parse(source),
         Language::Ruby => ruby::parse(source),
         Language::Mould => mould::parse_program(source),
         lang => brace::parse(source, lang),
+    }?;
+    validate(&mut program)?;
+    Ok(program)
+}
+
+/// Walidacja IR wspólna dla wszystkich frontendów. Bez niej część
+/// malformed/niejednoznacznych wejść tłumaczyła się po cichu na kod,
+/// który nie kompiluje się w języku docelowym: duplikaty funkcji/
+/// klas/metod/pól/parametrów (np. dwukrotne `def f` w Pythonie
+/// emitowało dwie funkcje `fn f` w Ruście) oraz literały całkowite
+/// poza zakresem i64 (IR `Int` to i64; MOULD odrzucał je już sam,
+/// pozostałe frontendy emitowały np. 10^42 wprost do Rusta).
+/// Wyjątek: prototyp C (`int f(int);`) + definicja — pusty prototyp
+/// jest usuwany, zostaje definicja.
+fn validate(program: &mut Program) -> Result<(), Error> {
+    use std::collections::HashSet;
+    // Prototypy: usuń pustą funkcję, gdy istnieje niepusta o tej nazwie.
+    let defined: HashSet<String> = program
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Function(f) if !f.body.is_empty() => Some(f.name.clone()),
+            _ => None,
+        })
+        .collect();
+    program.items.retain(|i| {
+        !matches!(i, Item::Function(f) if f.body.is_empty() && defined.contains(f.name.as_str()))
+    });
+
+    let mut fns: HashSet<&str> = HashSet::new();
+    let mut classes: HashSet<&str> = HashSet::new();
+    for item in &program.items {
+        match item {
+            Item::Function(f) => {
+                if !fns.insert(f.name.as_str()) {
+                    return Err(Error::msg(&format!("duplicate function '{}'", f.name)));
+                }
+                validate_params(f)?;
+                validate_stmts(&f.body, 0)?;
+            }
+            Item::Class(c) => {
+                if !classes.insert(c.name.as_str()) {
+                    return Err(Error::msg(&format!("duplicate class '{}'", c.name)));
+                }
+                let mut fields: HashSet<&str> = HashSet::new();
+                for field in &c.fields {
+                    if !fields.insert(field.name.as_str()) {
+                        return Err(Error::msg(&format!(
+                            "duplicate field '{}' in class '{}'",
+                            field.name, c.name
+                        )));
+                    }
+                    if let Some(default) = &field.default {
+                        validate_expr(default, 0)?;
+                    }
+                }
+                let mut methods: HashSet<&str> = HashSet::new();
+                for method in c.ctor.iter().chain(c.methods.iter()) {
+                    if !methods.insert(method.name.as_str()) {
+                        return Err(Error::msg(&format!(
+                            "duplicate method '{}' in class '{}'",
+                            method.name, c.name
+                        )));
+                    }
+                    validate_params(method)?;
+                    validate_stmts(&method.body, 0)?;
+                }
+            }
+            Item::Stmt(s) => validate_stmts(std::slice::from_ref(s), 0)?,
+        }
+    }
+    Ok(())
+}
+
+fn validate_params(f: &Function) -> Result<(), Error> {
+    let mut seen = std::collections::HashSet::new();
+    for (name, _) in &f.params {
+        if !seen.insert(name.as_str()) {
+            return Err(Error::msg(&format!(
+                "duplicate parameter '{name}' in '{}'",
+                f.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_stmts(stmts: &[Stmt], depth: usize) -> Result<(), Error> {
+    if depth > MAX_DEPTH * 4 {
+        return Err(Error::msg("program nested too deeply"));
+    }
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::ExprStmt(value)
+            | Stmt::Throw(value)
+            | Stmt::Return(Some(value)) => validate_expr(value, depth)?,
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    validate_expr(a, depth)?;
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                validate_expr(cond, depth)?;
+                validate_stmts(then, depth + 1)?;
+                validate_stmts(els, depth + 1)?;
+            }
+            Stmt::While { cond, body } => {
+                validate_expr(cond, depth)?;
+                validate_stmts(body, depth + 1)?;
+            }
+            Stmt::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                validate_expr(start, depth)?;
+                validate_expr(end, depth)?;
+                if let Some(step) = step {
+                    validate_expr(step, depth)?;
+                }
+                validate_stmts(body, depth + 1)?;
+            }
+            Stmt::ForEach { iter, body, .. } => {
+                validate_expr(iter, depth)?;
+                validate_stmts(body, depth + 1)?;
+            }
+            Stmt::Try {
+                body,
+                handler,
+                finally,
+                ..
+            } => {
+                validate_stmts(body, depth + 1)?;
+                validate_stmts(handler, depth + 1)?;
+                validate_stmts(finally, depth + 1)?;
+            }
+            Stmt::SetIndex {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                validate_expr(target, depth)?;
+                validate_expr(index, depth)?;
+                validate_expr(value, depth)?;
+            }
+            Stmt::SetField { target, value, .. } => {
+                validate_expr(target, depth)?;
+                validate_expr(value, depth)?;
+            }
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Comment(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_expr(expr: &Expr, depth: usize) -> Result<(), Error> {
+    if depth > MAX_DEPTH * 4 {
+        return Err(Error::msg("expression nested too deeply"));
+    }
+    match expr {
+        Expr::Int(text) => {
+            // Literał może mieć sufiks typu z frontendu (np. 42i64) —
+            // zakres sprawdzamy na części liczbowej.
+            let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            if digits.parse::<i64>().is_err() {
+                return Err(Error::msg(&format!("integer literal out of range: {text}")));
+            }
+            Ok(())
+        }
+        Expr::Bin(a, _, b) | Expr::Index(a, b) => {
+            validate_expr(a, depth + 1)?;
+            validate_expr(b, depth + 1)
+        }
+        Expr::Unary(_, a) | Expr::Field(a, _) => validate_expr(a, depth + 1),
+        Expr::Call(_, args) | Expr::New(_, args) | Expr::List(args) => {
+            args.iter().try_for_each(|a| validate_expr(a, depth + 1))
+        }
+        Expr::Dict(pairs) => pairs.iter().try_for_each(|(k, v)| {
+            validate_expr(k, depth + 1)?;
+            validate_expr(v, depth + 1)
+        }),
+        Expr::Method(a, _, args) | Expr::MethodCall(a, _, args) => {
+            validate_expr(a, depth + 1)?;
+            args.iter().try_for_each(|x| validate_expr(x, depth + 1))
+        }
+        Expr::CallExpr(callee, args) => {
+            validate_expr(callee, depth + 1)?;
+            args.iter().try_for_each(|x| validate_expr(x, depth + 1))
+        }
+        Expr::Interp(parts) => parts.iter().try_for_each(|p| match p {
+            Part::Expr(e) => validate_expr(e, depth + 1),
+            Part::Text(_) => Ok(()),
+        }),
+        Expr::Lambda { params, body } => {
+            let mut seen = std::collections::HashSet::new();
+            for (name, _) in params {
+                if !seen.insert(name.as_str()) {
+                    return Err(Error::msg(&format!(
+                        "duplicate parameter '{name}' in lambda"
+                    )));
+                }
+            }
+            validate_stmts(body, depth + 1)
+        }
+        Expr::Range { start, end, step } => {
+            validate_expr(start, depth + 1)?;
+            validate_expr(end, depth + 1)?;
+            match step {
+                Some(s) => validate_expr(s, depth + 1),
+                None => Ok(()),
+            }
+        }
+        Expr::IfExpr { cond, then, els } => {
+            validate_expr(cond, depth + 1)?;
+            validate_expr(then, depth + 1)?;
+            validate_expr(els, depth + 1)
+        }
+        Expr::Float(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Var(_) => Ok(()),
     }
 }
 

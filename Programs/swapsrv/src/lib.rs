@@ -69,35 +69,42 @@ impl Config {
     pub fn from_rdza(text: &str) -> Result<Config, String> {
         let doc = format::parse(text)?;
         let mut cfg = Config::default();
+        // Duplikat bloku server/limits: block() brał pierwszy po cichu,
+        // więc drugi (np. z tokenem) był ignorowany bez ostrzeżenia.
+        for name in ["server", "limits"] {
+            if doc.blocks_named(name).count() > 1 {
+                return Err(format!("config: duplikat bloku {name}"));
+            }
+        }
         if let Some(s) = doc.block("server") {
-            if let Some(v) = s.get_str("bind") {
+            if let Some(v) = get_str_checked(s, "bind")? {
                 cfg.bind = v.to_string();
             }
-            if let Some(v) = s.get_str("root") {
+            if let Some(v) = get_str_checked(s, "root")? {
                 cfg.root = PathBuf::from(v);
             }
-            if let Some(v) = s.get_str("token") {
+            if let Some(v) = get_str_checked(s, "token")? {
                 if !v.is_empty() {
                     cfg.token = Some(v.to_string());
                 }
             }
-            if let Some(v) = s.get_bool("upload") {
+            if let Some(v) = get_bool_checked(s, "upload")? {
                 cfg.upload = v;
             }
-            if let Some(v) = s.get_str("signing_key") {
+            if let Some(v) = get_str_checked(s, "signing_key")? {
                 if !v.is_empty() {
                     cfg.signing_key = Some(v.to_string());
                 }
             }
-            if let Some(v) = s.get_bool("require_signature") {
+            if let Some(v) = get_bool_checked(s, "require_signature")? {
                 cfg.require_signature = v;
             }
-            if let Some(v) = s.get_str("audit_log") {
+            if let Some(v) = get_str_checked(s, "audit_log")? {
                 if !v.is_empty() {
                     cfg.audit_log = Some(PathBuf::from(v));
                 }
             }
-            if let Some(v) = s.get_bool("replication") {
+            if let Some(v) = get_bool_checked(s, "replication")? {
                 cfg.replication = v;
             }
         }
@@ -107,8 +114,8 @@ impl Config {
         }
         // user { name = "alice" token = "..." upload = true ... } — powtarzalny
         for b in doc.blocks_named("user") {
-            let name = b.get_str("name").unwrap_or("").to_string();
-            let token = b.get_str("token").unwrap_or("").to_string();
+            let name = get_str_checked(b, "name")?.unwrap_or("").to_string();
+            let token = get_str_checked(b, "token")?.unwrap_or("").to_string();
             if !valid_name(&name) {
                 return Err(format!("user: nieprawidłowa nazwa {name:?}"));
             }
@@ -126,11 +133,34 @@ impl Config {
             cfg.users.push(UserAccount {
                 name,
                 token,
-                upload: b.get_bool("upload").unwrap_or(false),
+                upload: get_bool_checked(b, "upload")?.unwrap_or(false),
                 limits: limits_from_block(b)?,
             });
         }
         Ok(cfg)
+    }
+}
+
+/// Jak get_str, ale klucz obecny o złym typie (np. `bind = 123`,
+/// `upload = "yes"`) to błąd configu, nie ciche pominięcie wartości
+/// i start z domyślnymi ustawieniami.
+fn get_str_checked<'a>(block: &'a format::Block, key: &str) -> Result<Option<&'a str>, String> {
+    match block.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("{key}: oczekiwano tekstu")),
+    }
+}
+
+fn get_bool_checked(block: &format::Block, key: &str) -> Result<Option<bool>, String> {
+    match block.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("{key}: oczekiwano true/false")),
     }
 }
 
@@ -724,6 +754,22 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Wartości nagłówków pochodzą m.in. z metadata module.rdza i nazw
+/// plików na dysku — CR/LF w wartości wstrzyknąłby dodatkowe
+/// nagłówki do odpowiedzi/zapytania (header injection). Znaki
+/// sterujące zamieniamy na '?'.
+fn sanitize_header_value(v: &str) -> String {
+    v.chars()
+        .map(|c| {
+            if (c as u32) < 0x20 || c as u32 == 0x7f {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn respond(
     stream: &mut TcpStream,
     status: &str,
@@ -736,7 +782,7 @@ fn respond(
         body.len()
     );
     for (k, v) in extra {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        head.push_str(&format!("{k}: {}\r\n", sanitize_header_value(v)));
     }
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
@@ -1598,6 +1644,14 @@ pub fn request_ext(
     body: &[u8],
     extra_headers: &[(&str, String)],
 ) -> Result<Response, String> {
+    // Metoda/ścieżka/adres idą wprost do linii zapytania — spacja
+    // albo CR/LF wstrzyknęłyby własne nagłówki/zapytanie.
+    if [method, path, server]
+        .iter()
+        .any(|s| s.chars().any(|c| (c as u32) <= 0x20 || c as u32 == 0x7f))
+    {
+        return Err("request: niedozwolony znak w metodzie/ścieżce/adresie".into());
+    }
     let addr = server
         .strip_prefix("http://")
         .unwrap_or(server)
@@ -1610,10 +1664,13 @@ pub fn request_ext(
         body.len()
     );
     if let Some(t) = token {
-        head.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        head.push_str(&format!(
+            "Authorization: Bearer {}\r\n",
+            sanitize_header_value(t)
+        ));
     }
     for (k, v) in extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        head.push_str(&format!("{k}: {}\r\n", sanitize_header_value(v)));
     }
     head.push_str("\r\n");
     stream

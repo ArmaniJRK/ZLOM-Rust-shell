@@ -20,6 +20,13 @@ offline anywhere cargo runs (Linux, Termux).
   metadata analysis, COLA program in place of cargo/make.
 - `Programs/swapsrv` — SWAPSRV two-way module server (put/get),
   nikto audit and burp proxy-audit of your own server.
+- Small features from the bug hunt: `zlom doctor --fix`
+  (configs/directories/permissions/stale mux sockets),
+  `cola watch` (rebuild on file changes), RDZA .deb/.tar
+  installs from the Termux index, `mouldc repl`, translators
+  from a stdin pipe (`echo code | py2rust --run`, `-o -` to
+  stdout).
+
 - `SECURITY.md` — security audit of all programs (2026-12-30),
   `docs/audit.md` reports in each program.
 
