@@ -485,6 +485,7 @@ natywnie, z sumami SHA256 i install.sh):
 `scripts/build-arm64-release.sh`, opis w
 [docs/arm64-release.md](docs/arm64-release.md).
 
+<img width="1600" height="900" alt="logo Mould" src="https://github.com/user-attachments/assets/3ac2869d-aeca-4bb3-854d-72be57e550b6" />
 
 ## Dwa rdzenie: Rust i MOULD
 
