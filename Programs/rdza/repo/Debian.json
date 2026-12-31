@@ -1,0 +1,67 @@
+
+{
+  "schema_version": "1.0",
+  "format": "apt-repositories",
+  "repositories": [
+    {
+      "id": "debian-main",
+      "name": "Debian Main",
+      "distribution": "debian",
+      "type": "official",
+      "url": "https://deb.debian.org/debian",
+      "suites": ["trixie"],
+      "components": ["main", "contrib", "non-free", "non-free-firmware"],
+      "enabled": true
+    },
+    {
+      "id": "debian-updates",
+      "name": "Debian Updates",
+      "distribution": "debian",
+      "type": "official",
+      "url": "https://deb.debian.org/debian",
+      "suites": ["trixie-updates"],
+      "components": ["main", "contrib", "non-free", "non-free-firmware"],
+      "enabled": true
+    },
+    {
+      "id": "debian-security",
+      "name": "Debian Security",
+      "distribution": "debian",
+      "type": "security",
+      "url": "https://security.debian.org/debian-security",
+      "suites": ["trixie-security"],
+      "components": ["main", "contrib", "non-free", "non-free-firmware"],
+      "enabled": true
+    },
+    {
+      "id": "debian-backports",
+      "name": "Debian Backports",
+      "distribution": "debian",
+      "type": "backports",
+      "url": "https://deb.debian.org/debian",
+      "suites": ["trixie-backports"],
+      "components": ["main", "contrib", "non-free", "non-free-firmware"],
+      "enabled": false
+    },
+    {
+      "id": "ubuntu-main",
+      "name": "Ubuntu Archive",
+      "distribution": "ubuntu",
+      "type": "official",
+      "url": "https://archive.ubuntu.com/ubuntu",
+      "suites": ["noble", "noble-updates"],
+      "components": ["main", "restricted", "universe", "multiverse"],
+      "enabled": true
+    },
+    {
+      "id": "ubuntu-security",
+      "name": "Ubuntu Security",
+      "distribution": "ubuntu",
+      "type": "security",
+      "url": "https://security.ubuntu.com/ubuntu",
+      "suites": ["noble-security"],
+      "components": ["main", "restricted", "universe", "multiverse"],
+      "enabled": true
+    }
+  ]
+}
