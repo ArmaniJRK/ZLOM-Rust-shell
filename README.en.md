@@ -1,3 +1,5 @@
+[Polish](https://gitlab.com/c4hwdp-group/ZLOM-Rust-shell/-/blob/main/README.md)
+
 # ZLOM — a shell in Rust
 
 ZLOM is a bash/sh-like shell written entirely in Rust.

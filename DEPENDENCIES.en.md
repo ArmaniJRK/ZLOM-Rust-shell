@@ -139,7 +139,10 @@ with `serial plink`.
 | ZLOM / COLA | `heimdall` | Samsung flashing (download mode, PIT) |
 | ZLOM / COLA | `usb_modeswitch`, `lsusb` (usbutils) | USB modem switching, USB listing |
 | ZLOM / COLA | `plink`/`putty`, `picocom`/`minicom`/`screen` | SSH and serial terminal |
+<<<<<<< HEAD
 | COLA | `e2fsprogs` (mke2fs/debugfs) | ext4 images only: `cola img --fs ext4`, `rdza install` of an ext4 image; FAT/ISO native |
+=======
+>>>>>>> f2f7aa41d8ed64f9a58de1b1e9b3cbdf63e774ec0fa62fa945ff862e0fb3c961
 | COLA | `cargo-apk` + Android SDK/NDK | `cola apk build/check` (APK in Rust); `cola apk install/run` adds `adb` |
 | COLA | `make`, `cmake` (+ `ninja`), `npm`/`node`, `gradle`, `python3` | build backends for other people's projects |
 | RDZA | `bzip2`, `xz`, `zstd`, `lz4` | `.tar.bz2/.xz/.zst/.lz4` archives and single files |
