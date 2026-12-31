@@ -235,3 +235,23 @@ detected from calls go into the in-source manifest). 14 new programs:
 56 language-to-language programs in total. C target limits
 (lists/dicts/for-each) also apply to `mould2c`; `--run` for a MOULD
 target calls `mouldc run`.
+
+## Security and Windows
+
+- Emitting to MOULD validates the IR like every other target;
+  comments and control characters in strings cannot inject code
+  (`\u{...}`).
+- Target-language helper/builtin names (e.g. Kotlin
+  `mutableListOf`, C `malloc`, Python `__import__`) are reserved:
+  user variables get a `_` suffix.
+- MOULD capability calls (`read_file` etc.) get helpers only for
+  the Rust target; other targets fail with a clear error instead
+  of a bare call. Your own `read_file` function does not add the
+  `fs_read` permission to the manifest.
+- `--run` forwards arguments to the MOULD target too and does not
+  pass `SWAPSRV_TOKEN`/`SWAPSRV_SIGN_KEY` to the executed code.
+- Windows (`x86_64-pc-windows-gnu`): builds; `--run` looks up
+  `.exe` programs in absolute PATH entries, the temp binary is
+  `.exe`, and the 0700/0600 code directory/file modes are
+  Unix-only (on Windows protection is the random name and atomic
+  creation).

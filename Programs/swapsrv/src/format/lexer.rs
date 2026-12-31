@@ -22,7 +22,14 @@ pub struct Token {
     pub column: usize,
 }
 
+/// Limit tokenów: manifest/config z obcego źródła nie może
+/// alokować bez ograniczeń (64 MiB tekstu to miliony tokenów).
+pub const MAX_TOKENS: usize = 1_000_000;
+
 pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
+    if source.len() > 64 * 1024 * 1024 {
+        return Err("source too large (limit 64 MiB)".into());
+    }
     let chars: Vec<char> = source.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -30,6 +37,9 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
     let mut column = 1;
 
     while i < chars.len() {
+        if tokens.len() > MAX_TOKENS {
+            return Err(format!("too many tokens (limit {MAX_TOKENS})"));
+        }
         let c = chars[i];
 
         if c == ' ' || c == '\t' || c == '\r' {
@@ -198,6 +208,9 @@ pub fn tokenize(source: &str) -> Result<Vec<Token>, String> {
         ));
     }
 
+    if tokens.len() > MAX_TOKENS {
+        return Err(format!("too many tokens (limit {MAX_TOKENS})"));
+    }
     tokens.push(Token {
         kind: TokenKind::Eof,
         line,

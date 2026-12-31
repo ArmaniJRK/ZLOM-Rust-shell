@@ -45,3 +45,22 @@ the ZLOM terminal: keywords, shapes and fields, capabilities, stdlib,
 types and methods, did-you-mean typos and rule hints (e.g. a missing
 capability declaration). In ZLOM, Tab completion and ghost text work
 for `mouldc` commands and MOULD code words.
+
+## Security and Windows
+
+- A capability is also required for class field defaults and for
+  a bare reference to a capability function (alias
+  `let f = read_file;`); `use *` with your own `read_file` does
+  not turn it into the builtin. Capability declarations are
+  transparency, not a sandbox: source can declare `exec` itself.
+- Limits: 256 modules, import depth 32, 16 MiB total module
+  source, generic monomorphization up to 32 MiB.
+- `mouldc build/run/repl` use a private temp directory (0700 on
+  Unix), `-o` outputs refuse symlinks, the REPL has
+  time/output/session limits, and `SWAPSRV_TOKEN`/
+  `SWAPSRV_SIGN_KEY` are not passed to child programs.
+- Windows (`x86_64-pc-windows-gnu`): builds; the temp binary is
+  `.exe`, `rustc` is looked up with `.exe` in absolute PATH
+  entries, 0700/0600 modes are Unix-only (on Windows the temp
+  directory is protected only by its random name and atomic
+  creation).

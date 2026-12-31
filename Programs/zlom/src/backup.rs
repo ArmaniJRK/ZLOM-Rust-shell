@@ -22,7 +22,7 @@
 
 use crate::format::{parse as parse_rdza, Value as RdzaValue};
 use crate::shell::Shell;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub const MAX_BACKUP_FILES: usize = 4096;
@@ -39,31 +39,46 @@ backup delete <nazwa>\n  snapshot: ~/.zlomrc, ~/.zlom/config.rdza, \
 // ---------------------------------------------------------------------------
 
 const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-    0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+/// Strumieniowy SHA-256: nie kopiuje całego wejścia (obrazy flash
+/// i pliki backupu mogą mieć GiB). `sha256_hex` jest cienką nakładką.
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256 {
+        Sha256 {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(&mut self, chunk: &[u8]) {
+        debug_assert_eq!(chunk.len(), 64);
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -81,8 +96,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (
+            self.h[0], self.h[1], self.h[2], self.h[3], self.h[4], self.h[5], self.h[6], self.h[7],
+        );
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
@@ -103,11 +119,78 @@ pub fn sha256_hex(data: &[u8]) -> String {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (slot, value) in self.h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *slot = slot.wrapping_add(value);
         }
     }
-    h.iter().map(|word| format!("{word:08x}")).collect()
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            self.compress(&data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buf_len != 56 {
+            self.update(&[0]);
+        }
+        // Długość dopisujemy ręcznie, bez liczenia jej w total.
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        self.h.iter().map(|word| format!("{word:08x}")).collect()
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+/// Hash strumienia z limitem bajtów: zwraca (hex, liczba bajtów);
+/// przekroczenie limitu jest błędem, nie obcięciem.
+pub fn sha256_reader<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: u64,
+) -> std::io::Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("plik przekracza limit {max_bytes} bajtów"),
+            ));
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Ok((hasher.finalize_hex(), total))
 }
 
 // ---------------------------------------------------------------------------
@@ -135,7 +218,9 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn total_bytes(&self) -> u64 {
-        self.entries.iter().map(|e| e.size).sum()
+        self.entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
 }
 
@@ -153,16 +238,6 @@ fn home_of(shell: Option<&Shell>) -> Option<String> {
         .and_then(|s| s.get_var("HOME").map(|v| v.to_string()))
         .or_else(|| std::env::var("HOME").ok())
         .filter(|h| !h.is_empty())
-}
-
-fn set_mode(path: &Path, mode: u32) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-    }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
 }
 
 fn mode_of(path: &Path) -> u32 {
@@ -188,7 +263,11 @@ pub fn valid_backup_rel(rel: &str) -> bool {
         return true;
     }
     let path = Path::new(rel);
-    if path.is_absolute() || rel.contains('\\') || rel.contains('\0') {
+    if rel.len() > 1024
+        || rel.chars().any(|c| c.is_control())
+        || path.is_absolute()
+        || rel.contains('\\')
+    {
         return false;
     }
     let mut parts = Vec::new();
@@ -228,11 +307,14 @@ fn collect_sources(home: &Path) -> (Vec<(String, PathBuf)>, usize) {
     // Sesje: tylko *.rdza bezpośrednio w katalogu.
     let sessions = home.join(".zlom/sessions");
     if let Ok(entries) = std::fs::read_dir(&sessions) {
-        let mut names: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.ends_with(".rdza"))
-            .collect();
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries.take(8192) {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".rdza") {
+                names.push(name);
+            }
+        }
         names.sort();
         for name in names {
             push_file(
@@ -257,10 +339,18 @@ fn collect_sources(home: &Path) -> (Vec<(String, PathBuf)>, usize) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut items: Vec<(String, PathBuf)> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
-            .collect();
+        let mut items: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.take(8192) {
+            let Ok(entry) = entry else { continue };
+            items.push((
+                entry.file_name().to_string_lossy().to_string(),
+                entry.path(),
+            ));
+            if out.len() > MAX_BACKUP_FILES {
+                *skipped += 1;
+                return;
+            }
+        }
         items.sort();
         for (name, path) in items {
             let rel = format!("{rel_prefix}/{name}");
@@ -319,7 +409,9 @@ fn block_u64(block: &crate::format::Block, key: &str) -> Option<u64> {
 
 pub fn parse_manifest(text: &str) -> Result<Snapshot, String> {
     let doc = parse_rdza(text).map_err(|e| format!("manifest.rdza: {e}"))?;
-    let head = doc.block("backup").ok_or("manifest.rdza: brak bloku backup")?;
+    let head = doc
+        .block("backup")
+        .ok_or("manifest.rdza: brak bloku backup")?;
     let name = head
         .get_str("name")
         .ok_or("manifest.rdza: brak name")?
@@ -328,13 +420,19 @@ pub fn parse_manifest(text: &str) -> Result<Snapshot, String> {
         return Err(format!("manifest.rdza: zła nazwa snapshotu: {name}"));
     }
     let mut entries = Vec::new();
+    let mut total: u64 = 0;
     for block in doc.blocks_named("file") {
+        if entries.len() >= MAX_BACKUP_FILES {
+            return Err("manifest.rdza: za dużo plików".to_string());
+        }
         let rel = block
             .get_str("path")
             .ok_or("manifest.rdza: file bez path")?
             .to_string();
         if !valid_backup_rel(&rel) {
-            return Err(format!("manifest.rdza: ścieżka poza zakresem backupu: {rel}"));
+            return Err(format!(
+                "manifest.rdza: ścieżka poza zakresem backupu: {rel}"
+            ));
         }
         let sha256 = block
             .get_str("sha256")
@@ -343,15 +441,23 @@ pub fn parse_manifest(text: &str) -> Result<Snapshot, String> {
         if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(format!("manifest.rdza: zły sha256 dla {rel}"));
         }
+        if entries.iter().any(|e: &BackupEntry| e.rel == rel) {
+            return Err(format!("manifest.rdza: duplikat ścieżki: {rel}"));
+        }
+        let size = block_u64(block, "size").ok_or("manifest.rdza: file bez size")?;
+        if size > MAX_BACKUP_FILE_BYTES {
+            return Err(format!("manifest.rdza: plik za duży: {rel}"));
+        }
+        total = total
+            .checked_add(size)
+            .filter(|t| *t <= MAX_BACKUP_TOTAL_BYTES)
+            .ok_or("manifest.rdza: snapshot przekracza limit rozmiaru")?;
         entries.push(BackupEntry {
             rel,
             sha256,
-            size: block_u64(block, "size").unwrap_or(0),
-            mode: block_u64(block, "mode").unwrap_or(0o600) as u32,
+            size,
+            mode: (block_u64(block, "mode").unwrap_or(0o600) as u32) & 0o777,
         });
-    }
-    if entries.len() > MAX_BACKUP_FILES {
-        return Err("manifest.rdza: za dużo plików".to_string());
     }
     Ok(Snapshot {
         name,
@@ -387,14 +493,42 @@ fn default_name(root: &Path) -> String {
     base
 }
 
+fn ensure_dir_chain_private(base: &Path, rel_parent: &Path) -> Result<(), String> {
+    // Tworzy brakujące katalogi pod base (0700), istniejące muszą być
+    // prawdziwymi katalogami, nie symlinkami; istniejących nie chmoduje.
+    let mut current = base.to_path_buf();
+    for component in rel_parent.components() {
+        if let Component::Normal(part) = component {
+            current.push(part);
+            crate::secure_io::ensure_private_dir(&current)
+                .map_err(|e| format!("backup: {}: {e}", current.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW: Linux/Android 0o400000, macOS 0x0100.
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x0100);
+        #[cfg(not(target_os = "macos"))]
+        options.custom_flags(0o400000);
+    }
+    options.open(path)
+}
+
 pub fn create_snapshot(home: &str, name: Option<&str>) -> Result<Snapshot, String> {
     let home_path = Path::new(home);
     let root = backup_root(home);
-    std::fs::create_dir_all(&root).map_err(|e| format!("backup: {}: {e}", root.display()))?;
-    set_mode(&root, 0o700);
-    if let Some(parent) = root.parent() {
-        set_mode(parent, 0o700);
-    }
+    // Tylko nowo utworzony katalog dostaje 0700; istniejącego root
+    // ani jego rodzica (np. HOME / współdzielony /tmp/...) nie chmodujemy.
+    crate::secure_io::ensure_private_dir(&root)
+        .map_err(|e| format!("backup: {}: {e}", root.display()))?;
     let name = match name {
         Some(name) => {
             if !crate::mux::valid_session_name(name) {
@@ -405,7 +539,7 @@ pub fn create_snapshot(home: &str, name: Option<&str>) -> Result<Snapshot, Strin
         None => default_name(&root),
     };
     let dest = root.join(&name);
-    if dest.exists() {
+    if std::fs::symlink_metadata(&dest).is_ok() {
         return Err(format!(
             "backup: snapshot {name} już istnieje (backup delete {name} albo inna nazwa)"
         ));
@@ -420,45 +554,95 @@ pub fn create_snapshot(home: &str, name: Option<&str>) -> Result<Snapshot, Strin
     if sources.len() > MAX_BACKUP_FILES {
         return Err(format!("backup: za dużo plików (limit {MAX_BACKUP_FILES})"));
     }
-    // Zapis do katalogu tymczasowego i rename na końcu: przerwany
-    // backup nie zostawia połowicznego snapshotu pod docelową nazwą.
-    let staging = root.join(format!(".tmp-{}-{}", name, std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
+    // Losowy staging + create_new: przewidywalna nazwa z pid pozwalała
+    // podstawić symlink i pisać przez niego.
+    let mut staging = None;
+    for _ in 0..32 {
+        let suffix = crate::secure_io::random_hex(8).map_err(|e| format!("backup: {e}"))?;
+        let candidate = root.join(format!(".tmp-{name}-{suffix}"));
+        match crate::secure_io::ensure_private_dir(&candidate) {
+            Ok(true) => {
+                staging = Some(candidate);
+                break;
+            }
+            Ok(false) => continue,
+            Err(e) => return Err(format!("backup: {e}")),
+        }
+    }
+    let staging = staging.ok_or("backup: nie udało się utworzyć katalogu tymczasowego")?;
     let result = (|| -> Result<Snapshot, String> {
-        std::fs::create_dir_all(staging.join("files"))
-            .map_err(|e| format!("backup: {e}"))?;
-        set_mode(&staging, 0o700);
-        set_mode(&staging.join("files"), 0o700);
+        let files_root = staging.join("files");
+        crate::secure_io::ensure_private_dir(&files_root).map_err(|e| format!("backup: {e}"))?;
         let mut entries = Vec::new();
         let mut total: u64 = 0;
         for (rel, abs) in &sources {
-            let data = match std::fs::read(abs) {
-                Ok(data) => data,
+            let meta = match std::fs::symlink_metadata(abs) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => meta,
+                _ => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            if meta.len() > MAX_BACKUP_FILE_BYTES {
+                skipped += 1;
+                continue;
+            }
+            if total.saturating_add(meta.len()) > MAX_BACKUP_TOTAL_BYTES {
+                return Err("backup: przekroczony limit rozmiaru snapshotu".to_string());
+            }
+            let mode = mode_of(abs);
+            let target = files_root.join(rel);
+            if let Some(parent) = target.parent() {
+                let rel_parent = parent.strip_prefix(&files_root).unwrap_or(Path::new(""));
+                ensure_dir_chain_private(&files_root, rel_parent)?;
+            }
+            // Strumieniowa kopia + hash, create_new z docelowym trybem.
+            let mut input = match open_no_follow(abs) {
+                Ok(file) => file,
                 Err(_) => {
                     skipped += 1;
                     continue;
                 }
             };
-            if data.len() as u64 > MAX_BACKUP_FILE_BYTES {
-                skipped += 1;
-                continue;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(if mode & 0o111 != 0 { 0o700 } else { 0o600 });
             }
-            total += data.len() as u64;
-            if total > MAX_BACKUP_TOTAL_BYTES {
-                return Err("backup: przekroczony limit rozmiaru snapshotu".to_string());
+            let mut output = options
+                .open(&target)
+                .map_err(|e| format!("backup: {rel}: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut size: u64 = 0;
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let n = input
+                    .read(&mut chunk)
+                    .map_err(|e| format!("backup: {rel}: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                size = size.saturating_add(n as u64);
+                if size > MAX_BACKUP_FILE_BYTES
+                    || total.saturating_add(size) > MAX_BACKUP_TOTAL_BYTES
+                {
+                    return Err("backup: przekroczony limit rozmiaru snapshotu".to_string());
+                }
+                hasher.update(&chunk[..n]);
+                output
+                    .write_all(&chunk[..n])
+                    .map_err(|e| format!("backup: {rel}: {e}"))?;
             }
-            let mode = mode_of(abs);
-            let target = staging.join("files").join(rel);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("backup: {e}"))?;
-                set_mode(parent, 0o700);
-            }
-            std::fs::write(&target, &data).map_err(|e| format!("backup: {rel}: {e}"))?;
-            set_mode(&target, if mode & 0o111 != 0 { 0o700 } else { 0o600 });
+            output
+                .sync_all()
+                .map_err(|e| format!("backup: {rel}: {e}"))?;
+            total = total.saturating_add(size);
             entries.push(BackupEntry {
                 rel: rel.clone(),
-                sha256: sha256_hex(&data),
-                size: data.len() as u64,
+                sha256: hasher.finalize_hex(),
+                size,
                 mode,
             });
         }
@@ -471,10 +655,15 @@ pub fn create_snapshot(home: &str, name: Option<&str>) -> Result<Snapshot, Strin
             entries,
             skipped,
         };
-        let manifest = staging.join("manifest.rdza");
-        std::fs::write(&manifest, serialize_manifest(&snapshot))
-            .map_err(|e| format!("backup: manifest: {e}"))?;
-        set_mode(&manifest, 0o600);
+        crate::secure_io::write_private_atomic(
+            &staging.join("manifest.rdza"),
+            serialize_manifest(&snapshot).as_bytes(),
+            0o600,
+        )
+        .map_err(|e| format!("backup: manifest: {e}"))?;
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            return Err(format!("backup: snapshot {name} już istnieje"));
+        }
         std::fs::rename(&staging, &dest).map_err(|e| format!("backup: {e}"))?;
         Ok(snapshot)
     })();
@@ -488,8 +677,14 @@ pub fn load_snapshot(home: &str, name: &str) -> Result<Snapshot, String> {
     if !crate::mux::valid_session_name(name) {
         return Err(format!("backup: zła nazwa snapshotu: {name}"));
     }
-    let path = backup_root(home).join(name).join("manifest.rdza");
-    let text = std::fs::read_to_string(&path)
+    let dir = backup_root(home).join(name);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err(format!("backup: snapshot {name}: nie jest katalogiem")),
+        Err(e) => return Err(format!("backup: snapshot {name}: {e} (backup list)")),
+    }
+    let path = dir.join("manifest.rdza");
+    let text = crate::secure_io::read_capped_string(&path, 4 * 1024 * 1024)
         .map_err(|e| format!("backup: snapshot {name}: {e} (backup list)"))?;
     let snapshot = parse_manifest(&text)?;
     if snapshot.name != name {
@@ -506,9 +701,17 @@ pub fn list_snapshots(home: &str) -> Vec<Snapshot> {
     let root = backup_root(home);
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.filter_map(|e| e.ok()) {
-            if entry.path().is_dir() {
-                names.push(entry.file_name().to_string_lossy().to_string());
+        for entry in entries.take(4096) {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !crate::mux::valid_session_name(&name) {
+                continue;
+            }
+            if std::fs::symlink_metadata(entry.path())
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                names.push(name);
             }
         }
     }
@@ -527,19 +730,29 @@ pub fn verify_snapshot(home: &str, snapshot: &Snapshot) -> Vec<String> {
     let mut problems = Vec::new();
     for entry in &snapshot.entries {
         let path = base.join(&entry.rel);
-        match std::fs::read(&path) {
-            Ok(data) => {
-                if data.len() as u64 != entry.size {
-                    problems.push(format!(
-                        "{}: rozmiar {} != {} z manifestu",
-                        entry.rel,
-                        data.len(),
-                        entry.size
-                    ));
-                } else if sha256_hex(&data) != entry.sha256 {
-                    problems.push(format!("{}: SHA-256 niezgodne", entry.rel));
-                }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                problems.push(format!("{}: nie jest plikiem regularnym", entry.rel));
+                continue;
             }
+            Ok(meta) if meta.len() != entry.size => {
+                problems.push(format!(
+                    "{}: rozmiar {} != {} z manifestu",
+                    entry.rel,
+                    meta.len(),
+                    entry.size
+                ));
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                problems.push(format!("{}: {e}", entry.rel));
+                continue;
+            }
+        }
+        match open_no_follow(&path).and_then(|file| sha256_reader(file, entry.size)) {
+            Ok((hash, _)) if hash == entry.sha256 => {}
+            Ok(_) => problems.push(format!("{}: SHA-256 niezgodne", entry.rel)),
             Err(e) => problems.push(format!("{}: {e}", entry.rel)),
         }
     }
@@ -570,8 +783,12 @@ pub fn restore_snapshot(home: &str, name: &str, force: bool) -> Result<Snapshot,
                     conflicts.push(format!("{}: symlink w miejscu docelowym", entry.rel));
                 }
             } else if meta.is_file() {
-                let current = std::fs::read(&dest).unwrap_or_default();
-                if sha256_hex(&current) != entry.sha256 && !force {
+                let same = meta.len() == entry.size
+                    && open_no_follow(&dest)
+                        .and_then(|file| sha256_reader(file, entry.size))
+                        .map(|(hash, _)| hash == entry.sha256)
+                        .unwrap_or(false);
+                if !same && !force {
                     conflicts.push(format!("{}: istnieje i różni się", entry.rel));
                 }
             } else {
@@ -600,25 +817,52 @@ pub fn restore_snapshot(home: &str, name: &str, force: bool) -> Result<Snapshot,
             conflicts.join("\n  ")
         ));
     }
-    // Faza 2: zapisy atomowe (tmp w tym samym katalogu + rename).
+    // Faza 2: zapisy atomowe (losowy tmp create_new + rename; rename
+    // zastępuje ewentualny symlink, nie podąża za nim). Istniejących
+    // katalogów (w tym HOME) nie chmodujemy.
     for entry in &snapshot.entries {
-        let data = std::fs::read(base.join(&entry.rel))
+        let data = crate::secure_io::read_capped(&base.join(&entry.rel), entry.size)
             .map_err(|e| format!("backup: {}: {e}", entry.rel))?;
+        if sha256_hex(&data) != entry.sha256 {
+            return Err(format!(
+                "backup: {}: SHA-256 zmieniło się w trakcie restore",
+                entry.rel
+            ));
+        }
         let dest = home_path.join(&entry.rel);
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("backup: {e}"))?;
-            set_mode(parent, 0o700);
+            if parent != home_path {
+                let rel_parent = parent.strip_prefix(home_path).unwrap_or(Path::new(""));
+                ensure_dir_chain_private(home_path, rel_parent)?;
+            }
+            // Ponowna kontrola tuż przed zapisem (wyścig podmiany).
+            let mut dir = Some(parent.to_path_buf());
+            while let Some(current) = dir {
+                if current == home_path {
+                    break;
+                }
+                if std::fs::symlink_metadata(&current)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "backup: {}: katalog nadrzędny jest symlinkiem",
+                        entry.rel
+                    ));
+                }
+                dir = current.parent().map(|p| p.to_path_buf());
+            }
         }
-        if std::fs::symlink_metadata(&dest)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            let _ = std::fs::remove_file(&dest);
-        }
-        let tmp = dest.with_extension(format!("zlom-restore-{}", std::process::id()));
-        std::fs::write(&tmp, &data).map_err(|e| format!("backup: {}: {e}", entry.rel))?;
-        set_mode(&tmp, if entry.mode & 0o111 != 0 { 0o700 } else { 0o600 });
-        std::fs::rename(&tmp, &dest).map_err(|e| format!("backup: {}: {e}", entry.rel))?;
+        crate::secure_io::write_private_atomic(
+            &dest,
+            &data,
+            if entry.mode & 0o111 != 0 {
+                0o700
+            } else {
+                0o600
+            },
+        )
+        .map_err(|e| format!("backup: {}: {e}", entry.rel))?;
     }
     Ok(snapshot)
 }
@@ -627,9 +871,14 @@ pub fn delete_snapshot(home: &str, name: &str) -> Result<(), String> {
     if !crate::mux::valid_session_name(name) {
         return Err(format!("backup: zła nazwa snapshotu: {name}"));
     }
+    let dir = backup_root(home).join(name);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err(format!("backup: {name}: nie jest katalogiem snapshotu")),
+        Err(e) => return Err(format!("backup: {name}: {e}")),
+    }
     // Tylko prawdziwy snapshot (z manifestem) da się usunąć tą drogą.
     load_snapshot(home, name)?;
-    let dir = backup_root(home).join(name);
     std::fs::remove_dir_all(&dir).map_err(|e| format!("backup: {name}: {e}"))
 }
 
@@ -691,7 +940,8 @@ pub fn cmd_backup(
                         name = Some(other.to_string());
                     }
                     other => {
-                        let _ = writeln!(err, "zlom: backup create: nieznana opcja {other}\n{USAGE}");
+                        let _ =
+                            writeln!(err, "zlom: backup create: nieznana opcja {other}\n{USAGE}");
                         return 2;
                     }
                 }
@@ -714,7 +964,10 @@ pub fn cmd_backup(
                     );
                     if let Some(keep) = keep {
                         for removed in prune_snapshots(&home, keep) {
-                            let _ = writeln!(out, "backup: usunięto stary snapshot {removed} (--keep {keep})");
+                            let _ = writeln!(
+                                out,
+                                "backup: usunięto stary snapshot {removed} (--keep {keep})"
+                            );
                         }
                     }
                     0
@@ -857,9 +1110,16 @@ mod tests {
         std::fs::create_dir_all(dir.join(".zlom/sessions")).unwrap();
         std::fs::create_dir_all(dir.join(".zlom/plugins/witaj")).unwrap();
         std::fs::write(dir.join(".zlomrc"), "alias ll='ls -l'\n").unwrap();
-        std::fs::write(dir.join(".zlom/config.rdza"), "zlom {\n  theme = \"color\"\n}\n").unwrap();
-        std::fs::write(dir.join(".zlom/sessions/dom.rdza"), "session {\n  name = \"dom\"\n}\n")
-            .unwrap();
+        std::fs::write(
+            dir.join(".zlom/config.rdza"),
+            "zlom {\n  theme = \"color\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".zlom/sessions/dom.rdza"),
+            "session {\n  name = \"dom\"\n}\n",
+        )
+        .unwrap();
         std::fs::write(dir.join(".zlom/plugins/stary.zlom"), "echo stary\n").unwrap();
         std::fs::write(
             dir.join(".zlom/plugins/witaj/plugin.rdza"),
@@ -914,8 +1174,7 @@ mod tests {
             .contains("color"));
         assert!(home.join(".zlom/sessions/dom.rdza").is_file());
         // Uszkodzony snapshot: verify i restore odmawiają.
-        let stored = backup_root(&home_s)
-            .join("przed-zmiana/files/.zlom/config.rdza");
+        let stored = backup_root(&home_s).join("przed-zmiana/files/.zlom/config.rdza");
         std::fs::write(&stored, "podmieniony\n").unwrap();
         let loaded = load_snapshot(&home_s, "przed-zmiana").unwrap();
         assert!(!verify_snapshot(&home_s, &loaded).is_empty());

@@ -104,9 +104,13 @@ terminal selection (long-press in Termux).
 
 Platforms: tested on Linux x86_64 and Termux aarch64 (Moto G54);
 declared android-arm/arm64, termux-arm, linux-i386; prepared
-(compile-only, `cargo check`) Windows x86_64 and macOS
-aarch64/x86_64 — POSIX features (job control, mux, sandbox
-limits/full) degrade there to a clear error. Abstraction layer:
+(compile-only, `cargo check --target x86_64-pc-windows-gnu`;
+not tested on Windows hardware) Windows x86_64 and macOS
+aarch64/x86_64. On Windows, mux (no ConPTY+named pipes), TUI
+(no Console/VT raw mode) and sandbox `limits`/`full` (no Job
+Objects/AppContainer) end with a clear error 126 — never a
+silent downgrade; explicit `--sandbox=off` works. REPL/`-c`/
+scripts/PATH+PATHEXT commands are intended to work. Abstraction layer:
 `src/os.rs`; matrix and details: [docs/platforms.en.md](docs/platforms.en.md).
 `zlom --platform` shows the platform and capabilities.
 

@@ -119,3 +119,21 @@ typy i metody, literówki did-you-mean oraz wskazówki reguł (np.
 brakująca deklaracja capability). W ZLOM-ie Tab i duch podpowiedzi
 działają dla komend `mouldc` i słów kodu MOULD (`mouldc suggest prnt`
 proponuje `print`).
+
+## Bezpieczeństwo i Windows
+
+- Capability jest wymagana też dla domyślnej wartości pola klasy
+  i samej referencji do funkcji capability (alias `let f =
+  read_file;`); `use *` z własną funkcją `read_file` nie zamienia
+  jej w builtin. Deklaracje capability to przejrzystość, nie
+  sandbox: źródło może zadeklarować `exec` samo.
+- Limity: 256 modułów, głębokość importów 32, łącznie 16 MiB
+  źródeł modułów, monomorfizacja generyków do 32 MiB.
+- `mouldc build/run/repl` używają prywatnego katalogu
+  tymczasowego (0700 na Unix), wyjścia `-o` odrzucają symlinki,
+  REPL ma limit czasu/wyjścia/sesji, a `SWAPSRV_TOKEN`/
+  `SWAPSRV_SIGN_KEY` nie przechodzą do programów potomnych.
+- Windows (`x86_64-pc-windows-gnu`): kompiluje się; binarka
+  tymczasowa ma `.exe`, `rustc` szukany jest z `.exe` w absolutnych
+  wpisach PATH, prawa 0700/0600 są uniksowe (na Windows katalog
+  tymczasowy chroni tylko losowa nazwa i atomowe utworzenie).

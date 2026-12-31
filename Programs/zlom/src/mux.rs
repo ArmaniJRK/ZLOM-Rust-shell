@@ -259,10 +259,11 @@ impl Grid {
     }
 
     pub fn with_scrollback(cols: usize, rows: usize, cap: usize) -> Grid {
+        let (cols, rows) = clamp_mux_size(cols, rows);
         Grid {
-            cols: cols.max(1),
-            rows: rows.max(1),
-            cells: vec![vec![Cell::default(); cols.max(1)]; rows.max(1)],
+            cols,
+            rows,
+            cells: vec![vec![Cell::default(); cols]; rows],
             cx: 0,
             cy: 0,
             scrollback: VecDeque::new(),
@@ -275,7 +276,7 @@ impl Grid {
             bracketed_paste: false,
             cursor_visible: true,
             scroll_top: 0,
-            scroll_bottom: rows.max(1) - 1,
+            scroll_bottom: rows - 1,
             pending: Vec::new(),
             escape: Vec::new(),
             in_escape: false,
@@ -283,7 +284,7 @@ impl Grid {
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let (cols, rows) = clamp_mux_size(cols, rows);
         // Zwężenie wysokości: nadmiarowe górne linie do scrollbacku,
         // żeby treść nie znikała przy zmniejszeniu terminala.
         if rows < self.rows {
@@ -1061,7 +1062,10 @@ impl Layout {
     }
 
     pub fn decode(text: &str, ids: &[usize]) -> Option<Layout> {
-        fn parse(chars: &[char], pos: &mut usize, ids: &[usize]) -> Option<Layout> {
+        fn parse(chars: &[char], pos: &mut usize, ids: &[usize], depth: usize) -> Option<Layout> {
+            if depth > 64 {
+                return None;
+            }
             match chars.get(*pos)? {
                 'L' => {
                     *pos += 1;
@@ -1093,12 +1097,12 @@ impl Layout {
                         return None;
                     }
                     *pos += 1;
-                    let a = parse(chars, pos, ids)?;
+                    let a = parse(chars, pos, ids, depth + 1)?;
                     if chars.get(*pos) != Some(&',') {
                         return None;
                     }
                     *pos += 1;
-                    let b = parse(chars, pos, ids)?;
+                    let b = parse(chars, pos, ids, depth + 1)?;
                     if chars.get(*pos) != Some(&')') {
                         return None;
                     }
@@ -1115,7 +1119,7 @@ impl Layout {
         }
         let chars: Vec<char> = text.chars().collect();
         let mut pos = 0;
-        let layout = parse(&chars, &mut pos, ids)?;
+        let layout = parse(&chars, &mut pos, ids, 0)?;
         if pos == chars.len() {
             Some(layout)
         } else {
@@ -1378,6 +1382,25 @@ pub fn valid_session_name(name: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         && !name.starts_with('.')
+        && !name.contains("..")
+}
+
+pub const MAX_MUX_CLIENTS: usize = 32;
+pub const MAX_MUX_WINDOWS: usize = 64;
+pub const MAX_MUX_PANES: usize = 64;
+pub const MAX_MUX_COLS: usize = 1000;
+pub const MAX_MUX_ROWS: usize = 500;
+
+pub fn clamp_mux_size(cols: usize, rows: usize) -> (usize, usize) {
+    (cols.clamp(1, MAX_MUX_COLS), rows.clamp(1, MAX_MUX_ROWS))
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 32 && token.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn owner_only(uid: u32, owner_uid: u32) -> bool {
+    uid == owner_uid
 }
 
 fn socket_path(name: &str) -> PathBuf {
@@ -1397,43 +1420,36 @@ fn clipboard_path() -> PathBuf {
 }
 
 pub fn read_clipboard() -> String {
-    std::fs::read_to_string(clipboard_path()).unwrap_or_default()
+    crate::secure_io::read_capped_string(&clipboard_path(), 1024 * 1024).unwrap_or_default()
 }
 
 pub fn write_clipboard(text: &str) {
-    if ensure_session_dir().is_ok() {
-        let path = clipboard_path();
-        if std::fs::write(&path, text).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-            }
-        }
+    if ensure_session_dir().is_ok() && text.len() <= 1024 * 1024 {
+        let _ = crate::secure_io::write_private_atomic(&clipboard_path(), text.as_bytes(), 0o600);
     }
 }
 
 /// Token udostępnienia: losowy hex z /dev/urandom, plik 0600.
 /// Format pliku: "<token> guest|rw".
-fn generate_token() -> String {
-    let mut buf = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let _ = file.read_exact(&mut buf);
-    } else {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        buf[..16].copy_from_slice(&now.to_le_bytes().repeat(2)[..16]);
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+fn generate_token() -> Result<String, String> {
+    crate::secure_io::random_hex(16).map_err(|e| format!("brak bezpiecznej losowości: {e}"))
 }
 
 fn read_token_file(name: &str) -> Option<(String, bool)> {
-    let text = std::fs::read_to_string(token_path(name)).ok()?;
+    let text = crate::secure_io::read_capped_string(&token_path(name), 256).ok()?;
     let mut parts = text.split_whitespace();
     let token = parts.next()?.to_string();
-    let rw = parts.next() == Some("rw");
+    if !valid_token(&token) {
+        return None;
+    }
+    let rw = match parts.next() {
+        Some("rw") => true,
+        Some("guest") | None => false,
+        Some(_) => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
     Some((token, rw))
 }
 
@@ -1494,12 +1510,8 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 
 fn ensure_session_dir() -> Result<PathBuf, String> {
     let dir = session_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mux: {}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
+    crate::secure_io::ensure_private_dir(&dir)
+        .map_err(|e| format!("mux: {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
@@ -1518,12 +1530,20 @@ fn ping(name: &str) -> bool {
 pub fn list_sessions() -> Vec<String> {
     let mut names = Vec::new();
     if let Ok(entries) = std::fs::read_dir(session_dir()) {
-        for entry in entries.filter_map(|e| e.ok()) {
+        for entry in entries.filter_map(|e| e.ok()).take(1024) {
             let file = entry.file_name().to_string_lossy().to_string();
             if let Some(name) = file.strip_suffix(".sock") {
+                if !valid_session_name(name) {
+                    continue;
+                }
                 if ping(name) {
                     names.push(name.to_string());
-                } else {
+                } else if entry
+                    .file_type()
+                    .map(|kind| !kind.is_file() && !kind.is_symlink() && !kind.is_dir())
+                    .unwrap_or(false)
+                {
+                    // Usuwamy tylko martwy socket, nie zwykły plik/symlink.
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -1537,7 +1557,21 @@ fn start_daemon_opts(name: &str, cwd: &Path, restore: bool) -> Result<(), String
     ensure_session_dir()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log_path = session_dir().join(format!("{name}.log"));
-    let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
+    if std::fs::symlink_metadata(&log_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("mux: log sesji jest symlinkiem".to_string());
+    }
+    let _ = std::fs::remove_file(&log_path);
+    let mut log_options = std::fs::OpenOptions::new();
+    log_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        log_options.mode(0o600);
+    }
+    let log = log_options.open(&log_path).map_err(|e| e.to_string())?;
     let mut command = Command::new(exe);
     command.args(["mux-daemon", name]).arg(cwd);
     if restore {
@@ -1574,6 +1608,14 @@ fn attach(name: &str) -> i32 {
 }
 
 fn attach_opts(name: &str, token: Option<&str>, guest: bool) -> i32 {
+    if !valid_session_name(name) {
+        eprintln!("zlom mux: zła nazwa sesji: {name}");
+        return 2;
+    }
+    if token.is_some_and(|token| !valid_token(token)) {
+        eprintln!("zlom mux: nieprawidłowy token");
+        return 2;
+    }
     let mut stream = match UnixStream::connect(socket_path(name)) {
         Ok(stream) => stream,
         Err(e) => {
@@ -1581,8 +1623,10 @@ fn attach_opts(name: &str, token: Option<&str>, guest: bool) -> i32 {
             return 1;
         }
     };
-    let cols = crate::sys::terminal_width(1).unwrap_or(80);
-    let rows = terminal_height().unwrap_or(24);
+    let (cols, rows) = clamp_mux_size(
+        crate::sys::terminal_width(1).unwrap_or(80),
+        terminal_height().unwrap_or(24),
+    );
     let hello = format!(
         "ATTACH {cols} {rows} {} {}\n",
         token.unwrap_or("-"),
@@ -1617,7 +1661,7 @@ fn attach_opts(name: &str, token: Option<&str>, guest: bool) -> i32 {
             break 1;
         }
         // Resize: klient melduje nowy rozmiar daemonowi.
-        let size = (
+        let size = clamp_mux_size(
             crate::sys::terminal_width(1).unwrap_or(last_size.0),
             terminal_height().unwrap_or(last_size.1),
         );
@@ -1669,13 +1713,7 @@ fn terminal_height() -> Option<usize> {
 
 /// Pyta daemona o listę okien sesji (protokół: WINDOWS -> linie).
 fn query_windows(name: &str) -> Result<String, String> {
-    let mut stream = UnixStream::connect(socket_path(name)).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    stream.write_all(b"WINDOWS\n").map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    stream
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
+    let text = query_daemon(name, "WINDOWS")?;
     if text.is_empty() {
         return Err("daemon nie zwrócił okien".to_string());
     }
@@ -1683,16 +1721,37 @@ fn query_windows(name: &str) -> Result<String, String> {
 }
 
 fn query_daemon(name: &str, command: &str) -> Result<String, String> {
+    if !valid_session_name(name) {
+        return Err("zła nazwa sesji".to_string());
+    }
+    if command.contains(['\n', '\r', '\0']) {
+        return Err("nieprawidłowa komenda protokołu mux".to_string());
+    }
     let mut stream = UnixStream::connect(socket_path(name)).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     stream
         .write_all(format!("{command}\n").as_bytes())
         .map_err(|e| e.to_string())?;
-    let mut text = String::new();
-    stream
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    Ok(text)
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("daemon nie odpowiada (timeout)".to_string());
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if bytes.len().saturating_add(n) > 64 * 1024 {
+                    return Err("odpowiedź daemona przekracza limit".to_string());
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
 /// CLI `zlom mux ...` i builtin `mux ...`.
@@ -1705,6 +1764,29 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 1;
     }
     let usage = "użycie: mux new <nazwa> [katalog] [-d] [--restore] | mux attach <nazwa> [--guest] [--token T] | mux list | mux windows <nazwa> | mux clients <nazwa> | mux share <nazwa> [--rw] | mux unshare <nazwa> | mux save-layout <nazwa> | mux layout <nazwa> | mux clipboard | mux new-window <nazwa> [katalog] | mux detach | mux kill <nazwa>\n  w sesji: Ctrl-B % pionowy, Ctrl-B \" poziomy, Ctrl-B o następny panel, Ctrl-B x zamknij panel, Ctrl-B d detach\n  okna: Ctrl-B c nowe, n/p następne/poprzednie, 0-9 wybór, , nazwa, & zamknij okno, l poprzednie, </> przesuń okno\n  scrollback: Ctrl-B [ tryb kopiowania (k/j/h/l, v zaznacz, y kopiuj OSC52, PgUp/PgDn, g/G, q wyjście), Ctrl-B ] wklej, mysz: klik fokus, kółko scroll, przeciąganie zaznacza";
+    if matches!(
+        args.first().map(|s| s.as_str()),
+        Some(
+            "attach"
+                | "a"
+                | "windows"
+                | "w"
+                | "share"
+                | "unshare"
+                | "clients"
+                | "save-layout"
+                | "layout"
+                | "new-window"
+                | "kill"
+        )
+    ) {
+        if let Some(name) = args.get(1) {
+            if !valid_session_name(name) {
+                eprintln!("zlom mux: zła nazwa sesji: {name}");
+                return 2;
+            }
+        }
+    }
     match args.first().map(|s| s.as_str()) {
         Some("new") => {
             let Some(name) = args.get(1) else {
@@ -1789,20 +1871,23 @@ pub fn run_cli(args: &[String]) -> i32 {
         Some("share") => match args.get(1) {
             Some(name) if ping(name) => {
                 let rw = args.iter().any(|a| a == "--rw");
-                let token = generate_token();
+                let token = match generate_token() {
+                    Ok(token) => token,
+                    Err(e) => {
+                        eprintln!("zlom mux: token: {e}");
+                        return 1;
+                    }
+                };
                 let path = token_path(name);
-                match std::fs::write(
+                match crate::secure_io::write_private_atomic(
                     &path,
-                    format!("{token} {}\n", if rw { "rw" } else { "guest" }),
+                    format!("{token} {}\n", if rw { "rw" } else { "guest" }).as_bytes(),
+                    0o600,
                 ) {
                     Ok(()) => {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(
-                                &path,
-                                std::fs::Permissions::from_mode(0o600),
-                            );
                             // Inny użytkownik musi dojść do socketa:
                             // katalog 0711, socket 0666, token chroni dostęp.
                             let _ = std::fs::set_permissions(
@@ -1896,28 +1981,34 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
         },
         Some("layout") => match args.get(1) {
-            Some(name) => match std::fs::read_to_string(layout_path(name)) {
-                Ok(text) => {
-                    print!("{text}");
-                    0
+            Some(name) => {
+                match crate::secure_io::read_capped_string(&layout_path(name), 256 * 1024) {
+                    Ok(text) => {
+                        print!("{}", crate::secure_io::sanitize_display(&text));
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("zlom mux: układ {name}: {e}");
+                        1
+                    }
                 }
-                Err(e) => {
-                    eprintln!("zlom mux: układ {name}: {e}");
-                    1
-                }
-            },
+            }
             None => {
                 eprintln!("{usage}");
                 2
             }
         },
         Some("clipboard") => {
-            print!("{}", read_clipboard());
+            print!("{}", crate::secure_io::sanitize_display(&read_clipboard()));
             0
         }
         Some("new-window") => match args.get(1) {
             Some(name) => {
                 let cwd = args.get(2).cloned().unwrap_or_default();
+                if cwd.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                    eprintln!("zlom mux: katalog ze znakami sterującymi/białymi nie jest obsługiwany w protokole");
+                    return 2;
+                }
                 match query_daemon(name, &format!("NEW_WINDOW {cwd}")) {
                     Ok(text) => {
                         print!("{text}");
@@ -2105,6 +2196,10 @@ impl Session {
     }
 
     fn spawn(&mut self, cwd: &Path) -> Option<usize> {
+        if self.panes.len() >= MAX_MUX_PANES {
+            eprintln!("mux daemon: limit paneli ({MAX_MUX_PANES})");
+            return None;
+        }
         let id = self.next_id;
         match spawn_pane(cwd, self.cols, self.rows.saturating_sub(1), &self.name) {
             Ok(pane) => {
@@ -2150,6 +2245,10 @@ impl Session {
 
     /// Nowe okno z jednym panelem (Ctrl-B c).
     fn new_window(&mut self, cwd: Option<PathBuf>) {
+        if self.windows.len() >= MAX_MUX_WINDOWS {
+            eprintln!("mux daemon: limit okien ({MAX_MUX_WINDOWS})");
+            return;
+        }
         let cwd = cwd.unwrap_or_else(|| self.active_cwd());
         let Some(id) = self.spawn(&cwd) else { return };
         self.last_window = self.active_window;
@@ -2958,15 +3057,8 @@ impl Session {
         let text = self.layout_text();
         self.saved_layout = text.clone();
         let path = layout_path(&self.name);
-        match std::fs::write(&path, &text) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
-                format!("mux: układ zapisany: {}\n", path.display())
-            }
+        match crate::secure_io::write_private_atomic(&path, text.as_bytes(), 0o600) {
+            Ok(()) => format!("mux: układ zapisany: {}\n", path.display()),
             Err(e) => format!("mux: zapis układu: {e}\n"),
         }
     }
@@ -2980,19 +3072,32 @@ impl Session {
             active: usize,
             cwds: Vec<PathBuf>,
         }
+        if text.len() > 256 * 1024 {
+            return false;
+        }
         let mut specs: Vec<WinSpec> = Vec::new();
         let mut active_window = 0usize;
-        for line in text.lines() {
+        let mut pane_total = 0usize;
+        for line in text.lines().take(10_000) {
             let line = line.trim();
             if line.starts_with("window {") {
+                if specs.len() >= MAX_MUX_WINDOWS {
+                    return false;
+                }
                 specs.push(WinSpec::default());
             } else if let Some(rest) = line.strip_prefix("active_window =") {
                 active_window = rest.trim().parse().unwrap_or(0);
             } else if let Some(spec) = specs.last_mut() {
                 if let Some(rest) = line.strip_prefix("name =") {
-                    spec.name = rest.trim().trim_matches('"').to_string();
+                    spec.name = rest
+                        .trim()
+                        .trim_matches('"')
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(64)
+                        .collect();
                 } else if let Some(rest) = line.strip_prefix("layout =") {
-                    spec.layout = rest.trim().trim_matches('"').to_string();
+                    spec.layout = rest.trim().trim_matches('"').chars().take(8192).collect();
                 } else if let Some(rest) = line.strip_prefix("active =") {
                     spec.active = rest.trim().parse().unwrap_or(0);
                 } else if line.starts_with("pane {") {
@@ -3003,6 +3108,10 @@ impl Session {
                             .trim()
                             .trim_matches('"')
                             .to_string();
+                        pane_total += 1;
+                        if pane_total > MAX_MUX_PANES || cwd.len() > 4096 {
+                            return false;
+                        }
                         spec.cwds.push(PathBuf::from(cwd));
                     }
                 }
@@ -3256,7 +3365,21 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
         return 1;
     }
     let path = socket_path(name);
-    let _ = std::fs::remove_file(&path);
+    if ping(name) {
+        eprintln!("mux daemon: sesja {name} już działa");
+        return 1;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        let is_socket = !meta.is_file() && !meta.is_dir() && !meta.file_type().is_symlink();
+        if !is_socket {
+            eprintln!(
+                "mux daemon: {} istnieje i nie jest socketem",
+                path.display()
+            );
+            return 1;
+        }
+        let _ = std::fs::remove_file(&path);
+    }
     let listener = match UnixListener::bind(&path) {
         Ok(listener) => listener,
         Err(e) => {
@@ -3268,7 +3391,7 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
     {
         use std::os::unix::fs::PermissionsExt;
         // Udostępniona sesja (plik tokenu) = socket 0666, inaczej 0600.
-        let mode = if token_path(name).exists() {
+        let mode = if read_token_file(name).is_some() {
             0o666
         } else {
             0o600
@@ -3302,7 +3425,7 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
     // Trwała sesja: daemon żyje po zamknięciu aplikacji klienta
     // (setsid przy starcie); układ odtwarzany na życzenie.
     let restored = restore
-        && std::fs::read_to_string(layout_path(name))
+        && crate::secure_io::read_capped_string(&layout_path(name), 256 * 1024)
             .map(|text| session.restore_layout(&text))
             .unwrap_or(false);
     if !restored {
@@ -3350,10 +3473,15 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
             if let Ok((mut stream, _)) = listener.accept() {
                 let uid = peer_uid(&stream).unwrap_or(u32::MAX);
                 let owner_uid = crate::sys::getuid();
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let handshake_deadline = Instant::now() + Duration::from_secs(2);
                 let mut line = Vec::new();
                 let mut byte = [0u8; 1];
                 while line.len() < 256 {
+                    let remaining = handshake_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(remaining));
                     match stream.read(&mut byte) {
                         Ok(1) if byte[0] == b'\n' => break,
                         Ok(1) => line.push(byte[0]),
@@ -3367,7 +3495,14 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
                         let _ = stream.write_all(b"PONG\n");
                     }
                     Some("WINDOWS") => {
-                        let _ = stream.write_all(session.windows_text().as_bytes());
+                        if owner_only(uid, owner_uid) {
+                            let _ = stream.write_all(session.windows_text().as_bytes());
+                        } else {
+                            let _ = stream.write_all(b"ERR tylko wlasciciel\n");
+                        }
+                    }
+                    Some("CLIENTS") if !owner_only(uid, owner_uid) => {
+                        let _ = stream.write_all(b"ERR tylko wlasciciel\n");
                     }
                     Some("CLIENTS") => {
                         let mut out = String::new();
@@ -3387,12 +3522,20 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
                         let _ = stream.write_all(out.as_bytes());
                     }
                     Some("SAVE_LAYOUT") => {
-                        let _ = stream.write_all(session.save_layout().as_bytes());
+                        if owner_only(uid, owner_uid) {
+                            let _ = stream.write_all(session.save_layout().as_bytes());
+                        } else {
+                            let _ = stream.write_all(b"ERR tylko wlasciciel\n");
+                        }
                     }
                     Some("NEW_WINDOW") => {
-                        let cwd = parts.get(1).map(PathBuf::from).filter(|p| p.is_dir());
-                        session.new_window(cwd);
-                        let _ = stream.write_all(b"mux: nowe okno\n");
+                        if owner_only(uid, owner_uid) {
+                            let cwd = parts.get(1).map(PathBuf::from).filter(|p| p.is_dir());
+                            session.new_window(cwd);
+                            let _ = stream.write_all(b"mux: nowe okno\n");
+                        } else {
+                            let _ = stream.write_all(b"ERR tylko wlasciciel\n");
+                        }
                     }
                     Some("KILL") => {
                         // Tylko właściciel może zabić sesję.
@@ -3403,8 +3546,10 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
                         let _ = stream.write_all(b"ERR tylko wlasciciel\n");
                     }
                     Some("ATTACH") => {
-                        let cols = parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(80);
-                        let rows = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(24);
+                        let (cols, rows) = clamp_mux_size(
+                            parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(80),
+                            parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(24),
+                        );
                         let token = parts.get(3).copied().unwrap_or("-");
                         let want_guest = parts.get(4) == Some(&"guest");
                         // Autoryzacja: właściciel po UID, inny użytkownik
@@ -3423,6 +3568,10 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
                             None
                         };
                         match guest {
+                            Some(guest) if clients.len() >= MAX_MUX_CLIENTS => {
+                                let _ = stream.write_all(b"ERR limit klientow\n");
+                                let _ = guest;
+                            }
                             Some(guest) => {
                                 let _ = stream.set_read_timeout(None);
                                 let _ = stream.set_nonblocking(true);
@@ -3478,14 +3627,18 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
                         let text = String::from_utf8_lossy(&data[i + 1..i + end]).to_string();
                         let parts: Vec<&str> = text.split_whitespace().collect();
                         if parts.first() == Some(&"RESIZE") {
-                            clients[index].cols = parts
-                                .get(1)
-                                .and_then(|v| v.parse().ok())
-                                .unwrap_or(clients[index].cols);
-                            clients[index].rows = parts
-                                .get(2)
-                                .and_then(|v| v.parse().ok())
-                                .unwrap_or(clients[index].rows);
+                            let (cols, rows) = clamp_mux_size(
+                                parts
+                                    .get(1)
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(clients[index].cols),
+                                parts
+                                    .get(2)
+                                    .and_then(|v| v.parse().ok())
+                                    .unwrap_or(clients[index].rows),
+                            );
+                            clients[index].cols = cols;
+                            clients[index].rows = rows;
                             apply_client_size(&mut session, &clients);
                         }
                         i += end + 1;
@@ -3563,6 +3716,9 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
                 i += 1;
             }
             clients[index].buf.drain(..i);
+            if clients[index].buf.len() > 64 * 1024 {
+                detach = true;
+            }
             if detach {
                 drop_clients.push(index);
             }
@@ -3630,8 +3786,12 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
 fn apply_client_size(session: &mut Session, clients: &[ClientConn]) {
     let owners: Vec<&ClientConn> = clients.iter().filter(|c| !c.guest).collect();
     if let Some(first) = owners.first() {
-        session.cols = owners.iter().map(|c| c.cols).min().unwrap_or(first.cols);
-        session.rows = owners.iter().map(|c| c.rows).min().unwrap_or(first.rows);
+        let (cols, rows) = clamp_mux_size(
+            owners.iter().map(|c| c.cols).min().unwrap_or(first.cols),
+            owners.iter().map(|c| c.rows).min().unwrap_or(first.rows),
+        );
+        session.cols = cols;
+        session.rows = rows;
         session.resize_panes();
     }
 }
@@ -4159,5 +4319,19 @@ mod tests {
         assert!(!valid_session_name("a/b"));
         assert!(!valid_session_name(""));
         assert!(!valid_session_name(".hidden"));
+    }
+    #[test]
+    fn mux_security_limits() {
+        assert_eq!(clamp_mux_size(usize::MAX, usize::MAX), (1000, 500));
+        assert!(!valid_session_name("../../tmp/x"));
+        assert!(!valid_session_name("a..b"));
+        assert!(valid_token("0123456789abcdef0123456789abcdef"));
+        assert!(!valid_token("abc\nKILL"));
+        assert!(owner_only(1000, 1000));
+        assert!(!owner_only(1001, 1000));
+        let deep = format!("{}L0{}", "V50(".repeat(200), ",L0)".repeat(200));
+        assert_eq!(Layout::decode(&deep, &[0]), None);
+        let grid = Grid::new(usize::MAX, usize::MAX);
+        assert_eq!((grid.cols, grid.rows), (1000, 500));
     }
 }

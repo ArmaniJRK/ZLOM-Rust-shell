@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -125,6 +126,9 @@ impl Json {
     }
 }
 fn parse_json(text: &str) -> Result<Json, String> {
+    if text.len() > 32 * 1024 * 1024 {
+        return Err("json: index exceeds the 32 MiB limit".into());
+    }
     let b: Vec<char> = text.chars().collect();
     let mut i = 0usize;
     fn ws(b: &[char], i: &mut usize) {
@@ -133,6 +137,12 @@ fn parse_json(text: &str) -> Result<Json, String> {
         }
     }
     fn value(b: &[char], i: &mut usize) -> Result<Json, String> {
+        value_depth(b, i, 0)
+    }
+    fn value_depth(b: &[char], i: &mut usize, depth: usize) -> Result<Json, String> {
+        if depth > 64 {
+            return Err("json: nesting exceeds 64 levels".into());
+        }
         ws(b, i);
         match b.get(*i) {
             Some('{') => {
@@ -144,13 +154,13 @@ fn parse_json(text: &str) -> Result<Json, String> {
                         *i += 1;
                         break;
                     }
-                    let k = value(b, i)?;
+                    let k = value_depth(b, i, depth + 1)?;
                     ws(b, i);
                     if b.get(*i) != Some(&':') {
                         return Err("json: expected :".into());
                     }
                     *i += 1;
-                    let v = value(b, i)?;
+                    let v = value_depth(b, i, depth + 1)?;
                     m.push((k.as_str().to_string(), v));
                     ws(b, i);
                     if b.get(*i) == Some(&',') {
@@ -168,7 +178,7 @@ fn parse_json(text: &str) -> Result<Json, String> {
                         *i += 1;
                         break;
                     }
-                    a.push(value(b, i)?);
+                    a.push(value_depth(b, i, depth + 1)?);
                     ws(b, i);
                     if b.get(*i) == Some(&',') {
                         *i += 1;
@@ -303,6 +313,75 @@ pub fn latest<'a>(
         .max_by(|a, b| version_key(&a.version).cmp(&version_key(&b.version)))
 }
 
+// --- walidacja pól z indeksu/CLI ---
+// Nazwa/wersja/plik z indeksu SWAPSRV trafiają do ścieżek zapisu,
+// URL-a i nagłówków HTTP: bez walidacji `../../x` w file/name pisało
+// poza ~/.rdza/modules, a CRLF w kind/platform wstrzykiwało nagłówki.
+pub fn valid_module_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !s.contains("..")
+        && !s.ends_with('.')
+}
+pub fn valid_module_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+        && !s.contains("..")
+}
+fn valid_module_file(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 255
+        && s != "."
+        && s != ".."
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+        && !s.contains("..")
+}
+fn valid_header_value(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'+' | b'/')
+        })
+}
+fn validate_entry(entry: &ModuleEntry) -> Result<(), String> {
+    if !valid_module_name(&entry.name) {
+        return Err(format!("invalid module name in index: {:?}", entry.name));
+    }
+    if !valid_module_version(&entry.version) {
+        return Err(format!(
+            "invalid module version in index: {:?}",
+            entry.version
+        ));
+    }
+    if !entry.file.is_empty() && !valid_module_file(&entry.file) {
+        return Err(format!("invalid module file in index: {:?}", entry.file));
+    }
+    if !entry.kind.is_empty() && ArtifactKind::parse(&entry.kind).is_none() {
+        return Err(format!("invalid module kind in index: {:?}", entry.kind));
+    }
+    if !entry.platform.is_empty() && !valid_header_value(&entry.platform) {
+        return Err(format!(
+            "invalid module platform in index: {:?}",
+            entry.platform
+        ));
+    }
+    if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "module {} {} has no valid SHA-256 in index; refusing to install unverified artifact",
+            entry.name, entry.version
+        ));
+    }
+    Ok(())
+}
+
 // --- HMAC-SHA256 (zgodny z SWAPSRV) ---
 fn sha256_bytes(data: &[u8]) -> Vec<u8> {
     let hex = sha256_hex(data);
@@ -350,29 +429,52 @@ pub fn verify_signature(sig: &str, key: Option<&[u8]>, data: &[u8]) -> Result<bo
 
 /// Ed25519 przez openssl (gdy dostępny); klucz PEM PKCS8.
 pub fn sign_ed25519(key_pem: &Path, data: &[u8]) -> Result<String, String> {
-    let dir = std::env::temp_dir().join(format!("rdza-sign-{}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let msg = dir.join("msg.bin");
-    let sig = dir.join("sig.bin");
-    fs::write(&msg, data).map_err(|e| e.to_string())?;
-    let out = std::process::Command::new("openssl")
-        .args(["pkeyutl", "-sign", "-inkey"])
-        .arg(key_pem)
-        .arg("-rawin")
-        .arg("-in")
-        .arg(&msg)
-        .arg("-out")
-        .arg(&sig)
-        .output()
-        .map_err(|e| format!("openssl niedostępny ({e}); użyj HMAC albo zainstaluj openssl"))?;
+    // Unikalny prywatny katalog tymczasowy: przewidywalna nazwa
+    // rdza-sign-<pid> pozwalała podstawić symlink i przekierować
+    // zapis/odczyt podpisu. create_dir (nie _all) odrzuca istniejący.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("rdza-sign-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let result = (|| -> Result<Vec<u8>, String> {
+        let msg = dir.join("msg.bin");
+        let sig = dir.join("sig.bin");
+        fs::write(&msg, data).map_err(|e| e.to_string())?;
+        let out = std::process::Command::new("openssl")
+            .args(["pkeyutl", "-sign", "-inkey"])
+            .arg(key_pem)
+            .arg("-rawin")
+            .arg("-in")
+            .arg(&msg)
+            .arg("-out")
+            .arg(&sig)
+            .output()
+            .map_err(|e| format!("openssl niedostępny ({e}); użyj HMAC albo zainstaluj openssl"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "openssl sign: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        // Odczyt PRZED usunięciem katalogu: wcześniej remove_dir_all
+        // szedł przed fs::read i podpis zawsze wychodził pusty.
+        fs::read(&sig).map_err(|e| format!("openssl sign: cannot read signature: {e}"))
+    })();
     let _ = fs::remove_dir_all(&dir);
-    if !out.status.success() {
+    let bytes = result?;
+    if bytes.len() != 64 {
         return Err(format!(
-            "openssl sign: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "openssl sign: Ed25519 signature has {} bytes, expected 64",
+            bytes.len()
         ));
     }
-    let bytes = fs::read(&sig).unwrap_or_default();
     Ok(format!(
         "ed25519:{}",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
@@ -386,6 +488,8 @@ pub fn server_url() -> String {
 type HttpResult = Result<(u16, Vec<(String, String)>, Vec<u8>), String>;
 type DownloadResult = Result<(Vec<u8>, Vec<(String, String)>), String>;
 
+const MAX_SWAPSRV_RESPONSE: u64 = 512 * 1024 * 1024;
+
 fn http(
     method: &str,
     url: &str,
@@ -395,13 +499,43 @@ fn http(
 ) -> HttpResult {
     let rest = url.strip_prefix("http://").ok_or("SWAPSRV URL musi być http:// (Tor: wystaw lokalny port przez tor, HTTPS repozytoria obsługuje rdza repo)")?;
     let (hostport, _) = rest.split_once('/').unwrap_or((rest, ""));
-    let mut stream =
-        TcpStream::connect(hostport).map_err(|e| format!("połączenie {hostport}: {e}"))?;
+    // host:port bez userinfo i znaków sterujących: hostport trafia
+    // do nagłówka Host, a token do Authorization (CRLF = wstrzyknięcie).
+    if hostport.is_empty()
+        || hostport.len() > 255
+        || hostport.contains('@')
+        || !hostport.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'[' | b']' | b'_')
+        })
+    {
+        return Err(format!("invalid SWAPSRV host: {hostport:?}"));
+    }
+    if path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err("invalid SWAPSRV request path".into());
+    }
+    for (k, v) in headers {
+        if k.is_empty()
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || v.bytes().any(|b| b < b' ' || b == 0x7f)
+        {
+            return Err(format!("invalid HTTP header: {k:?}"));
+        }
+    }
+    let addr = hostport
+        .to_socket_addrs()
+        .map_err(|e| format!("połączenie {hostport}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("połączenie {hostport}: brak adresu"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("połączenie {hostport}: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
     if let Ok(t) = std::env::var("SWAPSRV_TOKEN") {
         if !t.is_empty() {
+            if t.bytes().any(|b| b <= b' ' || b == 0x7f) {
+                return Err("SWAPSRV_TOKEN contains whitespace/control characters".into());
+            }
             req += &format!("Authorization: Bearer {t}\r\n");
         }
     }
@@ -414,7 +548,15 @@ fn http(
         .and_then(|_| stream.write_all(body))
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    stream
+        .take(MAX_SWAPSRV_RESPONSE + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_SWAPSRV_RESPONSE {
+        return Err(format!(
+            "SWAPSRV response exceeds the {MAX_SWAPSRV_RESPONSE}-byte limit"
+        ));
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -450,6 +592,14 @@ pub fn download(
     kind: Option<&str>,
     platform: Option<&str>,
 ) -> DownloadResult {
+    if !valid_module_name(name) || !valid_module_version(version) {
+        return Err(format!("invalid module name/version: {name:?} {version:?}"));
+    }
+    if kind.is_some_and(|k| ArtifactKind::parse(k).is_none())
+        || platform.is_some_and(|p| !valid_header_value(p))
+    {
+        return Err("invalid module kind/platform".into());
+    }
     let mut path = format!("/module/{name}/{version}");
     let mut q = Vec::new();
     if let Some(k) = kind {
@@ -469,7 +619,10 @@ pub fn download(
         ));
     }
     if let Some((_, expected)) = hdrs.iter().find(|(k, _)| k == "x-sha256") {
-        if !expected.is_empty() && sha256_hex(&body) != *expected {
+        if expected.len() != 64
+            || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+            || sha256_hex(&body) != expected.to_ascii_lowercase()
+        {
             return Err("sha256 mismatch po pobraniu".into());
         }
     }
@@ -486,12 +639,23 @@ pub fn publish(
     signature: Option<&str>,
     force: bool,
 ) -> Result<String, String> {
+    if !valid_module_name(name) || !valid_module_version(version) {
+        return Err(format!("invalid module name/version: {name:?} {version:?}"));
+    }
+    if platform.is_some_and(|p| !valid_header_value(p))
+        || signature.is_some_and(|s| s.bytes().any(|b| b <= b' ' || b == 0x7f))
+    {
+        return Err("invalid module platform/signature".into());
+    }
     let data = fs::read(file).map_err(|e| e.to_string())?;
     let fname = file
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
+    if !valid_module_file(&fname) {
+        return Err(format!("invalid module file name: {fname:?}"));
+    }
     let kind = kind
         .and_then(ArtifactKind::parse)
         .unwrap_or_else(|| ArtifactKind::infer(&fname, &data));
@@ -529,8 +693,10 @@ pub fn modules_dir() -> PathBuf {
     std::env::var("RDZA_MODULES_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-            PathBuf::from(home).join(".rdza").join("modules")
+            crate::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".rdza")
+                .join("modules")
         })
 }
 pub fn installed() -> Vec<ModuleEntry> {
@@ -567,6 +733,11 @@ pub fn installed() -> Vec<ModuleEntry> {
     out
 }
 pub fn install_entry(url: &str, entry: &ModuleEntry) -> Result<PathBuf, String> {
+    // Checksum z indeksu jest obowiązkowy i weryfikowany przed
+    // zapisem: wcześniej instalacja ufała samemu serwerowi (opcja
+    // x-sha256 z tej samej odpowiedzi), a file/name/version z indeksu
+    // mogły wyjść poza katalog modułów.
+    validate_entry(entry)?;
     let (data, hdrs) = download(
         url,
         &entry.name,
@@ -582,12 +753,30 @@ pub fn install_entry(url: &str, entry: &ModuleEntry) -> Result<PathBuf, String> 
             Some(&entry.platform)
         },
     )?;
+    if sha256_hex(&data) != entry.sha256.to_ascii_lowercase() {
+        return Err(format!(
+            "sha256 mismatch for module {} {} (index {}, downloaded {})",
+            entry.name,
+            entry.version,
+            entry.sha256,
+            sha256_hex(&data)
+        ));
+    }
+    if entry.size != 0 && entry.size != data.len() as u64 {
+        return Err(format!(
+            "size mismatch for module {} {} (index {}, downloaded {})",
+            entry.name,
+            entry.version,
+            entry.size,
+            data.len()
+        ));
+    }
     let fname = hdrs
         .iter()
         .find(|(k, _)| k == "content-disposition")
         .and_then(|(_, v)| v.split("filename=").nth(1))
-        .map(|s| s.trim_matches('"').to_string())
-        .filter(|s| !s.contains('/') && !s.contains(".."))
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| valid_module_file(s))
         .unwrap_or_else(|| {
             if entry.file.is_empty() {
                 format!("{}.rdza", entry.name)
@@ -597,23 +786,42 @@ pub fn install_entry(url: &str, entry: &ModuleEntry) -> Result<PathBuf, String> 
         });
     let dir = modules_dir().join(&entry.name).join(&entry.version);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let target = dir.join(&fname);
-    if target
+    if dir
         .symlink_metadata()
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        return Err("symlink target refused".into());
+        return Err("symlink module directory refused".into());
     }
-    fs::write(&target, &data).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    if entry.kind == "binary" {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+    let target = dir.join(&fname);
+    // Zapis przez plik tymczasowy + rename: rename zastępuje symlink
+    // celu zamiast za nim podążać (TOCTOU po samym sprawdzeniu).
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = dir.join(format!(".{fname}.tmp-{}-{nonce}", std::process::id()));
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if entry.kind == "binary" { 0o755 } else { 0o644 });
+        }
+        let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(&data).map_err(|e| e.to_string())?;
     }
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })?;
     let meta = format!("module {{\n    name = \"{}\"\n    version = \"{}\"\n    kind = \"{}\"\n    platform = \"{}\"\n    sha256 = \"{}\"\n    signature = \"{}\"\n}}\n",
-        entry.name, entry.version, entry.kind, entry.platform, sha256_hex(&data), entry.signature);
-    let _ = fs::write(dir.join("module.rdza"), meta);
+        entry.name, entry.version, entry.kind, entry.platform, sha256_hex(&data),
+        entry.signature.replace(['"', '\\', '\n', '\r'], ""));
+    let meta_tmp = dir.join(format!(".module.rdza.tmp-{}-{nonce}", std::process::id()));
+    fs::write(&meta_tmp, meta).map_err(|e| e.to_string())?;
+    fs::rename(&meta_tmp, dir.join("module.rdza")).map_err(|e| e.to_string())?;
     Ok(target)
 }
 
@@ -765,5 +973,34 @@ mod tests {
         assert!(verify_signature(&sig, Some(b"sekret-klucz"), b"dane").unwrap());
         assert!(!verify_signature(&sig, Some(b"sekret-klucz"), b"inne").unwrap());
         assert!(!verify_signature(&sig, Some(b"zly"), b"dane").unwrap());
+    }
+
+    #[test]
+    fn json_depth_and_entry_validation() {
+        let deep = "[".repeat(200) + &"]".repeat(200);
+        assert!(parse_json(&deep).is_err());
+        let mut e = ModuleEntry {
+            name: "witaj".into(),
+            version: "0.1.0".into(),
+            file: "witaj.rlib".into(),
+            kind: "rlib".into(),
+            sha256: "a".repeat(64),
+            ..Default::default()
+        };
+        assert!(validate_entry(&e).is_ok());
+        e.file = "../../evil".into();
+        assert!(validate_entry(&e).is_err());
+        e.file = "witaj.rlib".into();
+        e.name = "../evil".into();
+        assert!(validate_entry(&e).is_err());
+        e.name = "witaj".into();
+        e.sha256 = String::new();
+        assert!(
+            validate_entry(&e).is_err(),
+            "brak checksum = odmowa instalacji"
+        );
+        e.sha256 = "a".repeat(64);
+        e.platform = "x\r\nInjected: 1".into();
+        assert!(validate_entry(&e).is_err());
     }
 }

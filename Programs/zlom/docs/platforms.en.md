@@ -19,8 +19,10 @@ nobody has run it on the target system yet.
 | macos-x86_64 | macos-amd64, darwin, osx | x86_64-apple-darwin | prepared (compile-only) |
 
 `zlom --platform` shows the detected platform, capabilities
-(job-control/signals/raw-terminal/mux/sandbox) and the home
-and zlom directories.
+(job-control/signals/raw-terminal/mux/tui/sandbox, including an
+explicit `sandbox-off=tak`), the home and zlom directories, and
+a concrete reason plus alternative for unavailable mux/TUI/
+sandbox. `doctor` shows the same capabilities line.
 
 ## Abstraction layer (`src/os.rs`)
 
@@ -48,14 +50,27 @@ getter, so Windows/macOS rules are unit-tested on Linux too.
   TIOCGPTN/TIOCSPTLCK) — clear error. Sandbox `full`
   unavailable (namespaces are Linux), `limits` via setrlimit.
   Not verified on hardware: termios/job-control behaviour.
-- **Windows (prepared)**: REPL, `-c`, scripts, builtins,
-  external commands via PATH+PATHEXT, background jobs (`&`,
-  `jobs`, `fg`, `wait` — child handles kept in a registry in
-  `sys.rs`, waiting via WinAPI), `kill` only TERM/KILL
-  (TerminateProcess) and `kill -l`. Unavailable with a clear
-  error: job control/`bg`/Ctrl-Z, POSIX signals beyond
-  TERM/KILL, mux, TUI, sandbox `limits` and `full` (explicit
-  `--sandbox=off` works), plugin host.fs (no O_NOFOLLOW).
+- **Windows (prepared, compile-checked for
+  `x86_64-pc-windows-gnu`, NOT tested on Windows hardware)**:
+  REPL, `-c`, scripts, builtins, external commands via
+  PATH+PATHEXT (absolute PATH entries only), background jobs
+  (`&`, `jobs`, `fg`, `wait` — child handles kept in a registry
+  in `sys.rs`, waiting via WinAPI), `kill` only TERM/KILL
+  (TerminateProcess) and `kill -l`, `watch` without `--exec`
+  (polling), `COMn` serial ports. Unavailable with a clear
+  error and **no silent downgrade**:
+  - **mux** — no ConPTY + named-pipes implementation; use
+    separate Windows Terminal windows or WSL/Termux. No weaker
+    substitute starts silently.
+  - **TUI** — no Console API/VT raw mode; the REPL works.
+  - **sandbox `limits`/`full`** (scripts and plugins) — no Job
+    Objects/AppContainer implementation; status 126. Explicit
+    `--sandbox=off` / `sandbox = "off"` works and means exactly
+    no sandbox.
+  - job control/`bg`/Ctrl-Z, POSIX signals beyond TERM/KILL,
+    plugin host.fs (no O_NOFOLLOW), `watch --exec` (no
+    `/bin/sh`), `sysmon` (no `/proc` — clear error instead of
+    misleading zeros).
   The editor degrades to line reading with a prompt (no raw
   mode). HOME is filled from USERPROFILE, config lives in
   `%APPDATA%\zlom`.

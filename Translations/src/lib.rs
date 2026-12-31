@@ -419,7 +419,23 @@ pub fn generate(program: &Program, to: Language) -> Result<String, Error> {
     if to == Language::Mould {
         return mould::emit_mould(program);
     }
-    emit::emit(program, to)
+    // Funkcje capability (read_file/exec_cmd/...) mają helpery
+    // tylko dla Rusta. Dla innych języków emitowaliśmy gołe
+    // wywołanie niezdefiniowanej/ambient funkcji: teraz jasny błąd.
+    let caps = mould::capability_calls_used(program);
+    if !caps.is_empty() && to != Language::Rust {
+        return Err(Error::msg(&format!(
+            "capability calls ({}) have no helper implementation for {}; translate to Rust or Mould",
+            caps.join(", "),
+            to.name()
+        )));
+    }
+    let out = emit::emit(program, to)?;
+    if to == Language::Rust {
+        Ok(mould::append_capability_helpers(program, out))
+    } else {
+        Ok(out)
+    }
 }
 
 /// Tłumaczy kod z jednego języka na drugi przez IR.

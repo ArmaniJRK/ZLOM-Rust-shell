@@ -144,7 +144,14 @@ pub fn branch_from_head(head: &str) -> Option<String> {
         if branch.is_empty() {
             None
         } else {
-            Some(branch.to_string())
+            // Nazwa gałęzi trafia do terminala: bez znaków sterujących,
+            // ograniczona długość (wrogi .git/HEAD).
+            Some(
+                crate::secure_io::sanitize_one_line(branch)
+                    .chars()
+                    .take(256)
+                    .collect(),
+            )
         }
     } else if head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit()) {
         // Odłączony HEAD: skrócony hash, jak `git status` w skrócie.
@@ -156,26 +163,38 @@ pub fn branch_from_head(head: &str) -> Option<String> {
 
 /// Gałąź gita dla katalogu `start` (idziemy w górę do korzenia).
 /// Brak repozytorium / nieczytelny HEAD = None, nigdy błąd.
+fn read_small_regular(path: &Path) -> Option<String> {
+    // Tylko zwykły plik i limit 4 KiB: FIFO/symlink do /dev/zero
+    // w .git nie zawiesi promptu.
+    if !std::fs::metadata(path)
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    crate::secure_io::read_capped_string(path, 4096).ok()
+}
+
 pub fn git_branch_in(start: &Path) -> Option<String> {
     let mut dir: Option<&Path> = Some(start);
     while let Some(current) = dir {
         let dot_git = current.join(".git");
         if dot_git.is_dir() {
-            if let Ok(head) = std::fs::read_to_string(dot_git.join("HEAD")) {
+            if let Some(head) = read_small_regular(&dot_git.join("HEAD")) {
                 return branch_from_head(&head);
             }
             return None;
         }
         if dot_git.is_file() {
             // Worktree/submoduł: plik z linią `gitdir: <ścieżka>`.
-            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let content = read_small_regular(&dot_git)?;
             let gitdir = content.trim().strip_prefix("gitdir:")?.trim();
             let gitdir_path = if Path::new(gitdir).is_absolute() {
                 PathBuf::from(gitdir)
             } else {
                 current.join(gitdir)
             };
-            let head = std::fs::read_to_string(gitdir_path.join("HEAD")).ok()?;
+            let head = read_small_regular(&gitdir_path.join("HEAD"))?;
             return branch_from_head(&head);
         }
         dir = current.parent();

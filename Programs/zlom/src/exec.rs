@@ -59,7 +59,11 @@ mod ffi {
         pub fn fork() -> c_int;
         pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         pub fn _exit(code: c_int) -> !;
-        pub fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
+        pub fn execve(
+            file: *const c_char,
+            argv: *const *const c_char,
+            envp: *const *const c_char,
+        ) -> c_int;
         #[cfg(target_os = "android")]
         pub fn __errno() -> *mut c_int;
         #[cfg(not(target_os = "android"))]
@@ -159,18 +163,31 @@ pub fn read_fd_byte(fd: i32) -> Option<u8> {
 /// Linia ze stdin czytana bajt po bajcie (REPL): bez znaku nowej linii.
 /// None tylko przy EOF bez żadnych danych.
 pub fn read_stdin_line() -> Option<String> {
+    const MAX_LINE: usize = 1024 * 1024;
     let mut bytes = Vec::new();
+    let mut overflow = false;
     loop {
         match read_fd_byte(0) {
             None => {
-                if bytes.is_empty() {
+                if bytes.is_empty() && !overflow {
                     return None;
                 }
                 break;
             }
             Some(b'\n') => break,
-            Some(byte) => bytes.push(byte),
+            Some(byte) => {
+                if bytes.len() < MAX_LINE {
+                    bytes.push(byte);
+                } else {
+                    // Drenujemy do końca linii, ale nie rośniemy w pamięci.
+                    overflow = true;
+                }
+            }
         }
+    }
+    if overflow {
+        eprintln!("zlom: linia wejścia przekracza limit {MAX_LINE} bajtów — odrzucam ją");
+        return Some(String::new());
     }
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
@@ -626,11 +643,10 @@ fn run_cmdsub_inner(shell: &mut Shell, script: &str) -> String {
                 Err(_) => target.to_string(),
             };
             // Limit: $(< /dev/zero) nie może zalać pamięci.
-            let capped = std::fs::File::open(&path).and_then(|file| {
-                let mut text = String::new();
-                file.take(16 * 1024 * 1024).read_to_string(&mut text)?;
-                Ok(text)
-            });
+            let capped = crate::secure_io::read_capped_string(
+                std::path::Path::new(&path),
+                crate::secure_io::MAX_SCRIPT_BYTES,
+            );
             return match capped {
                 Ok(mut content) => {
                     shell.last_cmdsub_status = Some(0);
@@ -665,6 +681,10 @@ fn run_cmdsub_inner(shell: &mut Shell, script: &str) -> String {
 /// rozwija się do ścieżki /dev/fd/N. Fd zamyka wykonawca po komendzie
 /// (jak bash — przypisanie x=<(cmd) nie trzyma fd na później).
 pub fn run_procsub(shell: &mut Shell, script: &str, output: bool) -> String {
+    if shell.procsub_fds.len() >= 64 {
+        eprintln!("zlom: za dużo aktywnych podstawień procesów (limit 64)");
+        return "/dev/null".to_string();
+    }
     flush_stdio();
     let (read_fd, write_fd) = match sys_pipe() {
         Some(pair) => pair,
@@ -736,7 +756,7 @@ where
         Some(pair) => pair,
         None => return (f(shell), Vec::new()),
     };
-    let reader = spawn_pipe_reader(read_fd);
+    let reader = spawn_pipe_reader(read_fd, crate::secure_io::MAX_CAPTURE_BYTES);
     let mut guard = FdGuard::new();
     guard.redirect(write_fd, 1);
     sys_close(write_fd);
@@ -747,14 +767,34 @@ where
     (status, bytes)
 }
 
-fn spawn_pipe_reader(read_fd: i32) -> std::thread::JoinHandle<Vec<u8>> {
+fn spawn_pipe_reader(read_fd: i32, cap: usize) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         #[cfg(unix)]
         {
             use std::os::unix::io::FromRawFd;
             let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
-            let _ = file.read_to_end(&mut bytes);
+            let mut buf = [0u8; 8192];
+            let mut truncated = false;
+            loop {
+                match file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = cap.saturating_sub(bytes.len());
+                        if room > 0 {
+                            bytes.extend_from_slice(&buf[..n.min(room)]);
+                        }
+                        if n > room {
+                            truncated = true;
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if truncated {
+                eprintln!("zlom: przechwycone wyjście przekracza limit {cap} bajtów — obcinam");
+            }
         }
         #[cfg(not(unix))]
         {
@@ -2328,7 +2368,7 @@ fn apply_io(
     let mut reader = None;
     if to_pipe {
         if let Some((read_fd, write_fd)) = sys_pipe() {
-            reader = Some(spawn_pipe_reader(read_fd));
+            reader = Some(spawn_pipe_reader(read_fd, 64 * 1024 * 1024));
             guard.redirect(write_fd, 1);
             if pipe_both {
                 guard.redirect(write_fd, 2);
@@ -3347,7 +3387,55 @@ fn spawn_external(
             };
         }
     }
-    let mut command = Command::new(name);
+    // Goła nazwa: rozwiązujemy sami tylko przez bezwzględne wpisy
+    // efektywnego PATH. Command::new(name) oddałby wyszukiwanie
+    // systemowi, a ten honoruje `.`/puste wpisy (cwd) — dokładnie
+    // to, co which/find_in_path celowo pomijają.
+    let effective_path = expanded
+        .assignments
+        .iter()
+        .rev()
+        .find(|a| a.name == "PATH" && a.index.is_none())
+        .and_then(|a| match &a.value {
+            ExpandedAssignValue::Scalar(value) => Some(value.as_str()),
+            _ => None,
+        })
+        .unwrap_or_else(|| shell.get_var("PATH").unwrap_or(""));
+    let resolved = if name.contains('/') {
+        Some(std::path::PathBuf::from(name))
+    } else {
+        crate::secure_io::resolve_program(name, effective_path)
+    };
+    let program = match resolved {
+        Some(program) => program,
+        None => {
+            drop(guard);
+            if let Some(fd) = next_read_fd {
+                sys_close(fd);
+            }
+            eprintln!(
+                "{}",
+                crate::i18n::tr_shell(shell, "command_not_found", &[name])
+            );
+            let mut known: Vec<&str> = crate::builtins::BUILTINS.iter().map(|(n, _)| *n).collect();
+            known.extend([
+                "git", "cargo", "rdza", "cola", "swapsrv", "zlom", "ls", "cp", "mv", "rm", "cat",
+                "grep",
+            ]);
+            if let Some(fix) = crate::suggest::did_you_mean(name, &known) {
+                eprintln!("zlom: czy chodziło o `{fix}`?");
+            }
+            if let Some(hint) = crate::translate_cmd::not_found_hint(shell, name) {
+                eprintln!("{hint}");
+            }
+            return ElementOutcome {
+                status: Some(127),
+                child_pid: None,
+                next_input: empty_next,
+            };
+        }
+    };
+    let mut command = Command::new(&program);
     command.args(args);
     command.env_clear();
     for (key, value) in shell.child_env() {
@@ -3505,7 +3593,20 @@ fn run_exec(shell: &mut Shell, expanded: &ExpandedSimple, args: &[String]) -> i3
     #[cfg(unix)]
     {
         use std::ffi::CString;
-        // Argument z bajtem NUL: jasny błąd zamiast execvp("").
+        let resolved = if args[0].contains('/') {
+            Some(std::path::PathBuf::from(&args[0]))
+        } else {
+            crate::secure_io::resolve_program(&args[0], shell.get_var("PATH").unwrap_or(""))
+        };
+        let program = match resolved {
+            Some(program) => program,
+            None => {
+                drop(guard);
+                eprintln!("zlom: exec: {}: nie znaleziono komendy", args[0]);
+                return 127;
+            }
+        };
+        // Argument z bajtem NUL: jasny błąd zamiast execve("").
         let mut c_args: Vec<CString> = Vec::new();
         for arg in args {
             match CString::new(arg.as_str()) {
@@ -3517,12 +3618,28 @@ fn run_exec(shell: &mut Shell, expanded: &ExpandedSimple, args: &[String]) -> i3
                 }
             }
         }
+        let c_program = match CString::new(program.to_string_lossy().as_bytes()) {
+            Ok(value) => value,
+            Err(_) => {
+                drop(guard);
+                eprintln!("zlom: exec: ścieżka zawiera bajt NUL");
+                return 126;
+            }
+        };
+        let mut c_env: Vec<CString> = Vec::new();
+        for (key, value) in shell.child_env() {
+            if let Ok(entry) = CString::new(format!("{key}={value}")) {
+                c_env.push(entry);
+            }
+        }
         let mut argv: Vec<*const std::os::raw::c_char> =
             c_args.iter().map(|a| a.as_ptr()).collect();
         argv.push(std::ptr::null());
+        let mut envp: Vec<*const std::os::raw::c_char> = c_env.iter().map(|a| a.as_ptr()).collect();
+        envp.push(std::ptr::null());
         flush_stdio();
         unsafe {
-            ffi::execvp(argv[0], argv.as_ptr());
+            ffi::execve(c_program.as_ptr(), argv.as_ptr(), envp.as_ptr());
         }
         let errno = ffi::errno();
         drop(guard);

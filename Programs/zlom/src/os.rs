@@ -255,6 +255,8 @@ pub struct Capabilities {
     pub raw_terminal: bool,
     /// Multiplekser mux (PTY + socket unix + daemon).
     pub mux: bool,
+    /// Pełnoekranowe TUI (raw terminal + ANSI).
+    pub tui: bool,
     /// Sandbox `limits` (setrlimit + timeout do grupy procesów).
     pub sandbox_limits: bool,
     /// Sandbox `full` (namespaces/chroot/seccomp, tylko Linux).
@@ -275,6 +277,7 @@ pub fn capabilities() -> Capabilities {
         // macOS ma PTY, ale inne ioctle (przygotowane, nie włączone),
         // Windows wymaga ConPTY — oba zgłaszają jasny błąd.
         mux: cfg!(any(target_os = "linux", target_os = "android")),
+        tui: cfg!(unix),
         sandbox_limits: cfg!(unix),
         sandbox_full: cfg!(all(
             target_os = "linux",
@@ -290,31 +293,43 @@ pub fn capabilities_summary() -> String {
     let caps = capabilities();
     let yn = |value: bool| if value { "tak" } else { "nie" };
     format!(
-        "job-control={} sygnały={} raw-terminal={} mux={} \
-         sandbox-limits={} sandbox-full={}",
+        "job-control={} sygnały={} raw-terminal={} mux={} tui={} \
+         sandbox-limits={} sandbox-full={} sandbox-off=tak",
         yn(caps.job_control),
         yn(caps.posix_signals),
         yn(caps.raw_terminal),
         yn(caps.mux),
+        yn(caps.tui),
         yn(caps.sandbox_limits),
         yn(caps.sandbox_full),
     )
 }
 
 /// Jasny komunikat o niedostępnej funkcji (degradacja bez udawania).
+/// Na Windowsie nazywamy brakujący mechanizm i bezpieczną alternatywę,
+/// zamiast sugerować, że funkcja działa słabiej.
 pub fn unsupported_message(feature: &str) -> String {
+    let detail = if cfg!(windows) {
+        if feature.starts_with("mux") {
+            " (Windows: brak implementacji ConPTY + named pipes;              użyj osobnych okien Windows Terminal albo WSL/Termux;              nie uruchamiam słabszego zamiennika)"
+        } else if feature.starts_with("tui") {
+            " (Windows: brak implementacji raw mode Console/VT;              użyj REPL albo WSL/Termux; nie udaję TUI na zwykłej linii)"
+        } else if feature.contains("sandbox") {
+            " (Windows: brak implementacji Job Objects/AppContainer;              limits/full nie są obniżane do off — jawne --sandbox=off              uruchamia bez piaskownicy)"
+        } else {
+            " (Windows przygotowany: kompilacja sprawdzana, funkcja jeszcze nie)"
+        }
+    } else if cfg!(target_os = "macos") {
+        " (macOS przygotowany: kompilacja sprawdzana, funkcja jeszcze nie)"
+    } else {
+        ""
+    };
     format!(
         "zlom: {feature}: niedostępne na tej platformie ({}-{}); \
          działa na Linux/Termux{}",
         std::env::consts::OS,
         std::env::consts::ARCH,
-        if cfg!(target_os = "macos") {
-            " (macOS przygotowany: kompilacja sprawdzana, funkcja jeszcze nie)"
-        } else if cfg!(windows) {
-            " (Windows przygotowany: kompilacja sprawdzana, funkcja jeszcze nie)"
-        } else {
-            ""
-        }
+        detail
     )
 }
 
@@ -457,7 +472,8 @@ mod tests {
             assert!(caps.sandbox_limits && caps.file_modes);
         }
         if cfg!(windows) {
-            assert!(!caps.job_control && !caps.mux && !caps.sandbox_limits);
+            assert!(!caps.job_control && !caps.mux && !caps.tui && !caps.sandbox_limits);
+            assert!(!caps.sandbox_full);
         }
         assert!(unsupported_message("mux").contains("mux"));
     }

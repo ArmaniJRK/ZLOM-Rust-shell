@@ -17,3 +17,16 @@ target/chimera/
 *.orig
 *.swp
 .DS_Store
+
+# Secrets / keys — nigdy do repo (hardening 2026-12-31)
+*.key
+*.pem
+*.p12
+.env
+.env.*
+!.env.example
+keys/
+.rdza/keys/
+.swapsrv/
+.zlom/
+cola.lock.rdza.local

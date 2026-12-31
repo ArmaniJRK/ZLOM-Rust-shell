@@ -102,9 +102,14 @@ przykłady w `examples/plugins/`.
 
 Platformy: testowane Linux x86_64 i Termux aarch64 (Moto G54);
 deklarowane android-arm/arm64, termux-arm, linux-i386;
-przygotowane (compile-only, `cargo check`) Windows x86_64
-i macOS aarch64/x86_64 — funkcje POSIX (job control, mux,
-sandbox limits/full) degradują się tam do jasnego błędu.
+przygotowane (compile-only, `cargo check
+--target x86_64-pc-windows-gnu`; bez testu na sprzęcie Windows)
+Windows x86_64 i macOS aarch64/x86_64. Na Windows mux (brak
+ConPTY+named pipes), TUI (brak Console/VT raw mode) i sandbox
+`limits`/`full` (brak Job Objects/AppContainer) kończą się
+jasnym błędem 126 — nigdy cichym obniżeniem; jawne
+`--sandbox=off` działa. REPL/`-c`/skrypty/komendy PATH+PATHEXT
+są zamierzone jako działające.
 Warstwa abstrakcji: `src/os.rs`; macierz i szczegóły:
 [docs/platforms.md](docs/platforms.md). `zlom --platform`
 pokazuje platformę i możliwości.

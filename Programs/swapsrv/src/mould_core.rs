@@ -3,8 +3,126 @@
 //! capability deklarowane w źródle, uruchamianie `.mould` przez
 //! kompilację do Rusta i rustc. Rdzeń Rust aplikacji zostaje bez zmian.
 
-use std::path::Path;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Limit źródła .mould czytane z pliku (jak parser MOULD: 2 MiB);
+/// samo read_to_string wczytywało dowolnie duży plik/FIFO.
+const MAX_SOURCE: u64 = 2 * 1024 * 1024;
+
+fn read_source_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: nie jest zwykłym plikiem", path.display()));
+    }
+    if meta.len() > MAX_SOURCE {
+        return Err(format!("{}: źródło za duże (limit 2 MiB)", path.display()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut text = String::new();
+    file.take(MAX_SOURCE + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_SOURCE {
+        return Err(format!("{}: źródło za duże (limit 2 MiB)", path.display()));
+    }
+    Ok(text)
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Prywatny katalog tymczasowy 0700 o losowej nazwie tworzonej
+/// atomowo: przewidywalna nazwa + create_dir_all podążały za
+/// podstawionym symlinkiem i wykonywały cudzy binarny plik.
+fn private_temp_dir() -> Result<TempDir, String> {
+    for _ in 0..16 {
+        let mut buf = [0u8; 8];
+        let suffix =
+            match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)) {
+                Ok(()) => buf.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                Err(_) => format!(
+                    "{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ),
+            };
+        let dir = std::env::temp_dir().join(format!("mould-core-{suffix}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(TempDir(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("nie mogę utworzyć unikalnego katalogu tymczasowego".into())
+}
+
+/// Uruchamia proces z limitem czasu i wyjścia (1 MiB na strumień):
+/// program MOULD w nieskończonej pętli albo zalewający stdout nie
+/// zawiesi/zje pamięci hosta. Sekrety SWAPSRV nie przechodzą do
+/// dziecka (env_get/exec_cmd w programie ich nie zobaczą).
+fn run_capped(cmd: &mut Command, timeout: Duration) -> Result<(bool, String, String), String> {
+    cmd.env_remove("SWAPSRV_TOKEN")
+        .env_remove("SWAPSRV_SIGN_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.take(1024 * 1024 + 1).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.take(1024 * 1024 + 1).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("przekroczony limit czasu {} s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if stdout.len() > 1024 * 1024 || stderr.len() > 1024 * 1024 {
+        return Err("wyjście programu przekracza limit 1 MiB".into());
+    }
+    Ok((
+        status.success(),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MouldInfo {
@@ -25,7 +143,7 @@ pub fn check_source(source: &str) -> Result<MouldInfo, String> {
 }
 
 pub fn check_file(path: &Path) -> Result<MouldInfo, String> {
-    let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = read_source_file(path)?;
     check_source(&source)
 }
 
@@ -43,41 +161,42 @@ pub fn translate_to(source: &str, to: translations::Language) -> Result<String, 
 /// Zwraca stdout programu.
 pub fn run_source(source: &str) -> Result<String, String> {
     let rust = compile_rust(source)?;
-    let dir = std::env::temp_dir().join(format!(
-        "mould-core-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let result = (|| {
-        let rs = dir.join("program.rs");
-        let bin = dir.join("program");
-        std::fs::write(&rs, rust).map_err(|e| e.to_string())?;
-        let compiled = Command::new("rustc")
+    let dir = private_temp_dir()?;
+    let rs = dir.0.join("program.rs");
+    let bin = dir.0.join("program");
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write as _;
+        let mut file = opts.open(&rs).map_err(|e| e.to_string())?;
+        file.write_all(rust.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let (ok, _, stderr) = run_capped(
+        Command::new("rustc")
             .arg("-Awarnings")
             .arg("-o")
             .arg(&bin)
-            .arg(&rs)
-            .output()
-            .map_err(|e| format!("rustc: {e}"))?;
-        if !compiled.status.success() {
-            return Err(String::from_utf8_lossy(&compiled.stderr).into_owned());
-        }
-        let out = Command::new(&bin).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+            .arg(&rs),
+        Duration::from_secs(60),
+    )
+    .map_err(|e| format!("rustc: {e}"))?;
+    if !ok {
+        return Err(stderr);
+    }
+    let (ok, stdout, stderr) = run_capped(&mut Command::new(&bin), Duration::from_secs(10))?;
+    if !ok {
+        return Err(stderr);
+    }
+    Ok(stdout)
 }
 
 pub fn run_file(path: &Path) -> Result<String, String> {
-    let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = read_source_file(path)?;
     run_source(&source)
 }
 
@@ -111,8 +230,7 @@ pub fn mould_command(args: &[String]) -> Result<String, String> {
             ))
         }
         "emit" => {
-            let source =
-                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let source = read_source_file(path)?;
             compile_rust(&source)
         }
         "run" => run_file(path),

@@ -84,13 +84,21 @@ const WINDOW_SECS: u64 = 60;
 struct Bucket {
     /// (czas unix, bajty transferu, czy liczy się jako zapytanie)
     events: VecDeque<(u64, u64, bool)>,
+    /// Liczniki utrzymywane przyrostowo: zliczanie zdarzeń przy
+    /// każdym zapytaniu było O(n) i dawało O(n^2) przy dużym limicie.
+    requests: u64,
+    transfer: u64,
 }
 
 impl Bucket {
     fn prune(&mut self, now: u64) {
-        while let Some(&(ts, _, _)) = self.events.front() {
+        while let Some(&(ts, bytes, req)) = self.events.front() {
             if ts + WINDOW_SECS <= now {
                 self.events.pop_front();
+                self.transfer = self.transfer.saturating_sub(bytes);
+                if req {
+                    self.requests = self.requests.saturating_sub(1);
+                }
             } else {
                 break;
             }
@@ -119,16 +127,29 @@ impl RateLimiter {
     /// Rejestruje zapytanie; Err(retry_after_secs), gdy limit
     /// zapytań na minutę jest już wyczerpany (zapytanie odrzucone
     /// nie jest liczone, więc okno się nie wydłuża w nieskończoność).
+    /// Usuwa puste/przeterminowane wiadra, gdy mapa rośnie:
+    /// klucze per IP (nieudane autoryzacje z wielu adresów IPv6)
+    /// inaczej zostawały w pamięci na zawsze.
+    fn sweep(buckets: &mut HashMap<String, Bucket>, now: u64) {
+        if buckets.len() > 4096 {
+            buckets.retain(|_, bucket| {
+                bucket.prune(now);
+                !bucket.events.is_empty()
+            });
+        }
+    }
+
     pub fn check_request(&self, key: &str, limit: Option<u64>, now: u64) -> Result<(), u64> {
         let Some(limit) = limit else { return Ok(()) };
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        Self::sweep(&mut buckets, now);
         let bucket = buckets.entry(key.to_string()).or_default();
         bucket.prune(now);
-        let count = bucket.events.iter().filter(|(_, _, req)| *req).count() as u64;
-        if count >= limit {
+        if bucket.requests >= limit {
             return Err(bucket.retry_after(now));
         }
         bucket.events.push_back((now, 0, true));
+        bucket.requests += 1;
         Ok(())
     }
 
@@ -144,13 +165,14 @@ impl RateLimiter {
     ) -> Result<(), u64> {
         let Some(limit) = limit else { return Ok(()) };
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        Self::sweep(&mut buckets, now);
         let bucket = buckets.entry(key.to_string()).or_default();
         bucket.prune(now);
-        let used: u64 = bucket.events.iter().map(|(_, b, _)| *b).sum();
-        if used.saturating_add(bytes) > limit {
+        if bucket.transfer.saturating_add(bytes) > limit {
             return Err(bucket.retry_after(now));
         }
         bucket.events.push_back((now, bytes, false));
+        bucket.transfer = bucket.transfer.saturating_add(bytes);
         Ok(())
     }
 }
@@ -207,5 +229,17 @@ mod tests {
         assert_eq!(eff.transfer_bytes_per_minute, None);
         assert!(!eff.is_unlimited());
         assert!(Limits::default().is_unlimited());
+    }
+    #[test]
+    fn buckets_are_evicted_after_window() {
+        let rl = RateLimiter::new();
+        for i in 0..5000 {
+            assert!(rl.check_request(&format!("ip:{i}"), Some(10), 1000).is_ok());
+        }
+        // Po oknie sweep usuwa przeterminowane wiadra zamiast
+        // trzymać klucze per IP na zawsze.
+        assert!(rl.check_request("ip:new", Some(10), 2000).is_ok());
+        let buckets = rl.buckets.lock().unwrap();
+        assert!(buckets.len() <= 2, "{}", buckets.len());
     }
 }

@@ -118,6 +118,18 @@ Zgoda na skrypty maintainerów jest osobna od potwierdzenia
 instalacji (prompt albo `RDZA_ALLOW_SCRIPTS=1`); `RDZA_YES=1` jej nie
 zastępuje. Pełny audyt bezpieczeństwa: docs/audit.md.
 
+### Windows
+
+`cargo check --target x86_64-pc-windows-gnu --all-targets` przechodzi
+bez ostrzeżeń. Degradacja jest jawna, nigdy cicha: sandbox `full` jest
+niedostępny (jasny błąd, polecenie nie startuje), `limits` daje
+allowlistę środowiska i timeout z zabiciem procesu (bez rlimitów i
+grup procesów — to mechanizmy unixowe), tryby plików 0600/0755 nie są
+stosowane (ACL Windows), katalog domowy brany jest z `USERPROFILE`,
+a narzędzia Android (`cola apk`/`flash`) szukane są też jako
+`adb.exe`/`fastboot.exe` w `PATH`, `%USERPROFILE%\.rdza\bin`
+i `COLA_TOOLS_DIR`.
+
 ### TUI i profile
 
 Polecenie rdza tui (alias rdza ui) uruchamia interaktywny menedżer w stylu

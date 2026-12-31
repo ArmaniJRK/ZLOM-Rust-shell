@@ -177,3 +177,19 @@ A missing field means unlimited.
 - Publishing needs global `upload = true` AND the user's
   `upload = true` (the shared token keeps publish rights as before).
   The audit log records the user on publish/download/limit events.
+
+## Security and Windows
+
+- A module belongs to its first publisher (`owner`): another user
+  cannot `--force`-overwrite it or add artifacts; the shared token
+  acts as administrator.
+- `X-Signature` binds module, version and body
+  (`artifact_signature`); `require_signature = true` without
+  `signing_key` is a config error, as are unknown config keys.
+- PUT bodies are read only after authorization; HTTP headers are
+  parsed strictly (CRLF only, no duplicate singletons).
+- Windows (`x86_64-pc-windows-gnu`): builds; 0600/0700 modes and
+  `O_NOFOLLOW` are Unix-only — on Windows symlink protection is a
+  `symlink_metadata` check before writing (weaker, TOCTOU race
+  possible), and `--run` looks up `.exe` programs in absolute
+  PATH entries.

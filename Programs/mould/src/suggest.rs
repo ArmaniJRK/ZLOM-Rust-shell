@@ -132,6 +132,10 @@ pub const MANIFEST_KEYS: &[(&str, &str)] = &[
 
 /// Odległość Damerau–Levenshteina, jak w suggest ZLOM-a.
 pub fn edit_distance(a: &str, b: &str) -> usize {
+    // Macierz n x m: ogromny prefiks z API/CLI alokował gigabajty.
+    if a.chars().count() > 128 || b.chars().count() > 128 {
+        return usize::MAX / 2;
+    }
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let (n, m) = (a.len(), b.len());
@@ -339,7 +343,7 @@ fn rule_hints(source: &str) -> Vec<Suggestion> {
 /// Prefiks z kropką (p.x / tekst.up) dopełnia metody i pola kształtów.
 pub fn suggest(prefix: &str, source: Option<&str>) -> Vec<Suggestion> {
     let mut out: Vec<Suggestion> = Vec::new();
-    let source = source.unwrap_or("");
+    let source = source.filter(|s| s.len() <= 2 * 1024 * 1024).unwrap_or("");
     if let Some((_, member)) = prefix.rsplit_once('.') {
         for (name, detail) in METHODS {
             if name.starts_with(member) {
@@ -434,6 +438,7 @@ pub fn suggest_in_line(line: &str, source: Option<&str>) -> Vec<Suggestion> {
             out.push(hint);
         }
     }
+    out.truncate(50);
     out
 }
 
@@ -480,6 +485,13 @@ mod tests {
             .iter()
             .any(|s| s.text == "capabilities fs_read;" && s.kind == "hint"));
         assert!(out.iter().any(|s| s.text == "Punkt[x, y]"));
+    }
+
+    #[test]
+    fn huge_prefix_does_not_allocate_matrix() {
+        let huge = "a".repeat(100_000);
+        assert!(edit_distance(&huge, "print") > 1000);
+        assert_eq!(did_you_mean(&huge, &["print"]), None);
     }
 
     #[test]

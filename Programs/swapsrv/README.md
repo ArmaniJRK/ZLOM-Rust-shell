@@ -201,3 +201,19 @@ na localhost), pola w `user {}` je nadpisują. Brak pola = bez limitu.
 - Publikacja wymaga globalnego `upload = true` ORAZ `upload = true`
   użytkownika (wspólny token ma prawo publikacji jak dotąd).
   Audit log zapisuje użytkownika przy publish/download/limitach.
+
+## Bezpieczeństwo i Windows
+
+- Moduł należy do pierwszego publikującego (`owner`): inny
+  użytkownik nie nadpisze go `--force` ani nie dopisze artefaktu;
+  wspólny token działa jak administrator.
+- Podpis `X-Signature` wiąże moduł, wersję i treść
+  (`artifact_signature`); `require_signature = true` bez
+  `signing_key` jest błędem configu. Nieznane klucze configu też.
+- Treść PUT jest czytana dopiero po autoryzacji; nagłówki HTTP
+  są parsowane ściśle (CRLF, bez duplikatów singletonów).
+- Windows (`x86_64-pc-windows-gnu`): kompiluje się; prawa plików
+  0600/0700 i `O_NOFOLLOW` są uniksowe — na Windows ochrona przed
+  symlinkami opiera się na sprawdzeniu `symlink_metadata` przed
+  zapisem (słabsza, możliwy wyścig TOCTOU), a klient `--run`
+  szuka programów z `.exe` w absolutnych wpisach PATH.

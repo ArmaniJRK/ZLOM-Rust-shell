@@ -243,3 +243,21 @@ capability wykryte z wywołań trafiają do manifestu w źródle).
 `cpp2mould`, `ruby2mould`. Razem 56 programów język2język.
 Ograniczenia celu C (listy/słowniki/for-each) dotyczą też
 `mould2c`; `--run` dla celu MOULD woła `mouldc run`.
+
+## Bezpieczeństwo i Windows
+
+- Emit do MOULD waliduje IR tak jak pozostałe języki; komentarze
+  i znaki sterujące w stringach nie wstrzykują kodu (`\u{...}`).
+- Nazwy helperów/builtinów języków docelowych (np. Kotlin
+  `mutableListOf`, C `malloc`, Python `__import__`) są
+  zarezerwowane: zmienne użytkownika dostają sufiks `_`.
+- Wywołania capability MOULD (`read_file` itd.) dostają helpery
+  tylko w celu Rust; dla innych języków tłumaczenie kończy się
+  jasnym błędem zamiast gołym wywołaniem. Własna funkcja
+  `read_file` nie dopisuje uprawnienia `fs_read` do manifestu.
+- `--run` przekazuje argumenty też do celu MOULD i nie przekazuje
+  `SWAPSRV_TOKEN`/`SWAPSRV_SIGN_KEY` do uruchamianego kodu.
+- Windows (`x86_64-pc-windows-gnu`): kompiluje się; `--run`
+  szuka programów z `.exe` w absolutnych wpisach PATH, binarka
+  tymczasowa ma `.exe`, prawa 0700/0600 katalogu/pliku kodu są
+  uniksowe (na Windows chroni losowa nazwa i atomowe utworzenie).

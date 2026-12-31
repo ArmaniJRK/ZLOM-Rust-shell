@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -129,18 +130,23 @@ pub fn detect_type(data: &[u8]) -> &'static str {
 pub fn strings_sample(data: &[u8], min: usize, max: usize) -> (usize, Vec<String>) {
     let mut count = 0;
     let mut out = Vec::new();
-    let mut cur = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut cur_len = 0usize;
     for b in data.iter().chain(std::iter::once(&0u8)) {
         if (0x20..0x7f).contains(b) {
-            cur.push(*b);
+            cur_len += 1;
+            if cur.len() < 256 {
+                cur.push(*b);
+            }
         } else {
-            if cur.len() >= min {
+            if cur_len >= min {
                 count += 1;
                 if out.len() < max {
                     out.push(String::from_utf8_lossy(&cur).into_owned());
                 }
             }
             cur.clear();
+            cur_len = 0;
         }
     }
     (count, out)
@@ -191,7 +197,7 @@ pub fn archive_listing(data: &[u8]) -> Vec<String> {
             if &data[i..i + 4] == b"PK\x01\x02" {
                 let name_len = u16::from_le_bytes([data[i + 28], data[i + 29]]) as usize;
                 if let Some(name) = data.get(i + 46..i + 46 + name_len) {
-                    out.push(String::from_utf8_lossy(name).into_owned());
+                    out.push(String::from_utf8_lossy(&name[..name.len().min(512)]).into_owned());
                 }
                 i += 46 + name_len;
             } else {
@@ -249,19 +255,37 @@ pub struct Report {
     pub listing: Vec<String>,
 }
 
+pub const MAX_ANALYZE_BYTES: u64 = 512 * 1024 * 1024;
+
 pub fn analyze_file(path: &Path) -> Result<Report, String> {
-    if fs::metadata(path)
-        .map(|meta| meta.len() > 512 * 1024 * 1024)
-        .unwrap_or(false)
-    {
+    // Tylko pliki zwykłe: FIFO/urządzenie (/dev/zero ma rozmiar 0)
+    // zawieszałoby albo zalewało analizę bez końca. Odczyt z limitem
+    // chroni też przed plikiem rosnącym po sprawdzeniu metadanych.
+    let meta =
+        fs::metadata(path).map_err(|e| format!("autopsy: cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("autopsy: {} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_ANALYZE_BYTES {
         return Err(format!(
             "autopsy: {} exceeds the 512 MiB analysis limit",
             path.display()
         ));
     }
-    let data =
-        fs::read(path).map_err(|e| format!("autopsy: cannot read {}: {e}", path.display()))?;
-    let meta = fs::metadata(path).ok();
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("autopsy: cannot read {}: {e}", path.display()))?;
+    let mut data = Vec::new();
+    file.by_ref()
+        .take(MAX_ANALYZE_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("autopsy: cannot read {}: {e}", path.display()))?;
+    if data.len() as u64 > MAX_ANALYZE_BYTES {
+        return Err(format!(
+            "autopsy: {} exceeds the 512 MiB analysis limit",
+            path.display()
+        ));
+    }
+    let meta = Some(meta);
     let (strings, sample) = strings_sample(&data, 6, 10);
     let mut notes = header_notes(&data);
     let ent = entropy(&data);
@@ -282,8 +306,36 @@ pub fn analyze_file(path: &Path) -> Result<Report, String> {
     })
 }
 
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+pub fn esc(s: &str) -> String {
+    // Pełne escapowanie JSON: znaki sterujące w nazwach plików/
+    // wpisach archiwum dawały niepoprawny JSON (wstrzyknięcie pól).
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Tekst do terminala bez sekwencji ANSI/znaków sterujących
+/// z nazw plików i stringów analizowanego pliku.
+pub fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if (c as u32) < 0x20 || c as u32 == 0x7f {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 pub fn report_json(r: &Report) -> String {
@@ -294,7 +346,7 @@ pub fn report_json(r: &Report) -> String {
 }
 
 pub fn print_report(r: &Report) {
-    println!("autopsy: {}", r.path);
+    println!("autopsy: {}", clean(&r.path));
     println!("  typ:       {}", r.kind);
     println!("  rozmiar:   {} B", r.size);
     println!("  sha256:    {}", r.sha256);
@@ -304,15 +356,15 @@ pub fn print_report(r: &Report) {
     }
     println!("  stringi:   {} (>=6 znaków)", r.strings);
     for s in &r.sample {
-        println!("    {s}");
+        println!("    {}", clean(s));
     }
     for n in &r.notes {
-        println!("  uwaga:     {n}");
+        println!("  uwaga:     {}", clean(n));
     }
     if !r.listing.is_empty() {
         println!("  zawartość archiwum ({}):", r.listing.len());
         for e in r.listing.iter().take(50) {
-            println!("    {e}");
+            println!("    {}", clean(e));
         }
     }
 }
@@ -351,7 +403,7 @@ pub fn autopsy_command(args: &[String]) -> Result<(), String> {
     match sub {
         "hash" => {
             let r = analyze_file(path)?;
-            println!("{}  {}", r.sha256, r.path);
+            println!("{}  {}", r.sha256, clean(&r.path));
             Ok(())
         }
         "analyze" if path.is_dir() => {
@@ -360,14 +412,31 @@ pub fn autopsy_command(args: &[String]) -> Result<(), String> {
             files.sort();
             let mut by_hash: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut reports = Vec::new();
+            let mut total: u64 = 0;
+            let mut skipped = 0usize;
             for f in &files {
-                if let Ok(r) = analyze_file(f) {
-                    by_hash
-                        .entry(r.sha256.clone())
-                        .or_default()
-                        .push(r.path.clone());
-                    reports.push(r);
+                // Łączny limit katalogu: 100 tys. plików po 512 MiB
+                // nie może mielić analizy bez końca; pominięte
+                // pliki są raportowane, nie ukrywane.
+                let size = fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+                if total.saturating_add(size) > 2 * 1024 * 1024 * 1024 {
+                    skipped += 1;
+                    continue;
                 }
+                match analyze_file(f) {
+                    Ok(r) => {
+                        total = total.saturating_add(r.size);
+                        by_hash
+                            .entry(r.sha256.clone())
+                            .or_default()
+                            .push(r.path.clone());
+                        reports.push(r);
+                    }
+                    Err(_) => skipped += 1,
+                }
+            }
+            if skipped > 0 {
+                eprintln!("autopsy: skipped {skipped} file(s) (unreadable, non-regular or over the total limit)");
             }
             if json {
                 println!(
@@ -389,7 +458,7 @@ pub fn autopsy_command(args: &[String]) -> Result<(), String> {
                     dups.len()
                 );
                 for d in dups {
-                    println!("  duplikat: {}", d.join(" = "));
+                    println!("  duplikat: {}", clean(&d.join(" = ")));
                 }
             }
             Ok(())
@@ -419,7 +488,7 @@ pub fn autopsy_command(args: &[String]) -> Result<(), String> {
                 .collect();
             rows.sort_by_key(|r| r.0);
             for (t, f, size) in rows {
-                println!("{:?}  {:>10}  {}", t, size, f.display());
+                println!("{:?}  {:>10}  {}", t, size, clean(&f.display().to_string()));
             }
             Ok(())
         }
@@ -454,5 +523,56 @@ mod tests {
         d.append(&mut hdr.as_bytes().to_vec());
         d.extend_from_slice(b"2.0\n");
         assert_eq!(archive_listing(&d), vec!["debian-binary/ (4 B)"]);
+    }
+
+    #[test]
+    fn hostile_inputs() {
+        // JSON: znaki sterujące w ścieżce/listingu escapowane.
+        let r = Report {
+            path: "a\"b\nc\u{1b}[31m".into(),
+            kind: "text",
+            size: 1,
+            sha256: "x".into(),
+            entropy: 0.0,
+            modified: None,
+            strings: 0,
+            sample: vec![],
+            notes: vec!["n\r\n".into()],
+            listing: vec!["../../etc/passwd\n".into()],
+        };
+        let json = report_json(&r);
+        assert!(!json.contains('\n'), "{json}");
+        assert!(json.contains("\\u001b"), "{json}");
+        assert!(!clean("a\u{1b}[31mb").contains('\u{1b}'));
+        // Obcięte nagłówki nie panikują.
+        for data in [
+            &b"\x7fELF"[..],
+            b"MZ",
+            b"PK\x03\x04\xff\xff",
+            b"!<arch>\nshort",
+        ] {
+            let _ = detect_type(data);
+            let _ = archive_listing(data);
+            let _ = strings_sample(data, 6, 10);
+        }
+        // Katalog jako plik i brak pliku: błąd, nie zawiecha.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(analyze_file(dir.path()).is_err());
+        assert!(analyze_file(&dir.path().join("brak")).is_err());
+        #[cfg(unix)]
+        {
+            // FIFO nie może zawiesić analizy.
+            let fifo = dir.path().join("fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(analyze_file(&fifo).is_err());
+        }
+        // Długi string: próbka ograniczona.
+        let (count, sample) = strings_sample(&vec![b'A'; 100_000], 6, 10);
+        assert_eq!(count, 1);
+        assert!(sample[0].len() <= 256);
     }
 }

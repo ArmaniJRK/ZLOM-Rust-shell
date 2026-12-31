@@ -268,15 +268,26 @@ pub fn cpu_limit_secs(timeout_secs: Option<u64>) -> u64 {
 /// pusty wynik zastępuje domyślną ścieżką systemową.
 pub fn sanitize_path(path: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
-    for entry in path.split(':') {
-        if entry.starts_with('/') && !out.contains(&entry) {
+    for entry in crate::os::split_path_list(path) {
+        if crate::os::path_entry_is_absolute(entry) && !out.contains(&entry) {
             out.push(entry);
         }
     }
     if out.is_empty() {
-        "/usr/bin:/bin".to_string()
+        default_path().to_string()
     } else {
-        out.join(":")
+        out.join(&crate::os::PATH_LIST_SEP.to_string())
+    }
+}
+
+/// Domyślny PATH dziecka po czyszczeniu środowiska. Na Windowsie nie
+/// wymyślamy katalogów systemowych: pusty PATH jest uczciwszy niż
+/// unixowe /usr/bin, a jawne komendy nadal rozwiązuje PATH powłoki.
+pub fn default_path() -> &'static str {
+    if crate::os::is_windows() {
+        ""
+    } else {
+        "/usr/bin:/bin"
     }
 }
 
@@ -303,7 +314,7 @@ where
         }
     }
     if !out.iter().any(|(key, _)| key == "PATH") {
-        out.insert(0, ("PATH".to_string(), "/usr/bin:/bin".to_string()));
+        out.insert(0, ("PATH".to_string(), default_path().to_string()));
     }
     out
 }
@@ -1194,16 +1205,31 @@ mod full {
                     return Err(std::io::Error::from_raw_os_error(ffi::errno()));
                 }
                 let bytes = content.as_bytes();
-                let written = ffi::write(
-                    fd,
-                    bytes.as_ptr() as *const std::os::raw::c_void,
-                    bytes.len(),
-                );
-                let errno = ffi::errno();
-                ffi::close(fd);
-                if written < 0 || written as usize != bytes.len() {
-                    return Err(std::io::Error::from_raw_os_error(errno));
+                let mut offset = 0usize;
+                while offset < bytes.len() {
+                    let written = ffi::write(
+                        fd,
+                        bytes[offset..].as_ptr() as *const std::os::raw::c_void,
+                        bytes.len() - offset,
+                    );
+                    if written < 0 {
+                        if ffi::errno() == 4 {
+                            continue; // EINTR
+                        }
+                        let errno = ffi::errno();
+                        ffi::close(fd);
+                        return Err(std::io::Error::from_raw_os_error(errno));
+                    }
+                    if written == 0 {
+                        ffi::close(fd);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "zapis do /proc zwrócił 0",
+                        ));
+                    }
+                    offset += written as usize;
                 }
+                ffi::close(fd);
             }
             Ok(())
         }
@@ -1249,6 +1275,20 @@ mod full {
             }
         }
 
+        /// Zamknij WSZYSTKIE odziedziczone fd > 2. Pętla 3..1024
+        /// zostawiała uchwyty >=1024 (np. katalog hosta), przez które
+        /// skrypt mógł wyjść z chroota przez /proc/self/fd/N.
+        /// close_range(2) (Linux >=5.9), fallback szeroka pętla.
+        unsafe fn close_inherited_fds() {
+            let close_range_nr: i64 = if cfg!(target_arch = "arm") { 439 } else { 436 };
+            let result = ffi::syscall(close_range_nr, 3i64, u32::MAX as i64, 0i64);
+            if result != 0 {
+                for fd in 3..=1_048_575 {
+                    ffi::close(fd);
+                }
+            }
+        }
+
         pub fn enter(plan: &Plan) -> std::io::Result<()> {
             // 1) Namespaces. CLONE_NEWPID działa dopiero na dzieci,
             //    dlatego niżej fork: wnuk jest pid 1 w nowym pid ns.
@@ -1281,9 +1321,7 @@ mod full {
                 // pre_exec, inaczej spawn() rodzica czekałby do końca
                 // skryptu), czekaj na wnuka, wyjdź jego kodem.
                 unsafe {
-                    for fd in 3..1024 {
-                        ffi::close(fd);
-                    }
+                    close_inherited_fds();
                     loop {
                         let mut status = 0i32;
                         let result = ffi::waitpid(pid, &mut status, 0);
@@ -1355,11 +1393,20 @@ mod full {
             }
             // 7) Tożsamość roota w namespace, zrzut capabilities.
             unsafe {
-                ffi::setgid(0);
-                ffi::setuid(0);
-                // PR_CAPBSET_DROP = 24, dla cap 0..=40.
-                for cap in 0..=40usize {
-                    ffi::prctl(24, cap, 0, 0, 0);
+                // Fail-closed: porażka któregokolwiek kroku tożsamości
+                // lub zrzutu capabilities = skrypt się nie uruchamia.
+                if ffi::setgid(0) != 0 {
+                    fail_child("setgid(0)");
+                }
+                if ffi::setuid(0) != 0 {
+                    fail_child("setuid(0)");
+                }
+                // PR_CAPBSET_DROP = 24. EINVAL = cap ponad cap_last_cap
+                // (oczekiwane), każdy inny błąd jest krytyczny.
+                for cap in 0..=63usize {
+                    if ffi::prctl(24, cap, 0, 0, 0) != 0 && ffi::errno() != 22 {
+                        fail_child("PR_CAPBSET_DROP");
+                    }
                 }
                 // capset: wyczyść effective/permitted/inheritable.
                 #[repr(C)]
@@ -1394,9 +1441,13 @@ mod full {
                 } else {
                     91
                 };
-                ffi::syscall(capset_nr, &header as *const CapHeader, data.as_ptr());
+                if ffi::syscall(capset_nr, &header as *const CapHeader, data.as_ptr()) != 0 {
+                    fail_child("capset");
+                }
                 // PR_SET_DUMPABLE=4 -> 0, PR_SET_NO_NEW_PRIVS=38 -> 1.
-                ffi::prctl(4, 0, 0, 0, 0);
+                if ffi::prctl(4, 0, 0, 0, 0) != 0 {
+                    fail_child("PR_SET_DUMPABLE");
+                }
                 if ffi::prctl(38, 1, 0, 0, 0) != 0 {
                     fail_child("PR_SET_NO_NEW_PRIVS");
                 }
@@ -1417,9 +1468,7 @@ mod full {
             }
             // 9) Zamknij odziedziczone fd > 2 (żaden uchwyt na hosta).
             unsafe {
-                for fd in 3..1024 {
-                    ffi::close(fd);
-                }
+                close_inherited_fds();
             }
             Ok(())
         }

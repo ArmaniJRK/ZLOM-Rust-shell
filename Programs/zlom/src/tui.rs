@@ -696,7 +696,8 @@ pub fn list_files(dir: &Path) -> Result<Vec<FileEntry>, String> {
     let read_dir = std::fs::read_dir(dir)
         .map_err(|e| format!("Nie można odczytać katalogu {}: {e}", dir.display()))?;
     let mut entries: Vec<FileEntry> = Vec::new();
-    for entry in read_dir.filter_map(|entry| entry.ok()) {
+    // Limit wpisów: ogromny katalog nie zjada pamięci przy otwarciu TUI.
+    for entry in read_dir.take(20_000).filter_map(|entry| entry.ok()) {
         let path = entry.path();
         let is_symlink = entry
             .file_type()
@@ -1329,7 +1330,7 @@ fn now_ms() -> u64 {
 /// wołającego (komenda z historii / zmiana katalogu / nic).
 /// Wymaga tty na stdin i stdout; inaczej błąd po polsku.
 pub fn run(shell: &mut Shell) -> Result<TuiAction, String> {
-    if !crate::os::capabilities().raw_terminal {
+    if !crate::os::capabilities().tui {
         return Err(crate::os::unsupported_message("tui (tryb raw terminala)"));
     }
     if !sys::isatty(0) || !sys::isatty(1) {

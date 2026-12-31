@@ -271,7 +271,10 @@ impl Shell {
             next_job_id: 1,
         };
         // Środowisko procesu staje się wyeksportowanymi zmiennymi powłoki.
-        for (key, value) in std::env::vars() {
+        // vars_os + lossy: nie-UTF8 środowisko nie może panikować.
+        for (key, value) in std::env::vars_os() {
+            let key = key.to_string_lossy().into_owned();
+            let value = value.to_string_lossy().into_owned();
             shell.exported.insert(key.clone());
             shell.vars.insert(key, value);
         }

@@ -19,7 +19,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{list_modules, request, request_ext, sha256, valid_name, ArtifactKind};
+use crate::{
+    list_modules, rdza_escape, request, request_ext, sha256, valid_name, write_artifact_atomic,
+    write_metadata, ArtifactKind,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestEntry {
@@ -46,12 +49,26 @@ impl ManifestEntry {
         format!("{}/{}/{}", self.name, self.version, self.file)
     }
     fn valid(&self) -> bool {
+        // Pola metadata z obcego manifestu trafiają do module.rdza
+        // i nagłówków: ogranicz długość i kształt (kind/platform
+        // muszą być znane, owner to nazwa użytkownika albo pusta —
+        // inaczej zdalny serwer przypisałby artefakt cudzemu
+        // użytkownikowi i zjadł jego quota).
+        let field_ok =
+            |v: &str| v.len() <= 256 && !v.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f);
         valid_name(&self.name)
             && valid_name(&self.version)
             && valid_name(&self.file)
             && self.file != "module.rdza"
             && self.sha256.len() == 64
             && self.sha256.chars().all(|c| c.is_ascii_hexdigit())
+            && (self.kind.is_empty() || ArtifactKind::parse(&self.kind).is_some())
+            && (self.platform.is_empty()
+                || crate::platform::Platform::parse(&self.platform).is_some())
+            && (self.owner.is_empty() || valid_name(&self.owner))
+            && [&self.arch, &self.rustc, &self.abi, &self.signature]
+                .iter()
+                .all(|v| field_ok(v))
     }
 }
 
@@ -82,9 +99,7 @@ pub fn local_manifest(root: &Path) -> Vec<ManifestEntry> {
 }
 
 fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace(['\n', '\r'], " ")
+    rdza_escape(s)
 }
 
 /// Manifest jako tekst .rdza (format endpointu i zapisu na dysk).
@@ -104,6 +119,7 @@ pub fn manifest_text(entries: &[ManifestEntry]) -> String {
 pub fn parse_manifest(text: &str) -> Result<Vec<ManifestEntry>, String> {
     let doc = crate::format::parse(text)?;
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for b in doc.blocks_named("artifact") {
         let size = match b.get("size") {
             Some(crate::format::Value::Number(n)) => n
@@ -131,6 +147,14 @@ pub fn parse_manifest(text: &str) -> Result<Vec<ManifestEntry>, String> {
         };
         if !entry.valid() {
             return Err(format!("manifest: nieprawidłowy wpis {}", entry.label()));
+        }
+        if out.len() >= 100_000 {
+            return Err("manifest: za dużo wpisów (limit 100000)".into());
+        }
+        // Duplikat klucza: pull pobierałby dwa razy (drugi jako
+        // konflikt/nadpisanie), push widział tylko ostatni.
+        if !seen.insert(entry.key()) {
+            return Err(format!("manifest: duplikat wpisu {}", entry.label()));
         }
         out.push(entry);
     }
@@ -203,6 +227,10 @@ impl SyncReport {
     }
 }
 
+/// Limit łącznego transferu jednej synchronizacji: manifest
+/// z obcego serwera nie może bez końca zapełniać dysku pull-em.
+const MAX_SYNC_BYTES: u64 = 1024 * 1024 * 1024;
+
 fn wanted(opts: &SyncOptions, name: &str) -> bool {
     opts.only_name.as_deref().map(|n| n == name).unwrap_or(true)
 }
@@ -219,7 +247,21 @@ fn existing_sha(path: &Path) -> Option<String> {
     {
         return None;
     }
-    fs::read(path).ok().map(|d| sha256::sha256_hex(&d))
+    let mut file = fs::File::open(path).ok()?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return None;
+    }
+    use std::io::Read as _;
+    let mut hasher = sha256::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize_hex())
 }
 
 /// Zapis artefaktu + metadata po pull (atomowo, 0644).
@@ -240,16 +282,7 @@ fn store_local(root: &Path, e: &ManifestEntry, data: &[u8]) -> Result<(), String
         return Err(format!("{}: symlink odrzucony", e.label()));
     }
     fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-    let tmp = dir.join(format!(
-        ".replication-{}-{}",
-        std::process::id(),
-        &e.sha256[..12]
-    ));
-    fs::write(&tmp, data).map_err(|err| err.to_string())?;
-    fs::rename(&tmp, &target).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
-        err.to_string()
-    })?;
+    write_artifact_atomic(&dir, &target, data)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -261,11 +294,12 @@ fn store_local(root: &Path, e: &ManifestEntry, data: &[u8]) -> Result<(), String
         esc(&e.arch), esc(&e.rustc), esc(&e.abi), e.executable,
         esc(&e.signature), e.sha256, esc(&e.owner), esc(&e.file)
     );
-    let _ = fs::create_dir_all(dir.join("meta"));
-    let _ = fs::write(dir.join("meta").join(format!("{}.rdza", e.file)), &meta);
-    if e.kind == "source" || !dir.join("module.rdza").exists() {
-        let _ = fs::write(dir.join("module.rdza"), &meta);
-    }
+    write_metadata(
+        &dir,
+        &e.file,
+        &meta,
+        e.kind == "source" || !dir.join("module.rdza").exists(),
+    );
     Ok(())
 }
 
@@ -295,6 +329,13 @@ pub fn replicate_pull(
                 continue;
             }
             _ => {}
+        }
+        if report.bytes.saturating_add(e.size) > MAX_SYNC_BYTES {
+            report.failed.push(format!(
+                "{}: przekroczony limit synchronizacji {MAX_SYNC_BYTES} B",
+                e.label()
+            ));
+            continue;
         }
         if opts.dry_run {
             report.downloaded += 1;
@@ -371,6 +412,13 @@ pub fn replicate_push(
                 continue;
             }
             _ => {}
+        }
+        if report.bytes.saturating_add(e.size) > MAX_SYNC_BYTES {
+            report.failed.push(format!(
+                "{}: przekroczony limit synchronizacji {MAX_SYNC_BYTES} B",
+                e.label()
+            ));
+            continue;
         }
         if opts.dry_run {
             report.uploaded += 1;

@@ -18,7 +18,7 @@
 //! i `$PREFIX/bin` (Termux).
 
 use crate::shell::Shell;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -90,14 +90,25 @@ pub fn search_dirs(shell: Option<&Shell>) -> Vec<PathBuf> {
             .or_else(|| std::env::var(k).ok())
     };
     let mut dirs = Vec::new();
+    // Tylko katalogi bezwzględne: względny ZLOM_TOOLS_DIR/HOME/PREFIX
+    // zależałby od bieżącego katalogu (podstawione adb/fastboot).
     if let Some(d) = get("ZLOM_TOOLS_DIR") {
-        dirs.push(PathBuf::from(d));
+        let path = PathBuf::from(d);
+        if path.is_absolute() {
+            dirs.push(path);
+        }
     }
     if let Some(home) = get("HOME") {
-        dirs.push(PathBuf::from(home).join(".rdza").join("bin"));
+        let path = PathBuf::from(home);
+        if path.is_absolute() {
+            dirs.push(path.join(".rdza").join("bin"));
+        }
     }
     if let Some(prefix) = get("PREFIX") {
-        dirs.push(PathBuf::from(prefix).join("bin"));
+        let path = PathBuf::from(prefix);
+        if path.is_absolute() {
+            dirs.push(path.join("bin"));
+        }
     }
     dirs
 }
@@ -116,31 +127,29 @@ pub fn find_binary(shell: Option<&Shell>, binaries: &[&str]) -> Option<PathBuf> 
             dirs.push(first.clone());
         }
     }
-    dirs.extend(std::env::split_paths(&path_var));
+    dirs.extend(
+        crate::os::split_path_list(&path_var)
+            .into_iter()
+            .filter(|entry| crate::os::path_entry_is_absolute(entry))
+            .map(PathBuf::from),
+    );
     dirs.extend(extra.into_iter().skip(1));
     for name in binaries {
         for dir in &dirs {
-            let cand = dir.join(name);
-            if is_executable(&cand) {
-                return Some(cand);
+            if !dir.is_absolute() {
+                continue;
+            }
+            for candidate_name in crate::os::exe_candidates(name) {
+                let cand = dir.join(candidate_name);
+                // Właściciel my/root i brak zapisu grupy/innych:
+                // world-writable adb w PATH nie może się wykonać.
+                if crate::secure_io::trusted_executable(&cand) {
+                    return Some(cand);
+                }
             }
         }
     }
     None
-}
-
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,9 +160,18 @@ pub struct Device {
 }
 
 /// `adb devices -l`: linie "SERIAL\tdevice usb:... product:...".
+pub fn valid_device_serial(serial: &str) -> bool {
+    !serial.is_empty()
+        && serial.len() <= 128
+        && !serial.starts_with('-')
+        && serial
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+}
+
 pub fn parse_adb_devices(text: &str) -> Vec<Device> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(1024) {
         let line = line.trim();
         if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
             continue;
@@ -174,10 +192,18 @@ pub fn parse_adb_devices(text: &str) -> Vec<Device> {
         ) {
             continue;
         }
+        if !valid_device_serial(serial) {
+            continue;
+        }
         out.push(Device {
             serial: serial.to_string(),
             state,
-            detail: parts.collect::<Vec<_>>().join(" "),
+            detail: parts
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(512)
+                .collect(),
         });
     }
     out
@@ -186,17 +212,23 @@ pub fn parse_adb_devices(text: &str) -> Vec<Device> {
 /// `fastboot devices`: linie "SERIAL\tfastboot".
 pub fn parse_fastboot_devices(text: &str) -> Vec<Device> {
     text.lines()
+        .take(1024)
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let serial = parts.next()?;
             let state = parts.next().unwrap_or("fastboot");
-            if state != "fastboot" {
+            if state != "fastboot" || !valid_device_serial(serial) {
                 return None;
             }
             Some(Device {
                 serial: serial.to_string(),
                 state: state.to_string(),
-                detail: parts.collect::<Vec<_>>().join(" "),
+                detail: parts
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(512)
+                    .collect(),
             })
         })
         .collect()
@@ -213,7 +245,7 @@ pub struct UsbDevice {
 
 pub fn parse_lsusb(text: &str) -> Vec<UsbDevice> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(1024) {
         let line = line.trim();
         // Bus BBB Device DDD: ID vvvv:pppp nazwa
         let Some(rest) = line.strip_prefix("Bus ") else {
@@ -231,10 +263,10 @@ pub fn parse_lsusb(text: &str) -> Vec<UsbDevice> {
             None => (rest.to_string(), String::new()),
         };
         out.push(UsbDevice {
-            bus: bus.trim().to_string(),
-            device: device.trim().to_string(),
-            vid_pid,
-            name,
+            bus: bus.trim().chars().take(16).collect(),
+            device: device.trim().chars().take(16).collect(),
+            vid_pid: vid_pid.chars().take(16).collect(),
+            name: name.chars().take(256).collect(),
         });
     }
     out
@@ -368,15 +400,45 @@ pub fn image_kind(head: &[u8]) -> &'static str {
 }
 
 pub fn inspect_image(path: &Path) -> Result<ImageInfo, String> {
-    let data = std::fs::read(path).map_err(|e| format!("obraz {}: {e}", path.display()))?;
-    if data.is_empty() {
+    // Tylko plik regularny i hash strumieniowy: obraz super/system
+    // może mieć GiB, a FIFO/urządzenie nie może zawiesić wrappera.
+    let meta = std::fs::metadata(path).map_err(|e| format!("obraz {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "obraz {} nie jest plikiem regularnym",
+            path.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(format!("obraz {} jest pusty", path.display()));
+    }
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("obraz {}: {e}", path.display()))?;
+    let mut hasher = crate::backup::Sha256::new();
+    let mut head = Vec::new();
+    let mut size: u64 = 0;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("obraz {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if head.len() < 16 {
+            head.extend_from_slice(&chunk[..n.min(16 - head.len())]);
+        }
+        hasher.update(&chunk[..n]);
+        size = size.saturating_add(n as u64);
+    }
+    if size == 0 {
         return Err(format!("obraz {} jest pusty", path.display()));
     }
     Ok(ImageInfo {
         path: path.to_path_buf(),
-        size: data.len() as u64,
-        sha256: crate::backup::sha256_hex(&data),
-        kind: image_kind(&data[..data.len().min(16)]),
+        size,
+        sha256: hasher.finalize_hex(),
+        kind: image_kind(&head),
     })
 }
 
@@ -388,7 +450,7 @@ pub fn serial_ports() -> Vec<PathBuf> {
 pub fn serial_ports_in(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
+        for entry in entries.take(8192).flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with("ttyUSB")
                 || name.starts_with("ttyACM")
@@ -447,18 +509,30 @@ pub fn parse_opts(args: &[String]) -> Result<Opts, String> {
                 let v = args
                     .get(i + 1)
                     .ok_or("--confirm wymaga seriala urządzenia")?;
+                if !valid_device_serial(v) {
+                    return Err(format!("nieprawidłowy serial: {v}"));
+                }
                 opts.confirm = Some(v.clone());
                 i += 1;
             }
             "-s" | "--serial" => {
                 let v = args.get(i + 1).ok_or("-s/--serial wymaga seriala")?;
+                if !valid_device_serial(v) {
+                    return Err(format!("nieprawidłowy serial: {v}"));
+                }
                 opts.serial = Some(v.clone());
                 i += 1;
             }
             _ => {
                 if let Some(v) = a.strip_prefix("--confirm=") {
+                    if !valid_device_serial(v) {
+                        return Err(format!("nieprawidłowy serial: {v}"));
+                    }
                     opts.confirm = Some(v.to_string());
                 } else if let Some(v) = a.strip_prefix("--serial=") {
+                    if !valid_device_serial(v) {
+                        return Err(format!("nieprawidłowy serial: {v}"));
+                    }
                     opts.serial = Some(v.to_string());
                 } else {
                     opts.rest.push(a.clone());
@@ -503,7 +577,12 @@ fn capture(shell: &Shell, program: &Path, args: &[&str]) -> Option<String> {
     for (k, v) in shell.child_env() {
         cmd.env(k, v);
     }
-    let out = cmd.output().ok()?;
+    let out =
+        crate::secure_io::run_captured(&mut cmd, std::time::Duration::from_secs(15), 1024 * 1024)
+            .ok()?;
+    if out.timed_out {
+        return None;
+    }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -521,7 +600,12 @@ fn missing(err: &mut dyn Write, tool_name: &str) -> i32 {
 }
 
 fn print_cmd(out: &mut dyn Write, program: &Path, args: &[String]) {
-    let _ = writeln!(out, "+ {} {}", program.display(), args.join(" "));
+    let program = crate::secure_io::sanitize_one_line(&program.to_string_lossy());
+    let args: Vec<String> = args
+        .iter()
+        .map(|a| crate::secure_io::sanitize_one_line(a))
+        .collect();
+    let _ = writeln!(out, "+ {program} {}", args.join(" "));
 }
 
 /// Potwierdzenie flashowania: --confirm musi zgadzać się z serialem
@@ -534,14 +618,15 @@ pub fn check_confirmation(opts: &Opts, detected_serial: Option<&str>) -> Result<
     let expected = detected_serial.or(opts.serial.as_deref());
     match (&opts.confirm, expected) {
         (Some(c), Some(e)) if c == e => Ok(()),
-        (Some(c), None) if !c.is_empty() => Ok(()),
         (Some(_), Some(e)) => Err(format!(
             "potwierdzenie nie zgadza się z serialem urządzenia ({e}); \
              flashowanie wstrzymane"
         )),
-        _ => Err("flashowanie wymaga potwierdzenia własnego urządzenia: \
-             dodaj --confirm <serial> (serial z `flash devices`) \
-             albo najpierw --dry-run"
+        // Bez wykrytego/wskazanego seriala dowolne --confirm nie wiąże
+        // operacji z urządzeniem: fastboot mógłby poczekać na inne.
+        _ => Err("flashowanie wymaga wykrytego urządzenia i potwierdzenia \
+             jego seriala: podłącz urządzenie, sprawdź `flash devices`, \
+             dodaj --confirm <serial> albo najpierw --dry-run"
             .into()),
     }
 }
@@ -557,24 +642,23 @@ fn confirm_interactive(
     if !std::io::stdin().is_terminal() {
         return check_confirmation(opts, detected);
     }
-    let expected = detected.or(opts.serial.as_deref()).unwrap_or("");
+    let Some(expected) = detected.or(opts.serial.as_deref()) else {
+        return check_confirmation(opts, detected);
+    };
     let _ = write!(
         err,
-        "FLASH własnego urządzenia{}: wpisz serial, aby potwierdzić: ",
-        if expected.is_empty() {
-            String::new()
-        } else {
-            format!(" ({expected})")
-        }
+        "FLASH własnego urządzenia ({}): wpisz serial, aby potwierdzić: ",
+        crate::secure_io::sanitize_one_line(expected)
     );
     let _ = err.flush();
     let mut line = String::new();
     std::io::stdin()
         .lock()
+        .take(256)
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
     let typed = line.trim();
-    if !typed.is_empty() && (expected.is_empty() || typed == expected) {
+    if typed == expected {
         Ok(())
     } else {
         Err("potwierdzenie nie zgadza się; flashowanie wstrzymane".into())
@@ -635,7 +719,13 @@ fn cmd_devices(shell: &Shell, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                     let _ = writeln!(out, "  (brak urządzeń; włącz debugowanie USB)");
                 }
                 for d in devs {
-                    let _ = writeln!(out, "  {}  {}  {}", d.serial, d.state, d.detail);
+                    let _ = writeln!(
+                        out,
+                        "  {}  {}  {}",
+                        crate::secure_io::sanitize_one_line(&d.serial),
+                        crate::secure_io::sanitize_one_line(&d.state),
+                        crate::secure_io::sanitize_one_line(&d.detail)
+                    );
                 }
             }
             None => {
@@ -653,7 +743,12 @@ fn cmd_devices(shell: &Shell, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                     let _ = writeln!(out, "  (brak urządzeń w trybie fastboot)");
                 }
                 for d in devs {
-                    let _ = writeln!(out, "  {}  {}", d.serial, d.state);
+                    let _ = writeln!(
+                        out,
+                        "  {}  {}",
+                        crate::secure_io::sanitize_one_line(&d.serial),
+                        crate::secure_io::sanitize_one_line(&d.state)
+                    );
                 }
             }
             None => {
@@ -674,7 +769,11 @@ fn cmd_devices(shell: &Shell, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                     let _ = writeln!(
                         out,
                         "  {}:{} {} {}{}",
-                        d.bus, d.device, d.vid_pid, d.name, hint
+                        crate::secure_io::sanitize_one_line(&d.bus),
+                        crate::secure_io::sanitize_one_line(&d.device),
+                        crate::secure_io::sanitize_one_line(&d.vid_pid),
+                        crate::secure_io::sanitize_one_line(&d.name),
+                        hint
                     );
                 }
             }
@@ -696,6 +795,102 @@ fn adb_args(opts: &Opts, base: &[&str]) -> Vec<String> {
     v.extend(base.iter().map(|s| s.to_string()));
     v.extend(opts.rest.iter().cloned());
     v
+}
+
+fn valid_positional_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && !path.starts_with('-')
+        && !path.chars().any(|c| c.is_control())
+}
+
+fn validate_logcat_args(args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "-d" | "-c" => {}
+            "-v" | "-b" | "-t" | "-T" | "-e" | "--pid" => {
+                let value = args.get(i + 1).ok_or("logcat: opcja wymaga wartości")?;
+                if value.starts_with('-') || value.chars().any(|c| c.is_control()) {
+                    return Err("logcat: nieprawidłowa wartość opcji".to_string());
+                }
+                i += 1;
+            }
+            _ if arg.starts_with("--pid=") => {}
+            _ if !arg.starts_with('-') && !arg.chars().any(|c| c.is_control()) => {}
+            _ => {
+                return Err(format!(
+                    "logcat: opcja {arg} niedozwolona w wrapperze (bez zapisu do pliku)"
+                ))
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// usb_modeswitch: tylko przełączanie po VID/PID i tryby -J/-W/-R;
+/// pliki konfiguracyjne (-c/-f/--config) są poza wrapperem.
+pub fn validate_switch_args(args: &[String]) -> Result<(), String> {
+    if let Some(why) = dangerous_reason(args) {
+        return Err(why.to_string());
+    }
+    let mut i = 0;
+    let mut has_vid_pid = false;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-v" | "-p" | "-V" | "-P" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or("usb_modeswitch: opcja wymaga wartości")?;
+                if value.len() != 4 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "usb_modeswitch: VID/PID musi być 4 znakami hex: {value}"
+                    ));
+                }
+                has_vid_pid = true;
+                i += 1;
+            }
+            "-J" | "-W" | "-R" | "-s" | "-u" | "-d" => {}
+            other => {
+                return Err(format!(
+                    "usb_modeswitch: argument {other} niedozwolony w wrapperze \
+                     (dozwolone -v/-p/-V/-P VID/PID oraz -J/-W/-R)"
+                ))
+            }
+        }
+        i += 1;
+    }
+    if !has_vid_pid {
+        return Err("usb_modeswitch: podaj -v VID -p PID".to_string());
+    }
+    Ok(())
+}
+
+pub fn valid_serial_port(port: &str) -> bool {
+    if crate::os::is_windows() {
+        let upper = port.to_ascii_uppercase();
+        return upper.starts_with("COM")
+            && upper.len() > 3
+            && upper[3..].chars().all(|c| c.is_ascii_digit());
+    }
+    let path = Path::new(port);
+    path.is_absolute()
+        && port.len() <= 256
+        && !port.chars().any(|c| c.is_control())
+        && path
+            .file_name()
+            .map(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with("ttyUSB")
+                    || name.starts_with("ttyACM")
+                    || name.starts_with("ttyS")
+                    || name.starts_with("rfcomm")
+                    || name.starts_with("tty.")
+                    || name.starts_with("cu.")
+            })
+            .unwrap_or(false)
 }
 
 pub fn cmd_android(
@@ -727,25 +922,54 @@ pub fn cmd_android(
                 let _ = writeln!(err, "android {sub}: odrzucone ({why})");
                 return 2;
             }
-            if sub == "install" {
-                match opts.rest.first() {
-                    Some(apk) if Path::new(apk).is_file() => {}
-                    _ => {
-                        let _ = writeln!(err, "android install: podaj istniejący plik .apk");
+            let mut opts = opts;
+            match sub {
+                "install" => {
+                    if opts.rest.len() != 1 {
+                        let _ = writeln!(err, "android install: podaj dokładnie jeden plik .apk");
                         return 2;
                     }
+                    match std::fs::canonicalize(&opts.rest[0]) {
+                        Ok(apk) if apk.is_file() => {
+                            opts.rest[0] = apk.to_string_lossy().into_owned();
+                        }
+                        _ => {
+                            let _ = writeln!(err, "android install: podaj istniejący plik .apk");
+                            return 2;
+                        }
+                    }
                 }
-            }
-            if sub == "reboot" {
-                if let Some(mode) = opts.rest.first() {
-                    if !matches!(
-                        mode.as_str(),
-                        "bootloader" | "recovery" | "system" | "fastboot"
-                    ) {
+                "reboot" => {
+                    if opts.rest.len() > 1
+                        || opts.rest.first().is_some_and(|mode| {
+                            !matches!(
+                                mode.as_str(),
+                                "bootloader" | "recovery" | "system" | "fastboot"
+                            )
+                        })
+                    {
                         let _ = writeln!(err, "android reboot: tryb bootloader|recovery|system");
                         return 2;
                     }
                 }
+                "push" | "pull" => {
+                    if opts.rest.len() != 2
+                        || opts.rest.iter().any(|path| !valid_positional_path(path))
+                    {
+                        let _ = writeln!(
+                            err,
+                            "android {sub}: użycie: android {sub} ŹRÓDŁO CEL (bez opcji)"
+                        );
+                        return 2;
+                    }
+                }
+                "logcat" => {
+                    if let Err(e) = validate_logcat_args(&opts.rest) {
+                        let _ = writeln!(err, "android {e}");
+                        return 2;
+                    }
+                }
+                _ => {}
             }
             let Some(adb) = find_binary(Some(shell), tool("adb").unwrap().binaries) else {
                 return missing(err, "adb");
@@ -773,6 +997,12 @@ pub fn cmd_android(
                     return 2;
                 }
             };
+            if !opts.rest.is_empty() {
+                if let Err(e) = validate_switch_args(&opts.rest) {
+                    let _ = writeln!(err, "android switch: {e}");
+                    return 2;
+                }
+            }
             if opts.rest.is_empty() {
                 let _ = writeln!(
                     out,
@@ -787,7 +1017,11 @@ pub fn cmd_android(
                     let _ = writeln!(
                         out,
                         "+ usb_modeswitch {} (dry-run, brak narzędzia)",
-                        opts.rest.join(" ")
+                        opts.rest
+                            .iter()
+                            .map(|a| crate::secure_io::sanitize_one_line(a))
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     );
                     return 0;
                 }
@@ -806,13 +1040,17 @@ pub fn cmd_android(
     }
 }
 
-fn fastboot_serial(shell: &Shell) -> Option<String> {
-    let fb = find_binary(Some(shell), tool("fastboot").unwrap().binaries)?;
-    let text = capture(shell, &fb, &["devices"])?;
+fn fastboot_serials(shell: &Shell) -> Vec<String> {
+    let Some(fb) = find_binary(Some(shell), tool("fastboot").unwrap().binaries) else {
+        return Vec::new();
+    };
+    let Some(text) = capture(shell, &fb, &["devices"]) else {
+        return Vec::new();
+    };
     parse_fastboot_devices(&text)
         .into_iter()
-        .next()
         .map(|d| d.serial)
+        .collect()
 }
 
 pub fn cmd_flash(
@@ -849,6 +1087,10 @@ pub fn cmd_flash(
                     return 2;
                 }
             };
+            if !opts.rest.is_empty() {
+                let _ = writeln!(err, "flash info: bez dodatkowych argumentów");
+                return 2;
+            }
             let Some(fb) = find_binary(Some(shell), tool("fastboot").unwrap().binaries) else {
                 return missing(err, "fastboot");
             };
@@ -867,10 +1109,24 @@ pub fn cmd_flash(
         "heimdall" => {
             let rest = &args[1..];
             if rest.first().map(String::as_str) == Some("pit") {
+                let opts = match parse_opts(&rest[1..]) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = writeln!(err, "flash heimdall pit: {e}");
+                        return 2;
+                    }
+                };
+                if !opts.rest.is_empty() {
+                    let _ = writeln!(err, "flash heimdall pit: bez dodatkowych argumentów");
+                    return 2;
+                }
                 let Some(h) = find_binary(Some(shell), tool("heimdall").unwrap().binaries) else {
                     return missing(err, "heimdall");
                 };
                 print_cmd(out, &h, &["print-pit".into()]);
+                if opts.dry_run {
+                    return 0;
+                }
                 return run_inherit(shell, &h, &["print-pit".into()], err);
             }
             flash_image(shell, rest, true, out, err)
@@ -897,6 +1153,10 @@ fn flash_image(
         let _ = writeln!(err, "flash: odrzucone ({why}); bez bypassów blokad");
         return 2;
     }
+    if opts.rest.len() > 2 {
+        let _ = writeln!(err, "flash: za dużo argumentów (PARTYCJA OBRAZ)");
+        return 2;
+    }
     let (Some(partition), Some(image)) = (opts.rest.first(), opts.rest.get(1)) else {
         let _ = writeln!(
             err,
@@ -909,7 +1169,17 @@ fn flash_image(
         let _ = writeln!(err, "flash: {e}");
         return 2;
     }
-    let info = match inspect_image(Path::new(image)) {
+    // Kanoniczna ścieżka bezwzględna: obraz o nazwie `-coś.img`
+    // nie stanie się opcją fastboot/heimdall.
+    let image_path = match std::fs::canonicalize(image) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = writeln!(err, "flash: obraz {image}: {e}");
+            return 2;
+        }
+    };
+    let image = &image_path.to_string_lossy().into_owned();
+    let info = match inspect_image(&image_path) {
         Ok(i) => i,
         Err(e) => {
             let _ = writeln!(err, "flash: {e}");
@@ -919,47 +1189,89 @@ fn flash_image(
     let _ = writeln!(
         out,
         "obraz: {} ({} B, {}, sha256:{})",
-        info.path.display(),
+        crate::secure_io::sanitize_one_line(&info.path.to_string_lossy()),
         info.size,
         info.kind,
         info.sha256
     );
-    let (tool_name, full): (&str, Vec<String>) = if heimdall {
-        (
-            "heimdall",
-            vec!["flash".into(), format!("--{partition}"), image.clone()],
-        )
-    } else {
-        let mut v: Vec<String> = Vec::new();
-        if let Some(s) = &opts.serial {
-            v.push("-s".into());
-            v.push(s.clone());
-        }
-        v.extend(["flash".into(), partition.clone(), image.clone()]);
-        ("fastboot", v)
-    };
+    let tool_name = if heimdall { "heimdall" } else { "fastboot" };
     let Some(bin) = find_binary(Some(shell), tool(tool_name).unwrap().binaries) else {
         if opts.dry_run {
             let _ = writeln!(
                 out,
-                "+ {tool_name} {} (dry-run, brak narzędzia)",
-                full.join(" ")
+                "+ {tool_name} flash {partition} {} (dry-run, brak narzędzia)",
+                crate::secure_io::sanitize_one_line(image)
             );
             return 0;
         }
         return missing(err, tool_name);
+    };
+    // Wiązanie z urządzeniem: fastboot musi widzieć dokładnie to
+    // urządzenie, które potwierdza użytkownik, i zawsze dostaje -s.
+    // Heimdall nie raportuje seriala w tym wrapperze: wymagamy jawnego
+    // -s + --confirm o tej samej wartości (deklaracja użytkownika;
+    // fizycznie heimdall rozmawia z jedynym urządzeniem w download mode).
+    let effective_serial: Option<String> = if opts.dry_run {
+        opts.serial.clone()
+    } else if heimdall {
+        match &opts.serial {
+            Some(serial) => Some(serial.clone()),
+            None => {
+                let _ = writeln!(
+                    err,
+                    "flash heimdall: podaj -s <serial> i --confirm <serial> \
+                     (heimdall nie raportuje seriala; potwierdzenie wiąże \
+                     operację z deklarowanym urządzeniem)"
+                );
+                return 2;
+            }
+        }
+    } else {
+        let detected = fastboot_serials(shell);
+        match &opts.serial {
+            Some(serial) if detected.iter().any(|d| d == serial) => Some(serial.clone()),
+            Some(serial) => {
+                let _ = writeln!(
+                    err,
+                    "flash: urządzenie {serial} nie jest widoczne w fastboot \
+                     (wykryte: {}); nic nie flashuję",
+                    if detected.is_empty() {
+                        "brak".to_string()
+                    } else {
+                        detected.join(", ")
+                    }
+                );
+                return 2;
+            }
+            None if detected.len() == 1 => Some(detected[0].clone()),
+            None => {
+                let _ = writeln!(
+                    err,
+                    "flash: wykryto {} urządzeń fastboot; podaj -s <serial> \
+                     i --confirm <serial> (flash devices)",
+                    detected.len()
+                );
+                return 2;
+            }
+        }
+    };
+    let full: Vec<String> = if heimdall {
+        vec!["flash".into(), format!("--{partition}"), image.clone()]
+    } else {
+        let mut v: Vec<String> = Vec::new();
+        if let Some(serial) = &effective_serial {
+            v.push("-s".into());
+            v.push(serial.clone());
+        }
+        v.extend(["flash".into(), partition.clone(), image.clone()]);
+        v
     };
     print_cmd(out, &bin, &full);
     if opts.dry_run {
         let _ = writeln!(out, "dry-run: nic nie flashuję");
         return 0;
     }
-    let detected = if heimdall {
-        opts.serial.clone()
-    } else {
-        fastboot_serial(shell)
-    };
-    if let Err(e) = confirm_interactive(&opts, detected.as_deref(), err) {
+    if let Err(e) = confirm_interactive(&opts, effective_serial.as_deref(), err) {
         let _ = writeln!(err, "flash: {e}");
         return 2;
     }
@@ -1012,6 +1324,13 @@ pub fn cmd_serial(
                     }
                 },
             };
+            if opts.rest.len() > 2 || !valid_serial_port(&port) {
+                let _ = writeln!(
+                    err,
+                    "serial open: port musi być /dev/ttyUSB*|ttyACM*|ttyS*|rfcomm* (serial list)"
+                );
+                return 2;
+            }
             let baud = opts.rest.get(1).map(String::as_str).unwrap_or("115200");
             if !valid_baud(baud) {
                 let _ = writeln!(err, "serial open: nieprawidłowy baud `{baud}`");
@@ -1061,6 +1380,10 @@ pub fn cmd_serial(
                     let _ = writeln!(err, "serial plink --serial: podaj port");
                     return 2;
                 };
+                if opts.rest.len() > 3 || !valid_serial_port(port) {
+                    let _ = writeln!(err, "serial plink --serial: nieprawidłowy port");
+                    return 2;
+                }
                 let baud = opts.rest.get(2).map(String::as_str).unwrap_or("115200");
                 if !valid_baud(baud) {
                     let _ = writeln!(err, "serial plink: nieprawidłowy baud `{baud}`");
@@ -1073,11 +1396,29 @@ pub fn cmd_serial(
                     format!("{baud},8,n,1,N"),
                 ]);
             } else {
+                // Host nie może być opcją plinka (-load/-pw/...).
+                let host = &opts.rest[0];
+                let host_ok = !host.starts_with('-')
+                    && host.len() <= 255
+                    && host.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | ':')
+                    });
+                if !host_ok {
+                    let _ = writeln!(err, "serial plink: nieprawidłowy host: {host}");
+                    return 2;
+                }
                 argv.extend(opts.rest.iter().cloned());
             }
             let Some(bin) = find_binary(Some(shell), tool("plink").unwrap().binaries) else {
                 if opts.dry_run {
-                    let _ = writeln!(out, "+ plink {} (dry-run, brak narzędzia)", argv.join(" "));
+                    let _ = writeln!(
+                        out,
+                        "+ plink {} (dry-run, brak narzędzia)",
+                        argv.iter()
+                            .map(|a| crate::secure_io::sanitize_one_line(a))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
                     return 0;
                 }
                 return missing(err, "plink");
@@ -1204,5 +1545,35 @@ mod tests {
             assert!(!t.binaries.is_empty());
             assert!(t.install.contains("rdza install"));
         }
+    }
+
+    #[test]
+    fn confirmation_requires_bound_serial() {
+        let o = parse_opts(&args(&["boot", "boot.img", "--confirm", "ABC"])).unwrap();
+        // Dowolne --confirm bez wykrytego/wskazanego urządzenia nie wystarcza.
+        assert!(check_confirmation(&o, None).is_err());
+        assert!(check_confirmation(&o, Some("ABC")).is_ok());
+        let o = parse_opts(&args(&[
+            "boot",
+            "boot.img",
+            "-s",
+            "ABC",
+            "--confirm",
+            "ABC",
+        ]))
+        .unwrap();
+        assert!(check_confirmation(&o, None).is_ok());
+    }
+
+    #[test]
+    fn switch_and_serial_port_validation() {
+        assert!(validate_switch_args(&args(&["-v", "12d1", "-p", "14fe", "-J"])).is_ok());
+        assert!(validate_switch_args(&args(&["-c", "/tmp/evil.conf"])).is_err());
+        assert!(validate_switch_args(&args(&["-v", "12d1", "--config", "x"])).is_err());
+        assert!(validate_switch_args(&args(&["-v", "zzzz"])).is_err());
+        assert!(valid_serial_port("/dev/ttyUSB0"));
+        assert!(!valid_serial_port("-b"));
+        assert!(!valid_serial_port("/etc/passwd"));
+        assert!(!valid_serial_port("ttyUSB0"));
     }
 }

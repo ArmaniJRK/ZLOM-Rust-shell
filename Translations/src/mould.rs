@@ -139,6 +139,30 @@ fn lex(src: &str) -> Result<Vec<Token>, String> {
                     let e = b[i];
                     i += 1;
                     col += 1;
+                    // \u{XXXX}: znaki sterujące z emitterów innych
+                    // języków (inaczej \u gubiło backslash).
+                    if e == 'u' && i < b.len() && b[i] == '{' {
+                        i += 1;
+                        col += 1;
+                        let start = i;
+                        while i < b.len() && b[i].is_ascii_hexdigit() && i - start < 6 {
+                            i += 1;
+                            col += 1;
+                        }
+                        if i >= b.len() || b[i] != '}' || i == start {
+                            return Err(format!("line {l}:{cc}: bad \\u escape"));
+                        }
+                        let hex: String = b[start..i].iter().collect();
+                        i += 1;
+                        col += 1;
+                        let value = u32::from_str_radix(&hex, 16)
+                            .map_err(|_| format!("line {l}:{cc}: bad \\u escape"))?;
+                        s.push(
+                            char::from_u32(value)
+                                .ok_or_else(|| format!("line {l}:{cc}: bad \\u escape"))?,
+                        );
+                        continue;
+                    }
                     s.push(match e {
                         'n' => '\n',
                         't' => '\t',
@@ -1854,6 +1878,36 @@ struct LoaderState<'a> {
     stack: Vec<String>,
     prefixes: HashMap<String, String>,
     completion: Vec<usize>,
+    total_source_bytes: usize,
+}
+
+/// Limity ładowania modułów: długi łańcuch importów przepełniał
+/// stos rekurencji loadera, a setki modułów po 2 MiB zjadały pamięć.
+const MAX_MODULES: usize = 256;
+const MAX_MODULE_DEPTH: usize = 32;
+const MAX_TOTAL_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Odczyt pliku źródłowego z limitem 2 MiB i wymogiem zwykłego
+/// pliku (FIFO nie zawiesi kompilatora, duży plik nie wejdzie
+/// w całości do pamięci przed sprawdzeniem limitu parsera).
+fn read_bounded_source(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: nie jest zwykłym plikiem", path.display()));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err(format!("{}: źródło za duże (limit 2 MiB)", path.display()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut text = String::new();
+    file.take(2 * 1024 * 1024 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.len() > 2 * 1024 * 1024 {
+        return Err(format!("{}: źródło za duże (limit 2 MiB)", path.display()));
+    }
+    Ok(text)
 }
 
 impl<'a> LoaderState<'a> {
@@ -1895,6 +1949,18 @@ impl<'a> LoaderState<'a> {
                 return Err(format!("module cycle: {}", cycle.join(" -> ")));
             }
             return Ok(idx);
+        }
+        if self.units.len() >= MAX_MODULES {
+            return Err(format!("too many modules (limit {MAX_MODULES})"));
+        }
+        if self.stack.len() >= MAX_MODULE_DEPTH {
+            return Err(format!(
+                "module import chain too deep (limit {MAX_MODULE_DEPTH})"
+            ));
+        }
+        self.total_source_bytes = self.total_source_bytes.saturating_add(source.len());
+        if self.total_source_bytes > MAX_TOTAL_SOURCE_BYTES {
+            return Err("total module source too large (limit 16 MiB)".into());
         }
         let prefix = self.prefix_for(&key, segments);
         let idx = self.units.len();
@@ -2034,14 +2100,15 @@ impl<'a> LoaderState<'a> {
                         canonical.display()
                     ));
                 }
-                let source = std::fs::read_to_string(&canonical)
-                    .map_err(|e| format!("{}: {e}", canonical.display()))?;
+                let source = read_bounded_source(&canonical)?;
                 let key = format!("file:{}", canonical.display());
                 let dir = canonical.parent().map(|p| p.to_path_buf());
                 self.load(key, display, source, &import.path, dir, Vec::new(), false)
             }
             ModuleLoader::Memory(modules) => {
-                let modules: Vec<(String, String)> = modules.to_vec();
+                // Klonujemy tylko znalezione źródło, nie cały zestaw
+                // modułów przy każdym imporcie (było O(n^2) pamięci).
+                let modules: &[(String, String)] = modules;
                 let normalize = |name: &str| -> Vec<String> {
                     name.trim_end_matches(".mould")
                         .split(['.', '/'])
@@ -2363,6 +2430,9 @@ struct Resolver {
     mono_info: HashMap<String, (String, Vec<Type>)>,
     mono_order: Vec<String>,
     instances: HashSet<String>,
+    /// Łączny rozmiar monomorfizowanych szablonów (przybliżenie):
+    /// 512 instancji dużego szablonu to setki MB IR/wyjścia.
+    mono_bytes: usize,
     queue: VecDeque<Instance>,
 }
 
@@ -2380,6 +2450,7 @@ impl Resolver {
             mono_info: HashMap::new(),
             mono_order: Vec::new(),
             instances: HashSet::new(),
+            mono_bytes: 0,
             queue: VecDeque::new(),
         }
     }
@@ -2548,6 +2619,12 @@ impl Resolver {
                     .into(),
             );
         }
+        self.mono_bytes = self
+            .mono_bytes
+            .saturating_add(format!("{template:?}").len());
+        if self.mono_bytes > 32 * 1024 * 1024 {
+            return Err("generic instantiations too large (limit 32 MiB)".into());
+        }
         if self.fns.contains_key(&mono) || self.classes.contains_key(&mono) {
             return Err(format!(
                 "monomorphized name '{mono}' collides with an existing definition"
@@ -2599,6 +2676,12 @@ impl Resolver {
                 "too many generic instantiations (limit 512; possible polymorphic recursion)"
                     .into(),
             );
+        }
+        self.mono_bytes = self
+            .mono_bytes
+            .saturating_add(format!("{template:?}").len());
+        if self.mono_bytes > 32 * 1024 * 1024 {
+            return Err("generic instantiations too large (limit 32 MiB)".into());
         }
         if self.fns.contains_key(&mono) || self.classes.contains_key(&mono) {
             return Err(format!(
@@ -3092,8 +3175,11 @@ impl Resolver {
             ));
         }
         if !base.contains('.') && targs.is_none() && BUILTIN_FNS.contains(&base.as_str()) {
-            if body.ctx.locals.contains(&base) || body.ctx.use_map.contains_key(&base) {
-                // Lokalna definicja przykrywa builtin o tej samej nazwie.
+            if body.ctx.locals.contains(&base)
+                || body.ctx.use_map.contains_key(&base)
+                || body.ctx.glob.contains_key(&base)
+            {
+                // (definicja użytkownika wygrywa z builtin)
             } else {
                 return Ok(Expr::Call(base, args));
             }
@@ -3746,6 +3832,7 @@ fn resolve_program(
         stack: Vec::new(),
         prefixes: HashMap::new(),
         completion: Vec::new(),
+        total_source_bytes: 0,
     };
     let entry_idx = state.load(
         "entry".into(),
@@ -4104,7 +4191,7 @@ pub fn parse_with_info_at(
 /// i tylko z jego drzewa katalogów.
 #[allow(dead_code)]
 pub fn parse_file_with_info(path: &Path) -> Result<(Program, SourceInfo, ShapeFields), String> {
-    let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = read_bounded_source(path)?;
     let base = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -4602,6 +4689,25 @@ const CAPABILITY_CALLS: &[(&str, &str)] = &[
 
 fn check_capabilities_expr(e: &Expr, caps: &[String], shapes: &ShapeFields) -> Result<(), String> {
     match e {
+        // Sama referencja do funkcji capability (alias
+        // `let f = read_file;`, przekazanie jako argument) też
+        // jest użyciem: bez tego alias omijał deklarację.
+        Expr::Var(name) => {
+            if let Some((_, cap)) = CAPABILITY_CALLS.iter().find(|(n, _)| n == name) {
+                if !caps.iter().any(|c| c == cap) {
+                    return Err(format!(
+                        "capability error: '{name}' requires declared capability '{cap}'"
+                    ));
+                }
+            }
+        }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let Part::Expr(inner) = part {
+                    check_capabilities_expr(inner, caps, shapes)?;
+                }
+            }
+        }
         Expr::Call(name, args) => {
             if let Some((_, cap)) = CAPABILITY_CALLS.iter().find(|(n, _)| n == name) {
                 if !caps.iter().any(|c| c == cap) {
@@ -4772,6 +4878,42 @@ fn capability_helper(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Wywołania capability używane w programie (bez własnych funkcji
+/// o tych nazwach): do helperów Rust i odmowy dla języków bez nich.
+pub(crate) fn capability_calls_used(program: &Program) -> Vec<&'static str> {
+    let called = called_names(program);
+    let user_defined: HashSet<&str> = program
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Function(f) => Some(f.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    CAPABILITY_CALLS
+        .iter()
+        .filter(|(name, _)| called.contains(*name) && !user_defined.contains(name))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// Dokleja implementacje helperów capability do wygenerowanego
+/// Rusta (inaczej read_file/exec_cmd były niezdefiniowane).
+pub(crate) fn append_capability_helpers(program: &Program, rust: String) -> String {
+    let helpers: Vec<&str> = capability_calls_used(program)
+        .iter()
+        .filter_map(|name| capability_helper(name))
+        .collect();
+    if helpers.is_empty() {
+        rust
+    } else {
+        format!(
+            "// MOULD capability helpers (declared permissions only)\n{}\n{rust}",
+            helpers.join("\n")
+        )
+    }
+}
+
 fn called_names(program: &Program) -> HashSet<String> {
     fn from_expr(e: &Expr, out: &mut HashSet<String>) {
         match e {
@@ -4818,6 +4960,18 @@ fn called_names(program: &Program) -> HashSet<String> {
                 }
             }
             Expr::Lambda { body, .. } => from_stmts(body, out),
+            // Referencja-alias i interpolacja też są użyciem nazwy
+            // (helper capability musi trafić do wygenerowanego kodu).
+            Expr::Var(name) => {
+                out.insert(name.clone());
+            }
+            Expr::Interp(parts) => {
+                for part in parts {
+                    if let Part::Expr(inner) = part {
+                        from_expr(inner, out);
+                    }
+                }
+            }
             Expr::Range { start, end, step } => {
                 from_expr(start, out);
                 from_expr(end, out);
@@ -4899,6 +5053,11 @@ fn called_names(program: &Program) -> HashSet<String> {
         match item {
             Item::Function(f) => from_stmts(&f.body, &mut out),
             Item::Class(c) => {
+                for field in &c.fields {
+                    if let Some(default) = &field.default {
+                        from_expr(default, &mut out);
+                    }
+                }
                 if let Some(ctor) = &c.ctor {
                     from_stmts(&ctor.body, &mut out);
                 }
@@ -4943,6 +5102,14 @@ fn compile_resolved(resolved: (Program, SourceInfo, ShapeFields)) -> Result<Stri
         match item {
             Item::Function(f) => check_capabilities_stmts(&f.body, &info.capabilities, &shapes)?,
             Item::Class(c) => {
+                // Domyślne wartości pól też wykonują kod przy
+                // konstrukcji: bez tego read_file w polu klasy
+                // omijał deklarację capability.
+                for field in &c.fields {
+                    if let Some(default) = &field.default {
+                        check_capabilities_expr(default, &info.capabilities, &shapes)?;
+                    }
+                }
                 if let Some(ctor) = &c.ctor {
                     check_capabilities_stmts(&ctor.body, &info.capabilities, &shapes)?;
                 }
@@ -4980,28 +5147,7 @@ fn compile_resolved(resolved: (Program, SourceInfo, ShapeFields)) -> Result<Stri
         ))));
     }
     let rust = crate::generate(&program, Language::Rust).map_err(|e| e.to_string())?;
-    let called = called_names(&program);
-    let user_defined: HashSet<&str> = program
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            Item::Function(f) => Some(f.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    let helpers: Vec<&str> = CAPABILITY_CALLS
-        .iter()
-        .filter(|(name, _)| called.contains(*name) && !user_defined.contains(name))
-        .filter_map(|(name, _)| capability_helper(name))
-        .collect();
-    Ok(if helpers.is_empty() {
-        rust
-    } else {
-        format!(
-            "// MOULD capability helpers (declared permissions only)\n{}\n{rust}",
-            helpers.join("\n")
-        )
-    })
+    Ok(rust)
 }
 
 /// Frontend Translations: źródło MOULD -> IR z walidacją kształtów,
@@ -5043,6 +5189,12 @@ fn finish_program(resolved: (Program, SourceInfo, ShapeFields)) -> Result<Progra
                     .map_err(|e| Error::msg(&e))?;
             }
             Item::Class(c) => {
+                for field in &c.fields {
+                    if let Some(default) = &field.default {
+                        check_capabilities_expr(default, &info.capabilities, &shapes)
+                            .map_err(|e| Error::msg(&e))?;
+                    }
+                }
                 if let Some(ctor) = &c.ctor {
                     check_capabilities_stmts(&ctor.body, &info.capabilities, &shapes)
                         .map_err(|e| Error::msg(&e))?;
@@ -5094,6 +5246,14 @@ fn esc(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            // Znaki sterujące i separatory linii: \u{...} zamiast
+            // surowych bajtów w wygenerowanym źródle MOULD.
+            c if (c as u32) < 0x20
+                || c as u32 == 0x7f
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}') =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -5309,7 +5469,32 @@ fn stmt(s: &Stmt, indent: usize) -> Result<String, Error> {
             Some(o) => format!("{pad}{}.{} {o}= {};\n", expr(target)?, field, expr(value)?),
             None => format!("{pad}{}.{} = {};\n", expr(target)?, field, expr(value)?),
         },
-        Stmt::Comment(text) => format!("{pad}// {}\n", text.trim_start_matches(['/', '#', ' '])),
+        Stmt::Comment(text) => {
+            // Komentarz z IR nie może wstrzyknąć nowej linii kodu
+            // do wygenerowanego MOULD (LF/CR/U+2028/bidi).
+            let clean: String = text
+                .trim_start_matches(['/', '#', ' '])
+                .chars()
+                .map(|c| {
+                    if (c as u32) < 0x20
+                        || c as u32 == 0x7f
+                        || matches!(
+                            c,
+                            '\u{2028}'
+                                | '\u{2029}'
+                                | '\u{85}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2066}'..='\u{2069}'
+                        )
+                    {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            format!("{pad}// {clean}\n")
+        }
     })
 }
 
@@ -5340,12 +5525,26 @@ fn function(f: &Function, indent: usize) -> Result<String, Error> {
 /// klasy bez metod jako kształty `mould`, manifest z capability
 /// wykrytymi z wywołań read_file/write_file/exec_cmd/net_fetch).
 pub fn emit_mould(program: &Program) -> Result<String, Error> {
+    // Ta sama walidacja IR co dla pozostałych języków: ręcznie
+    // zbudowane IR nie wstrzyknie kodu przez identyfikatory/
+    // operatory ani nie przepełni stosu emittera.
+    crate::emit::validate_program(program)?;
     let mut out = String::new();
     // Capability z wywołań w programie -> manifest w źródle.
+    // Własna funkcja o nazwie read_file to nie builtin: bez tego
+    // tłumaczenie dopisywało uprawnienie fs_read (pranie capability).
     let called = called_names(program);
+    let user_defined: HashSet<&str> = program
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Function(f) => Some(f.name.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut caps: Vec<&str> = Vec::new();
     for (name, cap) in CAPABILITY_CALLS {
-        if called.contains(*name) && !caps.contains(cap) {
+        if called.contains(*name) && !user_defined.contains(name) && !caps.contains(cap) {
             caps.push(cap);
         }
     }
@@ -5416,6 +5615,9 @@ pub fn emit_mould(program: &Program) -> Result<String, Error> {
     }
     if out.trim().is_empty() {
         out.push('\n');
+    }
+    if out.len() > crate::MAX_OUTPUT_BYTES {
+        return Err(Error::msg("output too large"));
     }
     Ok(out)
 }

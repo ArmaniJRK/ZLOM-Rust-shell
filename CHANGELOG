@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Hardening wszystkich aplikacji + Windows polish: ZLOM względny
+  PATH/mux gość/pluginy/flash confirm/sandbox fd/session env;
+  RDZA/COLA sandbox natywnego buildera, dyrektywy build.rs,
+  SHA-256 modułów i SWAPSRV deps, limity crates.io, chimera/
+  autopsy/maltego testy i escaping; SWAPSRV własność modułów,
+  podpis moduł+wersja+body, smuggling, rate limit; MOULD
+  capability bez obejść; Translations walidacja emit MOULD.
+  Windows: cargo check x86_64-pc-windows-gnu wszędzie, jasna
+  degradacja mux/TUI/sandbox. SECURITY.md (+EN) zaktualizowane.
+
 - Android-tools w ZLOM i COLA: builtiny `android`/`flash`/`serial`
   (adb/fastboot z android-tools, heimdall, usb_modeswitch,
   putty/plink, picocom/minicom/screen), wykrywanie urządzeń

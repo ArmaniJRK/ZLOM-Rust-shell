@@ -249,11 +249,41 @@ fn translate_downloaded(out: &str, body: &[u8]) {
     match translations::to_rust(&source, lang) {
         Ok(rust) => {
             let rs = format!("{}.rs", out.rsplit_once('.').map(|(a, _)| a).unwrap_or(out));
-            fs::write(&rs, rust).unwrap_or_else(|e| fail(e.to_string()));
+            write_download(&rs, rust.as_bytes()).unwrap_or_else(|e| fail(e));
             println!("translate: {out} -> {rs} (auto-tłumaczenie na Rust)");
         }
         Err(e) => fail(format!("translate: {e}")),
     }
+}
+
+/// Zapis pobranego artefaktu bez podążania za symlinkiem:
+/// podstawiony link w katalogu roboczym nie przekieruje zapisu.
+fn write_download(path: &str, data: &[u8]) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    if path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{}: symlink/nie-zwykły plik odrzucony",
+            path.display()
+        ));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        opts.custom_flags(0o400_000 | 0o4000);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        opts.custom_flags(0x0100 | 0o4000);
+    }
+    use std::io::Write as _;
+    let mut file = opts.open(&path).map_err(|e| e.to_string())?;
+    file.write_all(data).map_err(|e| e.to_string())
 }
 
 fn fail(msg: String) -> ! {
@@ -301,10 +331,7 @@ fn main() {
             if cfg.token.as_deref().map(|t| t.len() < 16).unwrap_or(false) {
                 eprintln!("swapsrv: UWAGA token krótszy niż 16 znaków");
             }
-            if !cfg.bind.starts_with("127.0.0.1")
-                && !cfg.bind.starts_with("[::1]")
-                && cfg.token.is_none()
-                && cfg.users.is_empty()
+            if !swapsrv::bind_is_loopback(&cfg.bind) && cfg.token.is_none() && cfg.users.is_empty()
             {
                 fail("bind poza localhost wymaga tokenu albo użytkowników w configu".into());
             }
@@ -416,23 +443,36 @@ fn main() {
             ) {
                 Ok(r) if r.status == 200 => {
                     let sha = swapsrv::sha256::sha256_hex(&r.body);
-                    if let Some(expected) = r.header("X-Sha256") {
-                        if expected != sha {
-                            fail(format!(
-                                "SHA-256 niezgodne: serwer {expected}, pobrane {sha}"
-                            ));
-                        }
+                    // Brak nagłówka = brak weryfikacji integralności:
+                    // prawdziwy SWAPSRV zawsze go wysyła.
+                    match r.header("X-Sha256") {
+                        Some(expected) if expected == sha => {}
+                        Some(expected) => fail(format!(
+                            "SHA-256 niezgodne: serwer {expected}, pobrane {sha}"
+                        )),
+                        None => fail("serwer nie wysłał X-Sha256, odmawiam pobrania".into()),
                     }
                     let out = args.output.clone().unwrap_or_else(|| {
                         r.header("Content-Disposition")
                             .and_then(|h| h.split("filename=\"").nth(1))
                             .and_then(|s| s.split('"').next())
                             .map(|f| f.rsplit(['/', '\\']).next().unwrap_or("module.bin"))
-                            .filter(|f| !f.is_empty() && *f != "." && *f != "..")
+                            // Nazwa z serwera: tylko bezpieczna nazwa
+                            // pliku (nie ".bashrc"/"swapsrv.rdza" z kropką
+                            // na początku ani znaki specjalne).
+                            .filter(|f| {
+                                !f.starts_with('.')
+                                    && f.len() <= 128
+                                    && !f.contains("..")
+                                    && f.chars().all(|c| {
+                                        c.is_ascii_alphanumeric()
+                                            || matches!(c, '.' | '-' | '_' | '+')
+                                    })
+                            })
                             .unwrap_or("module.bin")
                             .to_string()
                     });
-                    fs::write(&out, &r.body).unwrap_or_else(|e| fail(e.to_string()));
+                    write_download(&out, &r.body).unwrap_or_else(|e| fail(e));
                     // Bit wykonywalności tylko na jawne życzenie użytkownika.
                     #[cfg(unix)]
                     if args.executable {
@@ -476,7 +516,19 @@ fn main() {
             } else {
                 fail("usage: swapsrv put <plik> --name NAZWA --version WERSJA [--force]".into());
             };
-            let data = fs::read(&file).unwrap_or_else(|e| fail(e.to_string()));
+            let data = {
+                let meta = fs::metadata(&file).unwrap_or_else(|e| fail(e.to_string()));
+                if !meta.is_file() {
+                    fail(format!("{file}: nie jest zwykłym plikiem"));
+                }
+                if meta.len() > 64 * 1024 * 1024 {
+                    fail(format!(
+                        "{file}: {} B przekracza limit serwera 64 MiB",
+                        meta.len()
+                    ));
+                }
+                fs::read(&file).unwrap_or_else(|e| fail(e.to_string()))
+            };
             let base = PathBuf::from(&file)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -522,7 +574,7 @@ fn main() {
                 if !key.is_empty() {
                     headers.push((
                         "X-Signature",
-                        format!("hmac-sha256:{}", swapsrv::hmac_sha256_hex(&key, &data)),
+                        swapsrv::artifact_signature(&key, &name, &version, &data),
                     ));
                 }
             } else if let Some(sig) = &args.signature {

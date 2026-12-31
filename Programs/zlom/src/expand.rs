@@ -27,19 +27,33 @@ enum Expanded {
 /// Rozwija słowo do listy pól (argumentów). Może dać zero pól,
 /// np. samo `$NIE_ISTNIEJE` bez cudzysłowu.
 pub fn expand_word(shell: &mut Shell, word: &Word) -> Vec<String> {
+    const MAX_FIELDS: usize = 100_000;
+    const MAX_FIELD_BYTES: usize = 64 * 1024 * 1024;
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     for variant in brace_expand(word) {
         let fields = expand_fields(shell, &variant);
         for field in fields {
-            if field.glob && has_glob_chars(&field.text) {
+            let values = if field.glob && has_glob_chars(&field.text) {
                 let matches = glob(&field.text);
                 if matches.is_empty() {
-                    out.push(field.text);
+                    vec![field.text]
                 } else {
-                    out.extend(matches);
+                    matches
                 }
             } else {
-                out.push(field.text);
+                vec![field.text]
+            };
+            for value in values {
+                total_bytes = total_bytes.saturating_add(value.len());
+                if out.len() >= MAX_FIELDS || total_bytes > MAX_FIELD_BYTES {
+                    set_expand_error(
+                        shell,
+                        "ekspansja przekracza limit pól/rozmiaru argumentów".to_string(),
+                    );
+                    return out;
+                }
+                out.push(value);
             }
         }
     }
@@ -291,7 +305,9 @@ fn ifs_joiner(shell: &Shell) -> String {
 /// (albo brak pliku, np. Android) = None i tylda zostaje literalna,
 /// jak w bashu dla nieznanego użytkownika.
 fn user_home(user: &str) -> Option<String> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    let passwd =
+        crate::secure_io::read_capped_string(std::path::Path::new("/etc/passwd"), 4 * 1024 * 1024)
+            .ok()?;
     for line in passwd.lines() {
         let mut fields = line.split(':');
         if fields.next() == Some(user) {
@@ -1653,20 +1669,61 @@ fn collect_subdirs(
 pub fn pattern_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    match_here(&p, 0, &t, 0, 0)
+    let mut failed = std::collections::HashSet::new();
+    match_here(&p, 0, &t, 0, 0, &mut failed)
 }
 
-fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize, depth: usize) -> bool {
+type PatternMemo = std::collections::HashSet<(usize, usize, usize, usize, usize, usize, usize)>;
+
+fn match_here(
+    p: &[char],
+    mut pi: usize,
+    t: &[char],
+    mut ti: usize,
+    depth: usize,
+    failed: &mut PatternMemo,
+) -> bool {
     if depth >= 64 {
         return false;
     }
+    // Memoizacja porażek (wzorzec, pi, ti, depth): bez niej wzorzec
+    // typu *a*a*a*...b na długim tekście jest wykładniczy.
+    let memo_key = (
+        p.as_ptr() as usize,
+        p.len(),
+        pi,
+        t.as_ptr() as usize,
+        t.len(),
+        ti,
+        depth,
+    );
+    if failed.contains(&memo_key) {
+        return false;
+    }
+    let result = match_here_inner(p, &mut pi, t, &mut ti, depth, failed);
+    if !result {
+        failed.insert(memo_key);
+    }
+    result
+}
+
+fn match_here_inner(
+    p: &[char],
+    pi: &mut usize,
+    t: &[char],
+    ti: &mut usize,
+    depth: usize,
+    failed: &mut PatternMemo,
+) -> bool {
+    let mut pi = *pi;
+    let mut ti = *ti;
     while pi < p.len() {
         // extglob: ?(...) *(...) +(...) @(...) !(...) z alternatywami |.
         // Działa w globie, case i [[ == ]] (wszystkie idą przez ten
         // matcher). Zagnieżdżenie i klasy [...] w środku są obsługiwane.
         if matches!(p[pi], '?' | '*' | '+' | '@' | '!') && p.get(pi + 1) == Some(&'(') {
             if let Some((alternatives, next_pi)) = parse_extglob(p, pi) {
-                return match_extglob(p[pi], &alternatives, p, next_pi, t, ti, depth);
+                return match_extglob(p[pi], &alternatives, p, next_pi, t, ti, depth, failed);
             }
             // Brak zamykającego ): znak jest literalny (jak w bashu
             // dla niekompletnego extgloba wzorzec po prostu nie pasuje
@@ -1681,7 +1738,7 @@ fn match_here(p: &[char], mut pi: usize, t: &[char], mut ti: usize, depth: usize
                     return true;
                 }
                 for skip in ti..=t.len() {
-                    if match_here(p, pi, t, skip, depth + 1) {
+                    if match_here(p, pi, t, skip, depth + 1, failed) {
                         return true;
                     }
                 }
@@ -1805,10 +1862,11 @@ fn extglob_alt_matches(
     ti: usize,
     end: usize,
     depth: usize,
+    failed: &mut PatternMemo,
 ) -> bool {
     alternatives
         .iter()
-        .any(|alt| match_here(alt, 0, &t[ti..end], 0, depth + 1))
+        .any(|alt| match_here(alt, 0, &t[ti..end], 0, depth + 1, failed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1820,21 +1878,44 @@ fn match_extglob(
     t: &[char],
     ti: usize,
     depth: usize,
+    failed: &mut PatternMemo,
 ) -> bool {
     if depth >= 64 {
         return false;
     }
     match op {
-        '@' => match_extglob_repeat(alternatives, 1, Some(1), p, rest_pi, t, ti, 0, depth),
-        '?' => match_extglob_repeat(alternatives, 0, Some(1), p, rest_pi, t, ti, 0, depth),
-        '*' => match_extglob_repeat(alternatives, 0, None, p, rest_pi, t, ti, 0, depth),
-        '+' => match_extglob_repeat(alternatives, 1, None, p, rest_pi, t, ti, 0, depth),
+        '@' => match_extglob_repeat(
+            alternatives,
+            1,
+            Some(1),
+            p,
+            rest_pi,
+            t,
+            ti,
+            0,
+            depth,
+            failed,
+        ),
+        '?' => match_extglob_repeat(
+            alternatives,
+            0,
+            Some(1),
+            p,
+            rest_pi,
+            t,
+            ti,
+            0,
+            depth,
+            failed,
+        ),
+        '*' => match_extglob_repeat(alternatives, 0, None, p, rest_pi, t, ti, 0, depth, failed),
+        '+' => match_extglob_repeat(alternatives, 1, None, p, rest_pi, t, ti, 0, depth, failed),
         '!' => {
             // !(wzorce): dowolny fragment, który NIE pasuje w całości
             // do żadnej alternatywy; reszta wzorca musi pasować dalej.
             for end in ti..=t.len() {
-                if !extglob_alt_matches(alternatives, t, ti, end, depth)
-                    && match_here(p, rest_pi, t, end, depth + 1)
+                if !extglob_alt_matches(alternatives, t, ti, end, depth, failed)
+                    && match_here(p, rest_pi, t, end, depth + 1, failed)
                 {
                     return true;
                 }
@@ -1856,6 +1937,7 @@ fn match_extglob_repeat(
     ti: usize,
     count: usize,
     depth: usize,
+    failed: &mut PatternMemo,
 ) -> bool {
     if depth >= 64 {
         return false;
@@ -1871,11 +1953,11 @@ fn match_extglob_repeat(
                 // alternatywą.
                 continue;
             }
-            if extglob_alt_matches(alternatives, t, ti, end, depth) {
+            if extglob_alt_matches(alternatives, t, ti, end, depth, failed) {
                 if end == ti {
                     // Pusta alternatywa: liczy się jako jedno
                     // powtórzenie, dalej tylko reszta wzorca.
-                    if count + 1 >= min && match_here(p, rest_pi, t, ti, depth + 1) {
+                    if count + 1 >= min && match_here(p, rest_pi, t, ti, depth + 1, failed) {
                         return true;
                     }
                     continue;
@@ -1890,13 +1972,14 @@ fn match_extglob_repeat(
                     end,
                     count + 1,
                     depth + 1,
+                    failed,
                 ) {
                     return true;
                 }
             }
         }
     }
-    count >= min && match_here(p, rest_pi, t, ti, depth + 1)
+    count >= min && match_here(p, rest_pi, t, ti, depth + 1, failed)
 }
 
 /// Klasa znaków `[...]` od pozycji `pi` (znak `[`), z klasami POSIX
@@ -2078,6 +2161,13 @@ mod tests {
         assert!(pattern_match("[[:digit:]]+", "5+"));
         assert!(pattern_match(r"\*", "*"));
         assert!(!pattern_match(r"\*", "x"));
+    }
+
+    #[test]
+    fn pathological_glob_is_memoized() {
+        let text = "a".repeat(80);
+        assert!(!pattern_match("*a*a*a*a*a*a*a*a*b", &text));
+        assert!(pattern_match("*a*a*a*a*a*a*a*a*", &text));
     }
 
     #[test]

@@ -50,43 +50,21 @@ fn home_of(shell: Option<&Shell>) -> String {
         .unwrap_or_else(|| ".".into())
 }
 
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
-}
-
 fn find_tool(shell: Option<&Shell>, name: &str) -> Option<PathBuf> {
-    if let Some(shell) = shell {
-        if let Some(p) = crate::builtins::find_in_path(shell, name) {
-            return Some(p);
-        }
-    } else if let Ok(path_var) = std::env::var("PATH") {
-        for dir in path_var.split(':').filter(|d| d.starts_with('/')) {
-            let candidate = Path::new(dir).join(name);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
-        }
+    // Tylko PATH (bezwzględne wpisy) i katalogi względem binarki zlom.
+    // Nigdy cwd: `doctor` w cudzym repo nie może wykonać podstawionego
+    // Programs/rdza/target/release/rdza przez samo sprawdzenie wersji.
+    let path_var = shell
+        .and_then(|s| s.get_var("PATH").map(|v| v.to_string()))
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    if let Some(path) = crate::secure_io::resolve_program(name, &path_var)
+        .filter(|path| crate::secure_io::trusted_executable(path))
+    {
+        return Some(path);
     }
-    // Bundlowane programy z repo: szukamy w górę od exe i cwd.
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            roots.push(parent.to_path_buf());
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
     let rels = [
         format!("Programs/rdza/target/release/{name}"),
         format!("Programs/swapsrv/target/release/{name}"),
@@ -97,33 +75,37 @@ fn find_tool(shell: Option<&Shell>, name: &str) -> Option<PathBuf> {
         format!("../rdza/target/release/{name}"),
         format!("../swapsrv/target/release/{name}"),
         format!("../../Translations/target/release/{name}"),
+        name.to_string(),
     ];
-    for root in roots {
-        let mut dir = root.as_path();
-        for _ in 0..6 {
-            for rel in &rels {
-                let candidate = dir.join(rel);
-                if is_executable(&candidate) {
+    for _ in 0..6 {
+        for rel in &rels {
+            for candidate_name in crate::os::exe_candidates(rel) {
+                let candidate = dir.join(candidate_name);
+                if crate::secure_io::trusted_executable(&candidate) {
                     return Some(candidate);
                 }
             }
-            match dir.parent() {
-                Some(parent) => dir = parent,
-                None => break,
-            }
+        }
+        if !dir.pop() {
+            break;
         }
     }
     None
 }
 
 fn tool_version(path: &Path) -> Option<String> {
-    let output = std::process::Command::new(path)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let mut command = std::process::Command::new(path);
+    command.arg("--version").stdin(std::process::Stdio::null());
+    let output =
+        crate::secure_io::run_captured(&mut command, Duration::from_secs(5), 64 * 1024).ok()?;
+    if output.timed_out {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next().unwrap_or("").trim().to_string();
+    let line = crate::secure_io::sanitize_one_line(text.lines().next().unwrap_or("").trim())
+        .chars()
+        .take(256)
+        .collect::<String>();
     if line.is_empty() {
         None
     } else {
@@ -145,12 +127,18 @@ fn mode_of(_path: &Path) -> Option<u32> {
 
 fn disk_free_kb(path: &Path) -> Option<(u64, u64)> {
     // df -kP <path>: Filesystem 1024-blocks Used Available Capacity Mounted
-    let output = std::process::Command::new("df")
+    let df = crate::secure_io::resolve_program_env("df")
+        .filter(|path| crate::secure_io::trusted_executable(path))?;
+    let mut command = std::process::Command::new(df);
+    command
         .args(["-kP"])
         .arg(path)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
+        .stdin(std::process::Stdio::null());
+    let output =
+        crate::secure_io::run_captured(&mut command, Duration::from_secs(5), 64 * 1024).ok()?;
+    if output.timed_out {
+        return None;
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.lines().nth(1)?;
     let fields: Vec<&str> = line.split_whitespace().collect();
@@ -250,7 +238,14 @@ fn has_symlink_ancestor(home: &Path, path: &Path) -> bool {
 fn set_mode(path: &Path, mode: u32) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Nie chmodujemy przez symlink ani cudzych plików.
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || meta.uid() != crate::sys::getuid() {
+            return false;
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).is_ok()
             && mode_of(path) == Some(mode)
     }
@@ -357,14 +352,52 @@ fn doctor_dir(home: &Path, rel: &str, private: bool, fix: bool) -> Check {
                     "usuń symlink ręcznie, jeśli to nie zamierzone",
                 );
             }
-            match std::fs::create_dir_all(&path) {
+            // Tworzenie krok po kroku: każdy brakujący katalog powstaje
+            // z docelowym trybem, istniejący symlink przerywa naprawę.
+            let create_result = (|| -> std::io::Result<()> {
+                let mut current = home.to_path_buf();
+                for component in Path::new(rel).components() {
+                    if let std::path::Component::Normal(part) = component {
+                        current.push(part);
+                        match path_kind(&current) {
+                            PathKind::Dir => {}
+                            PathKind::Missing => {
+                                if private {
+                                    crate::secure_io::ensure_private_dir(&current)?;
+                                } else {
+                                    let mut builder = std::fs::DirBuilder::new();
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::DirBuilderExt;
+                                        builder.mode(0o755);
+                                    }
+                                    builder.create(&current)?;
+                                }
+                                if path_kind(&current) != PathKind::Dir {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        "katalog zamieniony w trakcie tworzenia",
+                                    ));
+                                }
+                            }
+                            _ => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "ścieżka nie jest katalogiem",
+                                ))
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            match create_result {
                 Ok(()) => {
                     let target = if private {
                         0o700
                     } else {
                         mode_of(&path).unwrap_or(0o755) & !0o022
                     };
-                    let _ = set_mode(&path, target);
                     check(
                         &label,
                         Status::Ok,
@@ -490,7 +523,10 @@ fn doctor_private_files(home: &Path, fix: bool) -> Option<Check> {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.filter_map(|e| e.ok()) {
+        for entry in entries.take(4096).filter_map(|e| e.ok()) {
+            if total >= 4096 {
+                break;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             let wanted = if suffix.starts_with('.') {
                 name.ends_with(suffix)
@@ -548,13 +584,29 @@ fn doctor_private_files(home: &Path, fix: bool) -> Option<Check> {
 /// tylko sockety (nie zwykłe pliki ani symlinki) i ich tokeny,
 /// po ponownym sprawdzeniu tuż przed usunięciem.
 fn doctor_mux_sockets(home: &Path, fix: bool) -> Check {
+    if !crate::os::capabilities().mux {
+        return check(
+            "sockety mux",
+            Status::Ok,
+            format!(
+                "mux niedostępny na tej platformie ({}); nie sprawdzam socketów unixowych",
+                crate::os::capabilities_summary()
+            ),
+            "",
+        );
+    }
     let dir = home.join(".zlom").join("mux");
     let mut live = 0usize;
     let mut stale: Vec<PathBuf> = Vec::new();
     let mut other = 0usize;
     if path_kind(&dir) == PathKind::Dir {
         if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.filter_map(|e| e.ok()) {
+            // Cap sond: każdy martwy/żywy socket może czekać 300 ms.
+            for entry in entries.take(512).filter_map(|e| e.ok()) {
+                if live + stale.len() + other >= 128 {
+                    other += 1;
+                    break;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
                 if !name.ends_with(".sock") {
                     continue;
@@ -704,6 +756,13 @@ fn doctor_checks_at(home_path: &Path, shell: Option<&Shell>, fix: bool) -> Vec<C
         )),
     }
 
+    checks.push(check(
+        "możliwości platformy",
+        Status::Ok,
+        crate::os::capabilities_summary(),
+        "",
+    ));
+
     // Programy środowiska RDZA
     for (name, required) in [
         ("zlom", true),
@@ -820,20 +879,29 @@ fn doctor_checks_at(home_path: &Path, shell: Option<&Shell>, fix: bool) -> Vec<C
         ));
     } else {
         let mut bad: Vec<String> = Vec::new();
-        for dir in path_var.split(':') {
+        for dir in crate::os::split_path_list(&path_var).into_iter().take(256) {
             if dir.is_empty() {
                 bad.push("(pusty wpis = cwd)".into());
-            } else if !dir.starts_with('/') {
-                bad.push(format!("względny: {dir}"));
+            } else if !crate::os::path_entry_is_absolute(dir) {
+                bad.push(format!(
+                    "względny: {}",
+                    crate::secure_io::sanitize_one_line(dir)
+                ));
             } else if !Path::new(dir).is_dir() {
-                bad.push(format!("brak katalogu: {dir}"));
+                bad.push(format!(
+                    "brak katalogu: {}",
+                    crate::secure_io::sanitize_one_line(dir)
+                ));
+            }
+            if bad.len() >= 16 {
+                break;
             }
         }
         if bad.is_empty() {
             checks.push(check(
                 "PATH",
                 Status::Ok,
-                format!("{} wpisów", path_var.split(':').count()),
+                format!("{} wpisów", crate::os::split_path_list(&path_var).len()),
                 "",
             ));
         } else {
@@ -992,9 +1060,19 @@ pub fn cmd_doctor(
     } else {
         let _ = writeln!(out, "ZLOM Doctor — środowisko RDZA");
         for c in &checks {
-            let _ = writeln!(out, "[{}] {}: {}", c.status.label(), c.name, c.detail);
+            let _ = writeln!(
+                out,
+                "[{}] {}: {}",
+                c.status.label(),
+                crate::secure_io::sanitize_one_line(&c.name),
+                crate::secure_io::sanitize_one_line(&c.detail)
+            );
             if c.status != Status::Ok && !c.fix.is_empty() {
-                let _ = writeln!(out, "       naprawa: {}", c.fix);
+                let _ = writeln!(
+                    out,
+                    "       naprawa: {}",
+                    crate::secure_io::sanitize_one_line(&c.fix)
+                );
             }
         }
         let _ = writeln!(
@@ -1038,9 +1116,12 @@ fn snapshot(paths: &[PathBuf], recursive: bool) -> BTreeMap<PathBuf, FileStamp> 
                         modified: meta.modified().ok(),
                     },
                 );
-                if recursive && meta.is_dir() {
+                if recursive && meta.is_dir() && !meta.file_type().is_symlink() {
                     if let Ok(entries) = std::fs::read_dir(&path) {
-                        for entry in entries.filter_map(|e| e.ok()) {
+                        for entry in entries.take(20000).filter_map(|e| e.ok()) {
+                            if stack.len() + map.len() >= 20000 {
+                                break;
+                            }
                             stack.push(entry.path());
                         }
                     }
@@ -1204,9 +1285,20 @@ pub struct WatchOptions {
 }
 
 pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if opts.paths.is_empty() {
-        let _ = writeln!(err, "zlom: watch: podaj ścieżkę");
+    if opts.paths.is_empty() || opts.paths.len() > 1024 {
+        let _ = writeln!(err, "zlom: watch: podaj 1..1024 ścieżek");
         return 2;
+    }
+    // Zakresy chronią przed busy-loop (0 ms), przepełnieniem poll i32
+    // i debounce dłuższym niż cały timeout.
+    let interval_ms = opts.interval_ms.clamp(10, 60_000);
+    let debounce_ms = opts.debounce_ms.min(60_000);
+    if opts.command.is_some() && crate::os::is_windows() {
+        let _ = writeln!(
+            err,
+            "zlom: watch --exec: brak /bin/sh na Windows; monitorowanie bez komendy działa,              komendę uruchom w WSL/Termux"
+        );
+        return 126;
     }
     #[cfg(target_os = "linux")]
     let ino = if opts.polling {
@@ -1222,7 +1314,7 @@ pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) 
         "watch ({backend}): {}",
         opts.paths
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| crate::secure_io::sanitize_one_line(&p.to_string_lossy()))
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -1236,14 +1328,24 @@ pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) 
                 return 0;
             }
         }
+        let wait_ms = match opts.timeout_secs {
+            Some(timeout) => {
+                let remaining = Duration::from_secs(timeout).saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return 0;
+                }
+                interval_ms.min(remaining.as_millis() as u64)
+            }
+            None => interval_ms,
+        };
         #[cfg(target_os = "linux")]
         if let Some(ino) = &ino {
-            ino.wait_event(opts.interval_ms as i32);
+            ino.wait_event(wait_ms.min(i32::MAX as u64) as i32);
         } else {
-            std::thread::sleep(Duration::from_millis(opts.interval_ms));
+            std::thread::sleep(Duration::from_millis(wait_ms));
         }
         #[cfg(not(target_os = "linux"))]
-        std::thread::sleep(Duration::from_millis(opts.interval_ms));
+        std::thread::sleep(Duration::from_millis(wait_ms));
         let next = snapshot(&opts.paths, opts.recursive);
         let changed = diff_snapshots(&current, &next);
         if changed.is_empty() {
@@ -1251,8 +1353,16 @@ pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) 
             continue;
         }
         // Debounce: czekaj aż zmiany ucichną.
-        if opts.debounce_ms > 0 {
-            std::thread::sleep(Duration::from_millis(opts.debounce_ms));
+        if debounce_ms > 0 {
+            let sleep_ms = match opts.timeout_secs {
+                Some(timeout) => debounce_ms.min(
+                    Duration::from_secs(timeout)
+                        .saturating_sub(start.elapsed())
+                        .as_millis() as u64,
+                ),
+                None => debounce_ms,
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
         }
         let settled = snapshot(&opts.paths, opts.recursive);
         let changed = diff_snapshots(&current, &settled);
@@ -1261,8 +1371,12 @@ pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) 
             continue;
         }
         events += 1;
-        for path in &changed {
-            let _ = writeln!(out, "zmiana: {}", path.display());
+        for path in changed.iter().take(1000) {
+            let _ = writeln!(
+                out,
+                "zmiana: {}",
+                crate::secure_io::sanitize_one_line(&path.to_string_lossy())
+            );
         }
         let _ = out.flush();
         if let Some(command) = &opts.command {
@@ -1326,17 +1440,49 @@ pub fn cmd_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
                 let _ = writeln!(out, "watch <ścieżka...> [--exec KOMENDA] [--interval MS] [--debounce MS] [-r] [--polling] [--max-events N] [--timeout S]\n  monitoruje pliki (inotify, fallback polling), po zmianie uruchamia komendę ($ZLOM_WATCH_PATH)");
                 return 0;
             }
-            "--exec" | "-e" => opts.command = take(&mut i),
-            "--interval" => {
-                opts.interval_ms = take(&mut i).and_then(|v| v.parse().ok()).unwrap_or(500)
+            "--exec" | "-e" => {
+                opts.command = take(&mut i);
+                if opts.command.is_none()
+                    || opts
+                        .command
+                        .as_deref()
+                        .map(|c| c.len() > 8192)
+                        .unwrap_or(false)
+                {
+                    let _ = writeln!(err, "zlom: watch --exec: podaj komendę (max 8192 B)");
+                    return 2;
+                }
             }
-            "--debounce" => {
-                opts.debounce_ms = take(&mut i).and_then(|v| v.parse().ok()).unwrap_or(200)
-            }
+            "--interval" => match take(&mut i).and_then(|v| v.parse::<u64>().ok()) {
+                Some(value) if (10..=60_000).contains(&value) => opts.interval_ms = value,
+                _ => {
+                    let _ = writeln!(err, "zlom: watch --interval: zakres 10..60000 ms");
+                    return 2;
+                }
+            },
+            "--debounce" => match take(&mut i).and_then(|v| v.parse::<u64>().ok()) {
+                Some(value) if value <= 60_000 => opts.debounce_ms = value,
+                _ => {
+                    let _ = writeln!(err, "zlom: watch --debounce: zakres 0..60000 ms");
+                    return 2;
+                }
+            },
             "-r" | "--recursive" => opts.recursive = true,
             "--polling" => opts.polling = true,
-            "--max-events" => opts.max_events = take(&mut i).and_then(|v| v.parse().ok()),
-            "--timeout" => opts.timeout_secs = take(&mut i).and_then(|v| v.parse().ok()),
+            "--max-events" => match take(&mut i).and_then(|v| v.parse::<usize>().ok()) {
+                Some(value) if (1..=100_000).contains(&value) => opts.max_events = Some(value),
+                _ => {
+                    let _ = writeln!(err, "zlom: watch --max-events: zakres 1..100000");
+                    return 2;
+                }
+            },
+            "--timeout" => match take(&mut i).and_then(|v| v.parse::<u64>().ok()) {
+                Some(value) if (1..=86_400).contains(&value) => opts.timeout_secs = Some(value),
+                _ => {
+                    let _ = writeln!(err, "zlom: watch --timeout: zakres 1..86400 s");
+                    return 2;
+                }
+            },
             "--" => {
                 let rest: Vec<String> = args[i + 1..].to_vec();
                 if !rest.is_empty() {
@@ -1359,9 +1505,39 @@ pub fn cmd_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
 
 pub fn session_dir(shell: Option<&Shell>) -> PathBuf {
     if let Ok(dir) = std::env::var("ZLOM_SESSION_DIR") {
-        return PathBuf::from(dir);
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            return path;
+        }
     }
     PathBuf::from(home_of(shell)).join(".zlom").join("sessions")
+}
+
+/// Czy zmienną wolno zapisać/przywrócić z sesji. Sesja może pochodzić
+/// z rejestru, więc loader/PATH/HOME/edytor nie mogą się przez nią
+/// wstrzyknąć; PATH tylko z samymi bezwzględnymi wpisami.
+fn session_env_allowed(name: &str, value: &str) -> bool {
+    if !crate::config::valid_env_name(name)
+        || name.len() > 128
+        || value.len() > 8192
+        || sensitive_key(name)
+        || sensitive_value(value)
+        || crate::config::dangerous_env_name(name)
+    {
+        return false;
+    }
+    if name == "PATH" {
+        return !crate::guard::path_has_unsafe_entry(value);
+    }
+    !crate::config::untrusted_env_name(name)
+}
+
+fn valid_alias_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && !name.contains('/')
+        && name.chars().all(|c| !c.is_whitespace() && !c.is_control())
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -1448,7 +1624,10 @@ fn unescape(s: &str) -> String {
 pub fn parse_session(text: &str) -> SavedSession {
     let mut session = SavedSession::default();
     let mut block = String::new();
-    for line in text.lines() {
+    for line in text.lines().take(10_000) {
+        if line.len() > 16 * 1024 {
+            continue;
+        }
         let line = line.trim();
         if let Some(name) = line.strip_suffix('{') {
             block = name.trim().to_string();
@@ -1467,15 +1646,21 @@ pub fn parse_session(text: &str) -> SavedSession {
                 .unwrap_or(raw);
             let value = unescape(raw);
             match block.as_str() {
-                "session" if key == "name" => session.name = value,
-                "session" if key == "cwd" => session.cwd = value,
-                "env" => {
+                "session" if key == "name" && value.len() <= 128 => session.name = value,
+                "session" if key == "cwd" && value.len() <= 4096 => session.cwd = value,
+                "env" if session.vars.len() < 512 && key.len() <= 128 && value.len() <= 8192 => {
                     session.vars.insert(key, value);
                 }
-                "aliases" => {
+                "aliases"
+                    if session.aliases.len() < 512
+                        && valid_alias_name(&key)
+                        && value.len() <= 4096 =>
+                {
                     session.aliases.insert(key, value);
                 }
-                "history" => session.history.push(value),
+                "history" if session.history.len() < 1000 && value.len() <= 8192 => {
+                    session.history.push(value)
+                }
                 _ => {}
             }
         }
@@ -1499,19 +1684,34 @@ pub fn cmd_session(
         "list" => {
             let mut names = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
+                for entry in entries.take(4096).filter_map(|e| e.ok()) {
                     let file = entry.file_name().to_string_lossy().to_string();
                     if let Some(name) = file.strip_suffix(".rdza") {
-                        names.push(name.to_string());
+                        if crate::mux::valid_session_name(name) {
+                            names.push(name.to_string());
+                        }
                     }
                 }
             }
             names.sort();
+            names.truncate(1024);
             for name in &names {
                 let _ = writeln!(out, "sesja {name}");
             }
-            for name in crate::mux::list_sessions() {
-                let _ = writeln!(out, "mux {name} (aktywna)");
+            if crate::os::capabilities().mux {
+                for name in crate::mux::list_sessions() {
+                    let _ = writeln!(
+                        out,
+                        "mux {} (aktywna)",
+                        crate::secure_io::sanitize_one_line(&name)
+                    );
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "mux: niedostępny na tej platformie ({})",
+                    crate::os::capabilities_summary()
+                );
             }
             if names.is_empty() {
                 let _ = writeln!(out, "brak zapisanych sesji (session save <nazwa>)");
@@ -1537,45 +1737,42 @@ pub fn cmd_session(
             };
             if let Some(shell) = shell.as_deref() {
                 for (k, v) in &shell.vars {
-                    if shell.exported.contains(k) && !sensitive_key(k) && !sensitive_value(v) {
+                    if shell.exported.contains(k)
+                        && session_env_allowed(k, v)
+                        && session.vars.len() < 512
+                    {
                         session.vars.insert(k.clone(), v.clone());
                     }
                 }
-                session.aliases = shell.aliases.clone();
+                for (k, v) in &shell.aliases {
+                    if valid_alias_name(k) && v.len() <= 4096 && session.aliases.len() < 512 {
+                        session.aliases.insert(k.clone(), v.clone());
+                    }
+                }
                 let start = shell.history.len().saturating_sub(200);
-                session.history = shell.history[start..].to_vec();
+                session.history = shell.history[start..]
+                    .iter()
+                    .filter(|entry| entry.len() <= 8192)
+                    .cloned()
+                    .collect();
             } else {
                 for (k, v) in std::env::vars() {
-                    if !sensitive_key(&k) && !sensitive_value(&v) {
+                    if session_env_allowed(&k, &v) && session.vars.len() < 512 {
                         session.vars.insert(k, v);
                     }
                 }
             }
-            if let Err(e) = std::fs::create_dir_all(&dir) {
+            if let Err(e) = crate::secure_io::ensure_private_dir(&dir) {
                 let _ = writeln!(err, "zlom: session: {e}");
                 return 1;
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            }
             let path = dir.join(format!("{name}.rdza"));
-            // Bez podążania za symlinkiem: usuń istniejący symlink.
-            if std::fs::symlink_metadata(&path)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                let _ = std::fs::remove_file(&path);
-            }
-            match std::fs::write(&path, serialize_session(&session)) {
+            match crate::secure_io::write_private_atomic(
+                &path,
+                serialize_session(&session).as_bytes(),
+                0o600,
+            ) {
                 Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                    }
                     let _ = writeln!(out, "sesja {name} zapisana: {}", path.display());
                     if args.iter().any(|a| a == "--mux") {
                         return crate::mux::run_cli(&[
@@ -1604,7 +1801,27 @@ pub fn cmd_session(
                 return 2;
             }
             let version = args.get(2).cloned().unwrap_or_else(|| "0.1.0".into());
+            if !crate::plugin_api::valid_version(&version) {
+                let _ = writeln!(err, "zlom: session {sub}: zła wersja: {version}");
+                return 2;
+            }
             let path = dir.join(format!("{name}.rdza"));
+            if sub == "publish"
+                && !std::fs::symlink_metadata(&path)
+                    .map(|m| m.is_file() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                let _ = writeln!(err, "zlom: session publish: brak pliku sesji {name}");
+                return 1;
+            }
+            if sub == "fetch"
+                && std::fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                let _ = writeln!(err, "zlom: session fetch: cel jest symlinkiem");
+                return 1;
+            }
             let a: Vec<String> = if sub == "publish" {
                 vec![
                     "put".into(),
@@ -1617,7 +1834,7 @@ pub fn cmd_session(
                     "rdza-package".into(),
                 ]
             } else {
-                if let Err(e) = std::fs::create_dir_all(&dir) {
+                if let Err(e) = crate::secure_io::ensure_private_dir(&dir) {
                     let _ = writeln!(err, "zlom: session: {e}");
                     return 1;
                 }
@@ -1631,7 +1848,40 @@ pub fn cmd_session(
                     path.to_string_lossy().into_owned(),
                 ]
             };
-            match std::process::Command::new("swapsrv").args(&a).status() {
+            let Some(swapsrv) = find_tool(shell.as_deref(), "swapsrv") else {
+                let _ = writeln!(err, "zlom: session: nie znaleziono zaufanego swapsrv");
+                return 127;
+            };
+            let mut command = std::process::Command::new(swapsrv);
+            command.args(&a).env_clear();
+            for key in [
+                "HOME",
+                "PATH",
+                "TERM",
+                "LANG",
+                "SWAPSRV_URL",
+                "SWAPSRV_TOKEN",
+                "ALL_PROXY",
+                "all_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "RDZA_TOR",
+                "PREFIX",
+                "TMPDIR",
+            ] {
+                let value = shell
+                    .as_deref()
+                    .and_then(|s| s.get_var(key).map(|v| v.to_string()))
+                    .or_else(|| std::env::var(key).ok());
+                if let Some(value) = value {
+                    if key == "PATH" {
+                        command.env(key, crate::sandbox::sanitize_path(&value));
+                    } else {
+                        command.env(key, value);
+                    }
+                }
+            }
+            match command.status() {
                 Ok(st) => st.code().unwrap_or(1),
                 Err(e) => {
                     let _ = writeln!(err, "zlom: session: swapsrv: {e}");
@@ -1649,7 +1899,7 @@ pub fn cmd_session(
                 return 2;
             }
             let path = dir.join(format!("{name}.rdza"));
-            let text = match std::fs::read_to_string(&path) {
+            let text = match crate::secure_io::read_capped_string(&path, 4 * 1024 * 1024) {
                 Ok(text) => text,
                 Err(e) => {
                     let _ = writeln!(err, "zlom: session {name}: {e}");
@@ -1658,37 +1908,80 @@ pub fn cmd_session(
             };
             let session = parse_session(&text);
             if sub == "show" {
-                let _ = write!(out, "{text}");
+                let _ = write!(out, "{}", crate::secure_io::sanitize_display(&text));
                 return 0;
             }
-            // restore
-            if !session.cwd.is_empty() {
-                if let Err(e) = std::env::set_current_dir(&session.cwd) {
-                    let _ = writeln!(err, "zlom: session: cd {}: {e}", session.cwd);
-                    return 1;
-                }
+            // restore: cwd tylko bezwzględny katalog, env filtrowane
+            // tak samo jak przy zapisie (sesja z rejestru nie wstrzyknie
+            // LD_PRELOAD/PATH z cwd/HOME/edytora).
+            if !session.cwd.is_empty()
+                && (!Path::new(&session.cwd).is_absolute() || !Path::new(&session.cwd).is_dir())
+            {
+                let _ = writeln!(
+                    err,
+                    "zlom: session: cwd z sesji nie jest istniejącym katalogiem bezwzględnym: {}",
+                    crate::secure_io::sanitize_one_line(&session.cwd)
+                );
+                return 1;
             }
+            let mut skipped_env = 0usize;
             if let Some(shell) = shell {
                 for (k, v) in &session.vars {
-                    shell.set_var(k, v, true);
+                    if session_env_allowed(k, v) {
+                        shell.set_var(k, v, true);
+                    } else {
+                        skipped_env += 1;
+                    }
                 }
                 for (k, v) in &session.aliases {
-                    shell.aliases.insert(k.clone(), v.clone());
+                    if valid_alias_name(k) && v.len() <= 4096 {
+                        shell.aliases.insert(k.clone(), v.clone());
+                    }
                 }
                 for entry in &session.history {
-                    if !shell.history.contains(entry) {
+                    if shell.history.len() < 10_000 && !shell.history.contains(entry) {
                         shell.history.push(entry.clone());
                     }
                 }
-                shell.set_var("PWD", &session.cwd, true);
+                if !session.cwd.is_empty() {
+                    if let Err(e) = std::env::set_current_dir(&session.cwd) {
+                        let _ = writeln!(err, "zlom: session: cd {}: {e}", session.cwd);
+                        return 1;
+                    }
+                    shell.set_var("PWD", &session.cwd, true);
+                }
                 shell.set_var("ZLOM_SESSION", name, true);
             } else {
                 for (k, v) in &session.vars {
-                    std::env::set_var(k, v);
+                    if session_env_allowed(k, v) {
+                        std::env::set_var(k, v);
+                    } else {
+                        skipped_env += 1;
+                    }
                 }
-                let _ = writeln!(out, "cd {}", session.cwd);
+                if !session.cwd.is_empty() {
+                    if let Err(e) = std::env::set_current_dir(&session.cwd) {
+                        let _ = writeln!(err, "zlom: session: cd {}: {e}", session.cwd);
+                        return 1;
+                    }
+                }
+                let _ = writeln!(
+                    out,
+                    "cd {}",
+                    crate::secure_io::sanitize_one_line(&session.cwd)
+                );
             }
-            let _ = writeln!(out, "sesja {name} przywrócona: {}", session.cwd);
+            if skipped_env > 0 {
+                let _ = writeln!(
+                    err,
+                    "zlom: session: pominięto {skipped_env} niedozwolonych zmiennych env z sesji"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "sesja {name} przywrócona: {}",
+                crate::secure_io::sanitize_one_line(&session.cwd)
+            );
             0
         }
         "delete" | "rm" => {
@@ -1698,7 +1991,15 @@ pub fn cmd_session(
             if !crate::mux::valid_session_name(name) {
                 return 2;
             }
-            match std::fs::remove_file(dir.join(format!("{name}.rdza"))) {
+            let path = dir.join(format!("{name}.rdza"));
+            if !std::fs::symlink_metadata(&path)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = writeln!(err, "zlom: session: brak pliku sesji {name}");
+                return 1;
+            }
+            match std::fs::remove_file(&path) {
                 Ok(()) => {
                     let _ = writeln!(out, "sesja {name} usunięta");
                     0
@@ -1713,15 +2014,21 @@ pub fn cmd_session(
             let Some(name) = args.get(1) else {
                 return crate::mux::run_cli(&["list".into()]);
             };
-            if crate::mux::list_sessions().contains(name) {
+            if !crate::mux::valid_session_name(name) {
+                let _ = writeln!(err, "zlom: session: nieprawidłowa nazwa {name}");
+                return 2;
+            }
+            if crate::os::capabilities().mux && crate::mux::list_sessions().contains(name) {
                 crate::mux::run_cli(&["attach".into(), name.clone()])
             } else {
                 // Przywróć cwd z zapisanej sesji, jeśli istnieje.
                 let path = dir.join(format!("{name}.rdza"));
-                let cwd = std::fs::read_to_string(&path)
+                let cwd = crate::secure_io::read_capped_string(&path, 4 * 1024 * 1024)
                     .map(|t| parse_session(&t).cwd)
                     .ok()
-                    .filter(|c| !c.is_empty())
+                    .filter(|c| {
+                        !c.is_empty() && Path::new(c).is_absolute() && Path::new(c).is_dir()
+                    })
                     .unwrap_or_else(|| {
                         std::env::current_dir()
                             .map(|p| p.display().to_string())
@@ -1780,7 +2087,7 @@ impl SysSnapshot {
 pub fn parse_cpu_times(stat: &str) -> Option<(u64, u64, usize)> {
     let mut total = None;
     let mut cores = 0usize;
-    for line in stat.lines() {
+    for line in stat.lines().take(4096) {
         if line.starts_with("cpu ") {
             let fields: Vec<u64> = line
                 .strip_prefix("cpu ")
@@ -1789,8 +2096,11 @@ pub fn parse_cpu_times(stat: &str) -> Option<(u64, u64, usize)> {
                 .filter_map(|f| f.parse().ok())
                 .collect();
             if fields.len() >= 5 {
-                let idle = fields[3] + fields[4]; // idle + iowait
-                total = Some((fields.iter().sum(), idle));
+                let idle = fields[3].saturating_add(fields[4]); // idle + iowait
+                total = Some((
+                    fields.iter().fold(0u64, |acc, v| acc.saturating_add(*v)),
+                    idle,
+                ));
             }
         } else if line.starts_with("cpu") {
             cores += 1;
@@ -1811,7 +2121,7 @@ pub fn cpu_percent(before: (u64, u64), after: (u64, u64)) -> f64 {
 
 pub fn parse_meminfo(text: &str) -> BTreeMap<String, u64> {
     let mut map = BTreeMap::new();
-    for line in text.lines() {
+    for line in text.lines().take(1024) {
         if let Some((key, rest)) = line.split_once(':') {
             if let Some(value) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
                 map.insert(key.to_string(), value);
@@ -1824,7 +2134,7 @@ pub fn parse_meminfo(text: &str) -> BTreeMap<String, u64> {
 pub fn parse_net_dev(text: &str) -> (u64, u64) {
     let mut rx = 0u64;
     let mut tx = 0u64;
-    for line in text.lines().skip(2) {
+    for line in text.lines().take(4096).skip(2) {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
@@ -1836,8 +2146,8 @@ pub fn parse_net_dev(text: &str) -> (u64, u64) {
             .filter_map(|f| f.parse().ok())
             .collect();
         if fields.len() >= 9 {
-            rx += fields[0];
-            tx += fields[8];
+            rx = rx.saturating_add(fields[0]);
+            tx = tx.saturating_add(fields[8]);
         }
     }
     (rx, tx)
@@ -1847,30 +2157,39 @@ pub fn parse_proc_stat(text: &str) -> Option<(u32, String, u64, u64)> {
     // pid (comm) state ppid ... utime(14) stime(15) ... rss(24, strony)
     let open = text.find('(')?;
     let close = text.rfind(')')?;
+    if close <= open {
+        return None;
+    }
     let pid: u32 = text[..open].trim().parse().ok()?;
-    let name = text[open + 1..close].to_string();
-    let rest: Vec<&str> = text[close + 2..].split_whitespace().collect();
+    let name = text[open + 1..close].chars().take(256).collect();
+    let rest_text = text.get(close + 1..)?.trim_start();
+    let rest: Vec<&str> = rest_text.split_whitespace().take(64).collect();
     // rest[0] = pole 3 (state); utime = pole 14 -> rest[11]
     let utime: u64 = rest.get(11)?.parse().ok()?;
     let stime: u64 = rest.get(12)?.parse().ok()?;
     let rss_pages: i64 = rest.get(21).and_then(|v| v.parse().ok()).unwrap_or(0);
     let rss_kb = if rss_pages > 0 {
-        rss_pages as u64 * 4
+        (rss_pages as u64).saturating_mul(4)
     } else {
         0
     };
-    Some((pid, name, utime + stime, rss_kb))
+    Some((pid, name, utime.saturating_add(stime), rss_kb))
 }
 
 fn read_processes(limit: usize) -> Vec<ProcInfo> {
     let mut procs = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.filter_map(|e| e.ok()) {
+        for entry in entries.take(8192).filter_map(|e| e.ok()) {
+            if procs.len() >= 4096 {
+                break;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             if !name.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
-            if let Ok(text) = std::fs::read_to_string(entry.path().join("stat")) {
+            if let Ok(text) =
+                crate::secure_io::read_capped_string(&entry.path().join("stat"), 64 * 1024)
+            {
                 if let Some((pid, comm, ticks, rss_kb)) = parse_proc_stat(&text) {
                     procs.push(ProcInfo {
                         pid,
@@ -1889,17 +2208,22 @@ fn read_processes(limit: usize) -> Vec<ProcInfo> {
 
 pub fn sys_snapshot(sample_ms: u64) -> SysSnapshot {
     let mut snap = SysSnapshot::default();
-    let stat1 = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let stat1 = crate::secure_io::read_capped_string(Path::new("/proc/stat"), 1024 * 1024)
+        .unwrap_or_default();
     let before = parse_cpu_times(&stat1);
     if sample_ms > 0 {
-        std::thread::sleep(Duration::from_millis(sample_ms));
+        std::thread::sleep(Duration::from_millis(sample_ms.min(5000)));
     }
-    let stat2 = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    let stat2 = crate::secure_io::read_capped_string(Path::new("/proc/stat"), 1024 * 1024)
+        .unwrap_or_default();
     if let (Some((t1, i1, _)), Some((t2, i2, cores))) = (before, parse_cpu_times(&stat2)) {
         snap.cpu_pct = cpu_percent((t1, i1), (t2, i2));
         snap.cpu_cores = cores;
     }
-    let mem = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    let mem = parse_meminfo(
+        &crate::secure_io::read_capped_string(Path::new("/proc/meminfo"), 256 * 1024)
+            .unwrap_or_default(),
+    );
     snap.mem_total_kb = *mem.get("MemTotal").unwrap_or(&0);
     snap.mem_avail_kb = *mem
         .get("MemAvailable")
@@ -1907,7 +2231,7 @@ pub fn sys_snapshot(sample_ms: u64) -> SysSnapshot {
         .unwrap_or(&0);
     snap.swap_total_kb = *mem.get("SwapTotal").unwrap_or(&0);
     snap.swap_free_kb = *mem.get("SwapFree").unwrap_or(&0);
-    if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
+    if let Ok(load) = crate::secure_io::read_capped_string(Path::new("/proc/loadavg"), 4096) {
         let fields: Vec<f64> = load
             .split_whitespace()
             .take(3)
@@ -1917,7 +2241,7 @@ pub fn sys_snapshot(sample_ms: u64) -> SysSnapshot {
             snap.load[i] = value;
         }
     }
-    if let Ok(uptime) = std::fs::read_to_string("/proc/uptime") {
+    if let Ok(uptime) = crate::secure_io::read_capped_string(Path::new("/proc/uptime"), 4096) {
         snap.uptime_secs = uptime
             .split_whitespace()
             .next()
@@ -1931,7 +2255,10 @@ pub fn sys_snapshot(sample_ms: u64) -> SysSnapshot {
             snap.disk_used_pct = 100.0 * (1.0 - avail as f64 / total as f64);
         }
     }
-    let (rx, tx) = parse_net_dev(&std::fs::read_to_string("/proc/net/dev").unwrap_or_default());
+    let (rx, tx) = parse_net_dev(
+        &crate::secure_io::read_capped_string(Path::new("/proc/net/dev"), 1024 * 1024)
+            .unwrap_or_default(),
+    );
     snap.net_rx_bytes = rx;
     snap.net_tx_bytes = tx;
     snap.processes = read_processes(10);
@@ -1983,7 +2310,7 @@ pub fn format_snapshot(snap: &SysSnapshot) -> String {
             proc.pid,
             proc.rss_kb as f64 / 1024.0,
             proc.cpu_ticks,
-            proc.name
+            crate::secure_io::sanitize_one_line(&proc.name)
         ));
     }
     out
@@ -2046,17 +2373,48 @@ pub fn cmd_sysmon(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
             }
             "--json" => json = true,
             "--top" => top = true,
-            "--count" => count = take(&mut i).and_then(|v| v.parse().ok()).unwrap_or(1),
-            "--interval" => interval_ms = take(&mut i).and_then(|v| v.parse().ok()).unwrap_or(1000),
-            "--cpu-max" => cpu_max = take(&mut i).and_then(|v| v.parse().ok()),
-            "--mem-max" => mem_max = take(&mut i).and_then(|v| v.parse().ok()),
-            "--disk-max" => disk_max = take(&mut i).and_then(|v| v.parse().ok()),
+            "--count" => match take(&mut i).and_then(|v| v.parse::<usize>().ok()) {
+                Some(value) if (1..=100_000).contains(&value) => count = value,
+                _ => {
+                    let _ = writeln!(err, "zlom: sysmon --count: zakres 1..100000");
+                    return 2;
+                }
+            },
+            "--interval" => match take(&mut i).and_then(|v| v.parse::<u64>().ok()) {
+                Some(value) if (100..=60_000).contains(&value) => interval_ms = value,
+                _ => {
+                    let _ = writeln!(err, "zlom: sysmon --interval: zakres 100..60000 ms");
+                    return 2;
+                }
+            },
+            "--cpu-max" | "--mem-max" | "--disk-max" => {
+                let value = take(&mut i).and_then(|v| v.parse::<f64>().ok());
+                match value {
+                    Some(value) if (0.0..=100.0).contains(&value) => match arg.as_str() {
+                        "--cpu-max" => cpu_max = Some(value),
+                        "--mem-max" => mem_max = Some(value),
+                        _ => disk_max = Some(value),
+                    },
+                    _ => {
+                        let _ = writeln!(err, "zlom: sysmon {arg}: zakres 0..100");
+                        return 2;
+                    }
+                }
+            }
             other => {
                 let _ = writeln!(err, "zlom: sysmon: nieznana opcja {other}");
                 return 2;
             }
         }
         i += 1;
+    }
+    if !std::path::Path::new("/proc/stat").exists() {
+        // Windows/macOS: brak /proc = jasny błąd, nie mylące zera.
+        let _ = writeln!(
+            err,
+            "zlom: sysmon: niedostępny na tej platformie (wymaga /proc; Windows: użyj Menedżera zadań albo WSL)"
+        );
+        return 126;
     }
     if top && count == 1 {
         count = usize::MAX;
@@ -2323,5 +2681,24 @@ mod tests {
         let json = snapshot_json(&snap);
         assert!(json.contains("\"cpu_pct\""));
         assert!(format_snapshot(&snap).contains("CPU"));
+    }
+
+    #[test]
+    fn session_env_restore_filter() {
+        assert!(session_env_allowed("FOO", "bar"));
+        assert!(session_env_allowed("PATH", "/usr/bin:/bin"));
+        assert!(!session_env_allowed("PATH", ".:/usr/bin"));
+        assert!(!session_env_allowed("LD_PRELOAD", "/tmp/evil.so"));
+        assert!(!session_env_allowed("HOME", "/tmp"));
+        assert!(!session_env_allowed("EDITOR", "/tmp/evil"));
+        assert!(!session_env_allowed("ZLOM_SWAPSRV_BIN", "/tmp/evil"));
+        assert!(!session_env_allowed("SWAPSRV_TOKEN", "sekret"));
+    }
+
+    #[test]
+    fn proc_stat_malformed_no_panic() {
+        assert!(parse_proc_stat("1 (x)").is_none());
+        assert!(parse_proc_stat("1 x").is_none());
+        assert!(parse_proc_stat("").is_none());
     }
 }

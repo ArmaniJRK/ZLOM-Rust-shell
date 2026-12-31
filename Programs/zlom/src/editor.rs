@@ -400,8 +400,13 @@ impl Editor {
         };
         match key {
             Key::Char(c) => {
-                self.buf.insert(self.pos, c);
-                self.pos += 1;
+                // Twardy limit linii (jak bracketed paste): zwykłe
+                // pisanie/wklejanie bez bracketed paste nie rośnie
+                // bez końca.
+                if self.buf.len() < 1_000_000 {
+                    self.buf.insert(self.pos, c);
+                    self.pos += 1;
+                }
                 Action::None
             }
             Key::Enter => Action::Submit,
@@ -953,7 +958,13 @@ impl CompletionContext {
         variables.dedup();
         let packages = shell
             .get_var("HOME")
-            .and_then(|home| std::fs::read_to_string(format!("{home}/.rdza/status.rdza")).ok())
+            .and_then(|home| {
+                crate::secure_io::read_capped_string(
+                    std::path::Path::new(&format!("{home}/.rdza/status.rdza")),
+                    4 * 1024 * 1024,
+                )
+                .ok()
+            })
             .map(|text| crate::suggest::package_names_from_status(&text))
             .unwrap_or_default();
         // Strony man: te same katalogi co builtin `man`
@@ -1084,8 +1095,14 @@ pub fn complete(line: &str, pos: usize, ctx: &CompletionContext) -> Completion {
             }
         }
         for dir in &ctx.path_dirs {
+            if candidates.len() >= 4096 {
+                break;
+            }
             if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.filter_map(|e| e.ok()) {
+                for entry in entries.take(8192).filter_map(|e| e.ok()) {
+                    if candidates.len() >= 4096 {
+                        break;
+                    }
                     let name = entry.file_name().to_string_lossy().to_string();
                     if name.starts_with(&word) && is_executable_file(&entry.path()) {
                         candidates.push(name);
@@ -1145,7 +1162,10 @@ fn complete_path(word: &str, home: Option<&str>) -> Vec<String> {
     let show_hidden = base.starts_with('.');
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&list_dir) {
-        for entry in entries.filter_map(|e| e.ok()) {
+        for entry in entries.take(8192).filter_map(|e| e.ok()) {
+            if out.len() >= 4096 {
+                break;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
             if !name.starts_with(base) {
                 continue;

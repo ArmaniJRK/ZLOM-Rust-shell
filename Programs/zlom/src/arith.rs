@@ -16,6 +16,7 @@ pub fn eval(shell: &mut Shell, expr: &str) -> Result<i64, String> {
         chars: expr.chars().collect(),
         pos: 0,
         depth: 0,
+        recursion: 0,
     };
     parser.skip_ws();
     if parser.at_end() {
@@ -45,6 +46,7 @@ fn eval_nested(shell: &mut Shell, expr: &str, depth: usize) -> Result<i64, Strin
         chars: expr.chars().collect(),
         pos: 0,
         depth,
+        recursion: 0,
     };
     parser.skip_ws();
     if parser.at_end() {
@@ -63,6 +65,7 @@ struct ArithParser<'a> {
     chars: Vec<char>,
     pos: usize,
     depth: usize,
+    recursion: usize,
 }
 
 impl<'a> ArithParser<'a> {
@@ -186,6 +189,16 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_assign(&mut self) -> Result<i64, String> {
+        if self.recursion >= 128 {
+            return Err("za głębokie zagnieżdżenie wyrażenia arytmetycznego".to_string());
+        }
+        self.recursion += 1;
+        let result = self.parse_assign_inner();
+        self.recursion -= 1;
+        result
+    }
+
+    fn parse_assign_inner(&mut self) -> Result<i64, String> {
         // Najpierw spróbuj lvalue + operator przypisania; jak nie pasuje,
         // cofnij i parsuj zwykłe wyrażenie warunkowe.
         let save = self.pos;
@@ -476,6 +489,16 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_power(&mut self) -> Result<i64, String> {
+        if self.recursion >= 128 {
+            return Err("za głębokie zagnieżdżenie wyrażenia arytmetycznego".to_string());
+        }
+        self.recursion += 1;
+        let result = self.parse_power_inner();
+        self.recursion -= 1;
+        result
+    }
+
+    fn parse_power_inner(&mut self) -> Result<i64, String> {
         // `**` wiąże mocniej niż jednoargumentowy minus: -2**2 == 4,
         // i jest prawostronne: 2**3**2 == 512.
         let base = self.parse_unary()?;
@@ -493,6 +516,16 @@ impl<'a> ArithParser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<i64, String> {
+        if self.recursion >= 128 {
+            return Err("za głębokie zagnieżdżenie wyrażenia arytmetycznego".to_string());
+        }
+        self.recursion += 1;
+        let result = self.parse_unary_inner();
+        self.recursion -= 1;
+        result
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<i64, String> {
         self.skip_ws();
         match self.peek() {
             Some('-') if self.peek_at(1) == Some('-') => {
@@ -999,5 +1032,13 @@ mod tests {
         );
         assert!(eval(&mut shell, "08").is_err());
         assert!(eval(&mut shell, "123abc").is_err());
+    }
+    #[test]
+    fn deep_arithmetic_is_rejected_not_stack_overflow() {
+        let mut shell = Shell::new(false);
+        let expr = format!("{}1{}", "(".repeat(500), ")".repeat(500));
+        assert!(eval(&mut shell, &expr).is_err());
+        let expr = format!("{}1", "!".repeat(500));
+        assert!(eval(&mut shell, &expr).is_err());
     }
 }

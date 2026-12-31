@@ -1356,6 +1356,8 @@ fn write_extracted_file<R: Read>(
     reader: &mut R,
     mode: u32,
 ) -> Result<u64, String> {
+    #[cfg(not(unix))]
+    let _ = mode; // tryby plików są unixowe; Windows ich nie stosuje
     let target = ensure_extract_parents(dest, rel)?;
     if let Ok(meta) = fs::symlink_metadata(&target) {
         if meta.file_type().is_symlink() || meta.is_dir() {
@@ -3922,6 +3924,7 @@ struct LockedPackage {
 #[derive(Debug)]
 struct RdzaLockfile {
     manifest: String,
+    registry: String,
     package: Vec<LockedPackage>,
 }
 
@@ -3932,18 +3935,34 @@ fn parse_lockfile(text: &str) -> Result<RdzaLockfile, String> {
         .block("lock")
         .ok_or("invalid rdza.lock: missing lock block; run rdza lock to regenerate it")?;
     let mut package = Vec::new();
+    let mut seen = BTreeSet::new();
     for block in document.blocks_named("package") {
-        package.push(LockedPackage {
+        let locked = LockedPackage {
             name: required_str(block, "name", "package")
                 .map_err(|e| format!("invalid rdza.lock: {e}"))?,
             version: required_str(block, "version", "package")
                 .map_err(|e| format!("invalid rdza.lock: {e}"))?,
             sha256: optional_str(block, "sha256").unwrap_or_default(),
-        });
+        };
+        // Lockfile bez checksumy nie blokuje niczego: podmieniony
+        // indeks mógł podstawić inny artefakt tej samej wersji.
+        if !valid_name(&locked.name)
+            || Version::parse(&locked.version).is_err()
+            || locked.sha256.len() != 64
+            || !locked.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || !seen.insert((locked.name.clone(), locked.version.clone()))
+        {
+            return Err(format!(
+                "invalid rdza.lock: bad or duplicate locked package {} {}",
+                locked.name, locked.version
+            ));
+        }
+        package.push(locked);
     }
     Ok(RdzaLockfile {
         manifest: required_str(lock, "manifest", "lock")
             .map_err(|e| format!("invalid rdza.lock: {e}"))?,
+        registry: optional_str(lock, "registry").unwrap_or_default(),
         package,
     })
 }
@@ -4003,6 +4022,13 @@ fn sync_lockfile() -> Result<(), String> {
     let text = fs::read_to_string(&path)
         .map_err(|e| format!("{}: {e}; run rdza lock first", path.display()))?;
     let lock = parse_lockfile(&text)?;
+    if !lock.registry.is_empty() && lock.registry != registry_url() {
+        return Err(format!(
+            "rdza.lock was created for registry {}, current registry is {}; run rdza lock to regenerate it",
+            sanitize_url_for_display(&lock.registry),
+            sanitize_url_for_display(&registry_url())
+        ));
+    }
     if lock.manifest != manifest.package.name {
         return Err(format!(
             "rdza.lock belongs to manifest '{}', not '{}'",
@@ -4013,7 +4039,7 @@ fn sync_lockfile() -> Result<(), String> {
     let mut releases = Vec::new();
     for locked in &lock.package {
         let release = choose_version(&index, &locked.name, &format!("={}", locked.version))?;
-        if !locked.sha256.is_empty() && locked.sha256 != release.sha256 {
+        if !locked.sha256.eq_ignore_ascii_case(&release.sha256) {
             return Err(format!(
                 "locked SHA-256 mismatch for {}@{}",
                 locked.name, locked.version
@@ -4071,7 +4097,8 @@ fn write_lockfile() -> Result<(), String> {
     }
     let output = serialize_lockfile(&manifest.package.name, &registry_url(), &resolved);
     let path = project.join("rdza.lock");
-    fs::write(&path, output).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    rdza::native::write_atomic_path(&path, output.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     println!("Wrote dependency lockfile: {}", path.display());
     Ok(())
 }
@@ -6700,6 +6727,12 @@ fn ffi_command(args: &[String]) -> Result<(), String> {
         .find(|a| !a.starts_with("--"))
         .cloned()
         .ok_or("usage: rdza ffi info|call|gen <deskryptor.rdza> [funkcja] [argumenty...]")?;
+    if std::fs::metadata(&desc_path)
+        .map(|m| m.len() > 1024 * 1024)
+        .unwrap_or(false)
+    {
+        return Err("ffi: descriptor exceeds the 1 MiB limit".into());
+    }
     let text = std::fs::read_to_string(&desc_path).map_err(|e| e.to_string())?;
     let desc = ffi::parse_descriptor(&text)?;
     match sub {
@@ -7475,6 +7508,17 @@ mod tests {
         assert_eq!(lock.package.len(), 1);
         assert_eq!(lock.package[0].name, "core");
         assert_eq!(lock.package[0].version, "1.2.3");
+        assert_eq!(lock.registry, "https://example.test/index.json");
+        // Lock bez checksumy / z traversal jest odrzucany.
+        assert!(parse_lockfile(
+            "lock {\n manifest = \"demo\"\n}\npackage {\n name = \"core\"\n version = \"1.2.3\"\n}\n"
+        )
+        .is_err());
+        assert!(parse_lockfile(&format!(
+            "lock {{\n manifest = \"demo\"\n}}\npackage {{\n name = \"../evil\"\n version = \"1.2.3\"\n sha256 = \"{}\"\n}}\n",
+            "a".repeat(64)
+        ))
+        .is_err());
     }
 
     #[test]

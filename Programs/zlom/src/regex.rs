@@ -40,9 +40,7 @@ impl Pred {
             Pred::Class { negated, items } => {
                 let inside = items.iter().any(|item| match item {
                     ClassItem::Range(lo, hi) => *lo <= c && c <= *hi,
-                    ClassItem::Posix(name, item_negated) => {
-                        posix_match(name, c) != *item_negated
-                    }
+                    ClassItem::Posix(name, item_negated) => posix_match(name, c) != *item_negated,
                 });
                 inside != *negated
             }
@@ -167,8 +165,7 @@ impl<'a> Matcher<'a> {
             }
             Node::WordBoundary(want) => {
                 let before = state.pos > 0 && is_word_char(self.text[state.pos - 1]);
-                let after =
-                    state.pos < self.text.len() && is_word_char(self.text[state.pos]);
+                let after = state.pos < self.text.len() && is_word_char(self.text[state.pos]);
                 if (before != after) == *want {
                     vec![state]
                 } else {
@@ -214,37 +211,79 @@ impl<'a> Matcher<'a> {
         max: Option<usize>,
         greedy: bool,
         state: State,
-        count: usize,
+        _count: usize,
     ) -> Vec<State> {
-        let mut results = Vec::new();
-        let can_more = max.map(|m| count < m).unwrap_or(true);
-        let mut more: Vec<State> = Vec::new();
-        if can_more && self.budget > 0 {
-            for next in self.match_node(inner, state.clone()) {
-                if next.pos == state.pos {
-                    // Puste powtórzenie: liczy się raz, bez rekurencji.
-                    if count + 1 >= min {
-                        more.push(next);
-                    }
-                } else {
-                    more.extend(self.match_repeat(inner, min, max, greedy, next, count + 1));
+        // Iteracyjnie warstwami: rekurencja raz na powtórzenie
+        // przepełniała stos dla `a*` na długim tekście, zanim budżet
+        // kroków zdążył zadziałać.
+        let mut layers: Vec<Vec<State>> = vec![vec![state]];
+        let mut empty_results: Vec<(usize, State)> = Vec::new();
+        let mut count = 0usize;
+        loop {
+            if max.is_some_and(|m| count >= m) || self.budget == 0 {
+                break;
+            }
+            let current = layers.last().cloned().unwrap_or_default();
+            let mut next: Vec<State> = Vec::new();
+            for state in current {
+                if self.budget == 0 {
+                    break;
                 }
-                if more.len() > MAX_STATES {
-                    more.truncate(MAX_STATES);
+                for candidate in self.match_node(inner, state.clone()) {
+                    if candidate.pos == state.pos {
+                        if count + 1 >= min {
+                            empty_results.push((count + 1, candidate));
+                        }
+                    } else if !next
+                        .iter()
+                        .any(|s: &State| s.pos == candidate.pos && s.caps == candidate.caps)
+                    {
+                        next.push(candidate);
+                        if next.len() >= MAX_STATES {
+                            break;
+                        }
+                    }
+                }
+                if next.len() >= MAX_STATES {
                     break;
                 }
             }
+            if next.is_empty() {
+                break;
+            }
+            count += 1;
+            layers.push(next);
+            if count > self.text.len() + 1 {
+                break;
+            }
         }
+        let mut results = Vec::new();
+        let push_layer = |results: &mut Vec<State>, layer_count: usize, layer: &[State]| {
+            if layer_count >= min {
+                results.extend(layer.iter().cloned());
+            }
+            for (empty_count, state) in &empty_results {
+                if *empty_count == layer_count {
+                    results.push(state.clone());
+                }
+            }
+        };
         if greedy {
-            results.extend(more);
-            if count >= min {
-                results.push(state);
+            for layer_count in (0..layers.len()).rev() {
+                push_layer(&mut results, layer_count, &layers[layer_count]);
+                if results.len() >= MAX_STATES {
+                    results.truncate(MAX_STATES);
+                    break;
+                }
             }
         } else {
-            if count >= min {
-                results.push(state);
+            for (layer_count, layer) in layers.iter().enumerate() {
+                push_layer(&mut results, layer_count, layer);
+                if results.len() >= MAX_STATES {
+                    results.truncate(MAX_STATES);
+                    break;
+                }
             }
-            results.extend(more);
         }
         results
     }
@@ -435,14 +474,13 @@ impl Parser {
                     return Err("za dużo grup przechwytujących regex (limit 100)".to_string());
                 }
                 // (?:...) — grupa bez przechwytywania.
-                let capturing = if self.peek() == Some('?')
-                    && self.chars.get(self.pos + 1) == Some(&':')
-                {
-                    self.pos += 2;
-                    false
-                } else {
-                    true
-                };
+                let capturing =
+                    if self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':') {
+                        self.pos += 2;
+                        false
+                    } else {
+                        true
+                    };
                 let index = if capturing {
                     self.groups += 1;
                     Some(self.groups)
@@ -474,9 +512,7 @@ impl Parser {
                     'A' => Node::AssertStart,
                     'z' => Node::AssertEnd,
                     '1'..='9' => {
-                        return Err(
-                            "backreferencje \\1 w regexie nie są obsługiwane".to_string()
-                        )
+                        return Err("backreferencje \\1 w regexie nie są obsługiwane".to_string())
                     }
                     other => Node::Pred(Pred::Exact(other)),
                 }
@@ -615,14 +651,8 @@ mod tests {
 
     #[test]
     fn classes_escapes_bounds() {
-        assert_eq!(
-            search(r"\d{2,4}", "x12345y"),
-            Some(vec!["1234".into()])
-        );
-        assert_eq!(
-            search(r"[^0-9]+", "123abc456"),
-            Some(vec!["abc".into()])
-        );
+        assert_eq!(search(r"\d{2,4}", "x12345y"), Some(vec!["1234".into()]));
+        assert_eq!(search(r"[^0-9]+", "123abc456"), Some(vec!["abc".into()]));
         assert_eq!(
             search(r"[[:alpha:]]+", "  abc123"),
             Some(vec!["abc".into()])
@@ -635,5 +665,11 @@ mod tests {
         assert_eq!(search(r"\bfoo\b", "a foo bar"), Some(vec!["foo".into()]));
         assert!(regex_search(r"(a", "a").is_err());
         assert!(regex_search(r"[a", "a").is_err());
+    }
+    #[test]
+    fn long_repeat_does_not_recurse() {
+        let text = "a".repeat(100_000);
+        let found = regex_search("^a*$", &text).unwrap().unwrap();
+        assert_eq!(found[0].len(), 100_000);
     }
 }

@@ -283,6 +283,7 @@ fn sandboxed_env(extra: &[(String, String)]) -> Vec<(OsString, OsString)> {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     env::split_paths(&path_var)

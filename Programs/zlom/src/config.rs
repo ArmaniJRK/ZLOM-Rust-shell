@@ -344,7 +344,7 @@ fn load_sandbox_block(cfg: &mut Config, block: &Block) {
 /// (ZLOM_UNSAFE, ZLOM_NO_PLUGINS — od tego jest blok plugins),
 /// przekierowywały audyt/HOME albo podmieniały kompilator.
 /// Ustaw je w środowisku procesu, jeśli naprawdę musisz.
-fn dangerous_env_name(name: &str) -> bool {
+pub(crate) fn dangerous_env_name(name: &str) -> bool {
     name.starts_with("LD_")
         || name.starts_with("DYLD_")
         || name.starts_with("_RLD")
@@ -356,8 +356,48 @@ fn dangerous_env_name(name: &str) -> bool {
                 | "ZLOM_SANDBOX_ACTIVE"
                 | "ZLOM_AUDIT"
                 | "ZLOM_NO_AUTOTRANSLATE"
+                | "ZLOM_SWAPSRV_BIN"
+                | "ZLOM_TOOLS_DIR"
+                | "ZLOM_MUX_DIR"
+                | "ZLOM_BACKUP_DIR"
+                | "ZLOM_SESSION_DIR"
+                | "ZLOM_PLUGIN_SIGN_KEY"
                 | "HOME"
+                | "PYTHONPATH"
+                | "PYTHONHOME"
+                | "PYTHONSTARTUP"
+                | "NODE_OPTIONS"
+                | "RUBYOPT"
+                | "PERL5OPT"
                 | "RUSTC"
+                | "RUSTC_WRAPPER"
+                | "RUSTFLAGS"
+                | "CARGO_HOME"
+                | "GIT_SSH_COMMAND"
+                | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
+        )
+}
+
+/// Surowsza polityka dla danych spoza zaufanego configu (manifest
+/// pluginu, przywracana sesja): dodatkowo zmienne wybierające program
+/// do uruchomienia albo katalog domowy. PATH osobno: w sesji wolno go
+/// przywrócić tylko, gdy wszystkie wpisy są bezwzględne.
+pub(crate) fn untrusted_env_name(name: &str) -> bool {
+    dangerous_env_name(name)
+        || matches!(
+            name,
+            "PATH"
+                | "EDITOR"
+                | "VISUAL"
+                | "PAGER"
+                | "SHELL"
+                | "TMPDIR"
+                | "TEMP"
+                | "TMP"
+                | "PREFIX"
+                | "SWAPSRV_TOKEN"
+                | "SWAPSRV_URL"
         )
 }
 
@@ -410,7 +450,7 @@ fn load_alias_block(cfg: &mut Config, block: &Block) {
 /// Czy nazwa nadaje się na zmienną środowiskową: `[A-Za-z_][A-Za-z0-9_]*`.
 /// Format pozwala też na `-` i `.` w identyfikatorach (dobre dla aliasów,
 /// złe dla env), więc tu sprawdzamy osobno.
-fn valid_env_name(name: &str) -> bool {
+pub(crate) fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}

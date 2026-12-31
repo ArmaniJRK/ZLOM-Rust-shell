@@ -278,8 +278,33 @@ pub fn parse_descriptor(text: &str) -> Result<FfiDescriptor, String> {
     if let Some(f) = current.take() {
         desc.functions.push(f);
     }
-    if desc.library.is_empty() {
-        return Err("ffi: brak library w deskryptorze".into());
+    if desc.library.is_empty()
+        || desc.library.len() > 512
+        || desc.library.bytes().any(|b| b < b' ' || b == 0x7f)
+    {
+        return Err("ffi: brak/nieprawidłowa library w deskryptorze".into());
+    }
+    if desc.functions.len() > 1024 {
+        return Err("ffi: too many functions in descriptor".into());
+    }
+    for f in &desc.functions {
+        // Nazwa trafia wprost do generowanego wrappera Rust/Python:
+        // bez walidacji deskryptor wstrzykiwał kod do wrappera.
+        if f.name.is_empty()
+            || f.name.len() > 128
+            || !f
+                .name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !f
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || f.args.len() > 16
+        {
+            return Err(format!("ffi: invalid function name {:?}", f.name));
+        }
     }
     Ok(desc)
 }
@@ -495,6 +520,17 @@ mod tests {
         assert_eq!(d.functions.len(), 2);
         assert_eq!(d.functions[0].args, vec![FfiType::I64, FfiType::I64]);
         assert_eq!(d.functions[1].returns, FfiType::Str);
+    }
+    #[test]
+    fn descriptor_rejects_wrapper_injection() {
+        assert!(parse_descriptor(
+            "ffi {\n library = \"x.so\"\n function evil(){};fn pwned { args = [] }\n}\n"
+        )
+        .is_err());
+        assert!(parse_descriptor(
+            "ffi {\n library = \"x.so\u{1b}[31m\"\n function f { args = [] }\n}\n"
+        )
+        .is_err());
     }
     #[test]
     fn wrappers() {

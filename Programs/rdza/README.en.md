@@ -124,6 +124,18 @@ Maintainer-script consent is separate from install confirmation
 (prompt or `RDZA_ALLOW_SCRIPTS=1`); `RDZA_YES=1` does not replace it.
 Full security audit: docs/audit.en.md.
 
+### Windows
+
+`cargo check --target x86_64-pc-windows-gnu --all-targets` passes with
+no warnings. Degradation is explicit, never silent: the `full`
+sandbox is unavailable (clear error, the command does not start),
+`limits` provides the environment allowlist and a timeout that kills
+the process (no rlimits or process groups — those are Unix
+mechanisms), 0600/0755 file modes are not applied (Windows ACLs), the
+home directory comes from `USERPROFILE`, and Android tools
+(`cola apk`/`flash`) are also looked up as `adb.exe`/`fastboot.exe`
+in `PATH`, `%USERPROFILE%\.rdza\bin` and `COLA_TOOLS_DIR`.
+
 ### Terminal UI and profiles
 
 rdza tui (alias rdza ui) opens an aptitude-style interactive manager: browse

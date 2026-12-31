@@ -1,5 +1,7 @@
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 fn usage() -> ExitCode {
     usage_to(true);
@@ -26,10 +28,198 @@ fn usage_to(err: bool) {
 }
 
 fn read(path: &Path) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+    // Limit 2 MiB + zwykły plik: fmt/suggest nie wczytają dowolnie
+    // dużego pliku ani nie zawisną na FIFO.
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: nie jest zwykłym plikiem", path.display()));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err(format!("{}: źródło za duże (limit 2 MiB)", path.display()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut text = String::new();
+    file.take(2 * 1024 * 1024 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.len() > 2 * 1024 * 1024 {
+        return Err(format!("{}: źródło za duże (limit 2 MiB)", path.display()));
+    }
+    Ok(text)
+}
+
+/// Zapis bez podążania za symlinkiem (emit/fmt -o): podstawiony
+/// link nie przekieruje zapisu poza wskazany plik.
+fn write_no_follow(path: &Path, data: &str) -> Result<(), String> {
+    if path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{}: symlink/nie-zwykły plik odrzucony",
+            path.display()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        opts.custom_flags(0o400_000 | 0o4000);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        opts.custom_flags(0x0100 | 0o4000);
+    }
+    use std::io::Write as _;
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    file.write_all(data.as_bytes()).map_err(|e| e.to_string())
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Prywatny katalog tymczasowy 0700, losowa nazwa, atomowe
+/// utworzenie: przewidywalny mouldc-<pid>-<stem> w /tmp pozwalał
+/// innemu użytkownikowi podstawić symlink/binarkę do wykonania.
+fn private_temp_dir() -> Result<TempDir, String> {
+    for _ in 0..16 {
+        let mut buf = [0u8; 8];
+        let suffix =
+            match std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf)) {
+                Ok(()) => buf.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                Err(_) => format!(
+                    "{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ),
+            };
+        let dir = std::env::temp_dir().join(format!("mouldc-{suffix}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(TempDir(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("nie mogę utworzyć unikalnego katalogu tymczasowego".into())
+}
+
+fn write_private(path: &Path, data: &str) -> Result<(), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write as _;
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    file.write_all(data.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// rustc tylko ze ścieżki bezwzględnej albo absolutnych wpisów
+/// PATH: względny/pusty wpis PATH wybierał ./rustc z katalogu
+/// roboczego (podstawiony kompilator = wykonanie cudzego kodu).
+fn rustc_program() -> Result<PathBuf, String> {
+    let wanted = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let path = PathBuf::from(&wanted);
+    if path.components().count() > 1 {
+        return Ok(path);
+    }
+    let exe = if cfg!(windows) {
+        format!("{wanted}.exe")
+    } else {
+        wanted.clone()
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(&exe);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!("cannot find {wanted} in absolute PATH entries"))
+}
+
+/// Proces z limitem czasu i wyjścia (REPL): nieskończona pętla
+/// porcji kodu nie zawiesi sesji, zalew stdout nie zje pamięci.
+/// Sekrety SWAPSRV nie przechodzą do dziecka.
+fn run_capped(cmd: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    cmd.env_remove("SWAPSRV_TOKEN")
+        .env_remove("SWAPSRV_SIGN_KEY")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.take(1024 * 1024 + 1).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            let _ = pipe.take(1024 * 1024 + 1).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("przekroczony limit czasu {} s", timeout.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if stdout.len() > 1024 * 1024 || stderr.len() > 1024 * 1024 {
+        return Err("wyjście przekracza limit 1 MiB".into());
+    }
+    Ok((status.success(), stdout, stderr))
 }
 fn rustc(rs: &Path, out: &Path, release: bool) -> Result<(), String> {
-    let mut cmd = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
+    // Wyjście build nie może być symlinkiem: rustc podążyłby za nim.
+    if out
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{}: symlink/nie-zwykły plik odrzucony",
+            out.display()
+        ));
+    }
+    let mut cmd = Command::new(rustc_program()?);
+    cmd.env_remove("SWAPSRV_TOKEN")
+        .env_remove("SWAPSRV_SIGN_KEY");
     cmd.arg("--edition=2021");
     if release {
         cmd.arg("-O");
@@ -45,9 +235,6 @@ fn rustc(rs: &Path, out: &Path, release: bool) -> Result<(), String> {
     } else {
         Err("rustc failed".into())
     }
-}
-fn temp_rs(stem: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("mouldc-{}-{stem}.rs", std::process::id()))
 }
 
 fn main() -> ExitCode {
@@ -126,7 +313,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "emit" => match output {
-            Some(p) => match std::fs::write(&p, rust) {
+            Some(p) => match write_no_follow(&p, &rust) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("mouldc: {e}");
@@ -139,14 +326,20 @@ fn main() -> ExitCode {
             }
         },
         "build" => {
-            let rs = temp_rs(&stem);
-            if let Err(e) = std::fs::write(&rs, &rust) {
+            let dir = match private_temp_dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    eprintln!("mouldc: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rs = dir.0.join("program.rs");
+            if let Err(e) = write_private(&rs, &rust) {
                 eprintln!("mouldc: {e}");
                 return ExitCode::FAILURE;
             }
             let out = output.unwrap_or_else(|| PathBuf::from(&stem));
             let r = rustc(&rs, &out, release);
-            let _ = std::fs::remove_file(&rs);
             match r {
                 Ok(()) => {
                     println!("zbudowano {}", out.display());
@@ -159,20 +352,32 @@ fn main() -> ExitCode {
             }
         }
         "run" => {
-            let rs = temp_rs(&stem);
-            let bin = std::env::temp_dir().join(format!("mouldc-{}-{stem}", std::process::id()));
-            if let Err(e) = std::fs::write(&rs, &rust) {
+            let dir = match private_temp_dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    eprintln!("mouldc: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rs = dir.0.join("program.rs");
+            let bin = dir.0.join(if cfg!(windows) {
+                "program.exe"
+            } else {
+                "program"
+            });
+            if let Err(e) = write_private(&rs, &rust) {
                 eprintln!("mouldc: {e}");
                 return ExitCode::FAILURE;
             }
             if let Err(e) = rustc(&rs, &bin, release) {
                 eprintln!("mouldc: {e}");
-                let _ = std::fs::remove_file(&rs);
                 return ExitCode::FAILURE;
             }
-            let status = Command::new(&bin).args(&rest).status();
-            let _ = std::fs::remove_file(&rs);
-            let _ = std::fs::remove_file(&bin);
+            let status = Command::new(&bin)
+                .args(&rest)
+                .env_remove("SWAPSRV_TOKEN")
+                .env_remove("SWAPSRV_SIGN_KEY")
+                .status();
             match status {
                 Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
                 Err(e) => {
@@ -230,7 +435,7 @@ fn cmd_fmt(args: &[String]) -> ExitCode {
         }
     } else {
         let target = output.unwrap_or_else(|| PathBuf::from(&file));
-        match std::fs::write(&target, formatted) {
+        match write_no_follow(&target, &formatted) {
             Ok(()) => {
                 println!("sformatowano {}", target.display());
                 ExitCode::SUCCESS
@@ -427,64 +632,49 @@ fn repl_maybe_expr(src: &str) -> bool {
 }
 
 /// Kompiluje i uruchamia całą sesję; zwraca jej stdout.
-fn repl_run_session(chunks: &[String], counter: usize) -> Result<String, String> {
+fn repl_run_session(chunks: &[String], _counter: usize) -> Result<String, String> {
     let mut source = chunks.join("\n");
     // Instrukcja poziomu głównego: bez niej sesja z samym `fn main`
     // wywołałaby main przy definicji (compile_to_rust dokleja
     // wywołanie, gdy nie ma instrukcji). W REPL main woła użytkownik.
     source.push_str("\nlet __mould_repl_noop = 0;\n");
     let rust = mould::compile_to_rust(&source)?;
-    let stem = format!("repl-{counter}");
-    let rs = temp_rs(&stem);
-    let bin = std::env::temp_dir().join(format!("mouldc-{}-{stem}", std::process::id()));
-    let cleanup = |rs: &Path, bin: &Path| {
-        let _ = std::fs::remove_file(rs);
-        let _ = std::fs::remove_file(bin);
-    };
-    if let Err(e) = std::fs::write(&rs, &rust) {
-        return Err(e.to_string());
-    }
-    let compiled = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
-        .arg("--edition=2021")
-        .arg(&rs)
-        .arg("-o")
-        .arg(&bin)
-        .output();
-    let compiled = match compiled {
-        Ok(o) => o,
-        Err(e) => {
-            cleanup(&rs, &bin);
-            return Err(format!("cannot start rustc: {e}"));
-        }
-    };
-    if !compiled.status.success() {
-        cleanup(&rs, &bin);
-        let stderr = String::from_utf8_lossy(&compiled.stderr);
-        // Pierwsza linia może być warningiem — pokaż właściwy error.
+    let dir = private_temp_dir()?;
+    let rs = dir.0.join("repl.rs");
+    let bin = dir.0.join(if cfg!(windows) { "repl.exe" } else { "repl" });
+    write_private(&rs, &rust)?;
+    let compiled = run_capped(
+        Command::new(rustc_program()?)
+            .arg("--edition=2021")
+            .arg(&rs)
+            .arg("-o")
+            .arg(&bin),
+        Duration::from_secs(30),
+    )
+    .map_err(|e| format!("rustc: {e}"))?;
+    if !compiled.0 {
+        let stderr = String::from_utf8_lossy(&compiled.2);
         let first = stderr
             .lines()
             .find(|l| l.starts_with("error"))
             .unwrap_or_else(|| stderr.lines().next().unwrap_or("rustc failed"));
         return Err(format!("rustc: {first}"));
     }
-    let ran = Command::new(&bin).output();
-    cleanup(&rs, &bin);
-    match ran {
-        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
-        Ok(o) => {
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let detail = stderr
-                .lines()
-                .find(|l| l.contains("panicked") || l.contains("error"))
-                .unwrap_or_else(|| {
-                    stderr
-                        .lines()
-                        .next()
-                        .unwrap_or("program zakończył się błędem")
-                });
-            Err(detail.trim().to_string())
-        }
-        Err(e) => Err(e.to_string()),
+    let ran = run_capped(&mut Command::new(&bin), Duration::from_secs(10))?;
+    if ran.0 {
+        Ok(String::from_utf8_lossy(&ran.1).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&ran.2);
+        let detail = stderr
+            .lines()
+            .find(|l| l.contains("panicked") || l.contains("error"))
+            .unwrap_or_else(|| {
+                stderr
+                    .lines()
+                    .next()
+                    .unwrap_or("program zakończył się błędem")
+            });
+        Err(detail.trim().to_string())
     }
 }
 
@@ -583,6 +773,13 @@ fn repl_eval(chunk: &str, chunks: &mut Vec<String>, prev_stdout: &mut String, co
     }
     candidates.push(chunk.to_string());
 
+    // Limit sesji: całość jest rekompilowana przy każdej porcji,
+    // więc nieograniczona sesja to nieograniczony czas/pamięć.
+    let session_bytes: usize = chunks.iter().map(|c| c.len()).sum();
+    if session_bytes + chunk.len() > 256 * 1024 || chunks.len() >= 1000 {
+        eprintln!("mouldc repl: sesja za duża (limit 256 KiB/1000 porcji, :clear)");
+        return;
+    }
     let mut last_err = String::new();
     for candidate in candidates {
         let mut trial = chunks.clone();

@@ -90,17 +90,27 @@ pub fn find_binary(binaries: &[&str]) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&p));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".rdza").join("bin"));
+    if let Some(home) = crate::home_dir() {
+        dirs.push(home.join(".rdza").join("bin"));
     }
     if let Some(prefix) = std::env::var_os("PREFIX") {
         dirs.push(PathBuf::from(prefix).join("bin"));
     }
     for name in binaries {
         for dir in &dirs {
-            let cand = dir.join(name);
-            if is_executable(&cand) {
-                return Some(cand);
+            // Windows: narzędzia Android SDK to adb.exe/fastboot.exe;
+            // bez rozszerzenia PATH ich nie znajdzie.
+            let mut names = vec![name.to_string()];
+            if cfg!(windows) && !name.contains('.') {
+                for ext in ["exe", "bat", "cmd"] {
+                    names.push(format!("{name}.{ext}"));
+                }
+            }
+            for cand_name in names {
+                let cand = dir.join(cand_name);
+                if is_executable(&cand) {
+                    return Some(cand);
+                }
             }
         }
     }
@@ -329,6 +339,17 @@ pub fn parse_opts(args: &[String]) -> Result<Opts, String> {
         }
         i += 1;
     }
+    if opts
+        .serial
+        .as_deref()
+        .is_some_and(|s| s.is_empty() || s.len() > 128 || s.bytes().any(|b| b <= b' ' || b == 0x7f))
+        || opts
+            .confirm
+            .as_deref()
+            .is_some_and(|s| s.len() > 128 || s.bytes().any(|b| b <= b' ' || b == 0x7f))
+    {
+        return Err("cola android: invalid serial".into());
+    }
     Ok(opts)
 }
 
@@ -545,7 +566,25 @@ pub fn adb_install(root: &Path, apk: &Path, opts: &Opts) -> Result<i32, String> 
 }
 
 /// adb shell am start -n <aktywność> (cola apk run).
+pub fn valid_activity(activity: &str) -> bool {
+    // adb shell łączy argumenty w komendę shella urządzenia:
+    // aktywność z manifestu/CLI z `;`/`$()` byłaby wstrzyknięciem.
+    let Some((pkg, act)) = activity.split_once('/') else {
+        return false;
+    };
+    !pkg.is_empty()
+        && !act.is_empty()
+        && activity.len() <= 255
+        && activity
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'$'))
+        && !activity.contains("..")
+}
+
 pub fn adb_start(root: &Path, activity: &str, opts: &Opts) -> Result<i32, String> {
+    if !valid_activity(activity) {
+        return Err(format!("cola apk run: invalid activity {activity:?}"));
+    }
     let adb = find_binary(tool("adb").unwrap().binaries).ok_or_else(|| missing("adb"))?;
     let mut full: Vec<String> = Vec::new();
     if let Some(s) = &opts.serial {
@@ -901,6 +940,14 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn activity_validation_blocks_shell_injection() {
+        assert!(valid_activity("pl.example.app/.MainActivity"));
+        assert!(!valid_activity("pl.example.app/.Main;rm -rf /"));
+        assert!(!valid_activity("$(reboot)"));
+        assert!(!valid_activity("no-slash"));
     }
 
     #[test]

@@ -54,7 +54,15 @@ pub fn parse_host(server: &str) -> (String, bool) {
 }
 
 pub fn is_localhost(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1") || host.starts_with("127.")
+    // Tylko dokładne "localhost" albo adres IP loopback:
+    // "127.evil.example" / "127.0.0.1.evil.example" zaczynają się
+    // od "127.", a rozwiązują się przez DNS na publiczny adres —
+    // audyt własnego serwera nie może tak wyjść na zewnątrz.
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 /// Zgoda w configu: audit { own_server = true }
@@ -72,6 +80,9 @@ pub fn config_consent() -> bool {
 }
 
 pub fn check_target(server: &str, own_flag: bool) -> Result<(), String> {
+    if server.contains('@') {
+        return Err("cel z userinfo (@) odrzucony: podaj samo host:port".into());
+    }
     let (host, _) = parse_host(server);
     if is_localhost(&host) {
         return Ok(());
@@ -257,10 +268,13 @@ pub fn print_findings(findings: &[Finding]) {
 pub fn redact_headers(head: &str) -> String {
     head.lines()
         .map(|l| {
-            let low = l.to_ascii_lowercase();
+            // trim_start: nagłówek z wiodącą spacją też redagujemy
+            // (i tak jest przekazywany dalej w proxy).
+            let low = l.trim_start().to_ascii_lowercase();
             if low.starts_with("authorization:")
                 || low.starts_with("x-swap-token:")
                 || low.starts_with("x-signature:")
+                || low.starts_with("cookie:")
             {
                 format!("{}: [REDACTED]", l.split(':').next().unwrap_or("header"))
             } else {
@@ -282,17 +296,35 @@ fn read_head(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            // Gołe LF / Transfer-Encoding / duplikat albo za duży
+            // Content-Length: odrzuć zamiast przekazywać dalej
+            // z inną interpretacją niż upstream (smuggling).
+            if buf[..pos].windows(2).any(|w| w == b"\n\r")
+                || buf[..pos]
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| *b == b'\n' && (i == 0 || buf[i - 1] != b'\r'))
+            {
+                return None;
+            }
             let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
-            // doczytaj body wg Content-Length (limit 64 MiB)
-            let cl: usize = head
-                .lines()
-                .find_map(|l| {
-                    l.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|v| v.trim().parse().ok())
-                })
-                .unwrap_or(0)
-                .min(64 * 1024 * 1024);
+            let mut cl: Option<usize> = None;
+            for l in head.lines().skip(1) {
+                let low = l.trim_start().to_ascii_lowercase();
+                if low.starts_with("transfer-encoding:") {
+                    return None;
+                }
+                if let Some(v) = low.strip_prefix("content-length:") {
+                    if cl.is_some() {
+                        return None;
+                    }
+                    cl = Some(v.trim().parse().ok()?);
+                }
+            }
+            let cl = cl.unwrap_or(0);
+            if cl > 64 * 1024 * 1024 {
+                return None;
+            }
             let mut body = buf[pos + 4..].to_vec();
             while body.len() < cl {
                 let n = stream.read(&mut tmp).ok()?;
@@ -310,6 +342,16 @@ fn read_head(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     }
 }
 
+struct ConnGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+fn scopeguard(active: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> ConnGuard {
+    ConnGuard(active)
+}
+
 /// Proxy-audit: słucha lokalnie, przekazuje do upstream (własny swapsrv/
 /// rejestr), loguje metodę, ścieżkę, status i czas, tokeny redaguje.
 pub fn burp_proxy(bind: &str, upstream: &str, log: Option<PathBuf>) -> Result<(), String> {
@@ -320,13 +362,30 @@ pub fn burp_proxy(bind: &str, upstream: &str, log: Option<PathBuf>) -> Result<()
         .unwrap_or(upstream)
         .trim_end_matches('/')
         .to_string();
+    if !crate::bind_is_loopback(bind) {
+        return Err(format!(
+            "burp proxy słucha tylko na loopback (bind {bind} odrzucony)"
+        ));
+    }
     let listener = TcpListener::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
     eprintln!("swapsrv burp: proxy {bind} -> {upstream} (audyt własnego ruchu, tokeny redagowane)");
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut client) = stream else { continue };
+        // Limit połączeń jak w serwerze: bez niego proxy spawnował
+        // wątek + do 64 MiB body na każde połączenie bez ograniczeń.
+        if active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 64 {
+            active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = client.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
+        }
+        let active = std::sync::Arc::clone(&active);
         let addr = addr.clone();
         let log = log.clone();
         std::thread::spawn(move || {
+            let _guard = scopeguard(active);
             let started = Instant::now();
             let Some((head, body)) = read_head(&mut client) else {
                 return;
@@ -341,6 +400,8 @@ pub fn burp_proxy(bind: &str, upstream: &str, log: Option<PathBuf>) -> Result<()
                 return;
             };
             let _ = up.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = up.set_write_timeout(Some(Duration::from_secs(30)));
+            let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
             // przepisz Host na upstream, resztę bez zmian
             let mut fwd = String::new();
             for (i, l) in head.lines().enumerate() {
@@ -370,10 +431,24 @@ pub fn burp_proxy(bind: &str, upstream: &str, log: Option<PathBuf>) -> Result<()
                 .unwrap_or("?")
                 .to_string();
             let _ = client.write_all(&raw);
+            // Ścieżka/metoda z zapytania klienta: znaki sterujące
+            // nie mogą wstrzyknąć linii do logu/terminala.
+            let clean = |x: &str| {
+                x.chars()
+                    .map(|c| {
+                        if (c as u32) < 0x20 || c as u32 == 0x7f {
+                            '?'
+                        } else {
+                            c
+                        }
+                    })
+                    .take(512)
+                    .collect::<String>()
+            };
             let line = format!(
                 "{} {} -> {} {}ms req={}B resp={}B\n{}\n",
-                method,
-                path,
+                clean(&method),
+                clean(&path),
                 status,
                 started.elapsed().as_millis(),
                 body.len(),
@@ -382,8 +457,21 @@ pub fn burp_proxy(bind: &str, upstream: &str, log: Option<PathBuf>) -> Result<()
             );
             eprint!("{line}");
             if let Some(p) = &log {
-                if let Ok(mut fh) = fs::OpenOptions::new().create(true).append(true).open(p) {
-                    let _ = fh.write_all(line.as_bytes());
+                let symlink = p
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let mut opts = fs::OpenOptions::new();
+                opts.create(true).append(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                if !symlink {
+                    if let Ok(mut fh) = opts.open(p) {
+                        let _ = fh.write_all(line.as_bytes());
+                    }
                 }
             }
         });
@@ -400,6 +488,10 @@ mod tests {
         assert!(is_localhost("127.0.0.1"));
         assert!(is_localhost("localhost"));
         assert!(!is_localhost("example.com"));
+        assert!(!is_localhost("127.evil.example"));
+        assert!(!is_localhost("127.0.0.1.evil.example"));
+        assert!(is_localhost("127.0.0.2"));
+        assert!(check_target("http://127.0.0.1@evil.example:7421", false).is_err());
         assert_eq!(parse_host("http://127.0.0.1:7421/x").0, "127.0.0.1");
         assert!(check_target("http://127.0.0.1:7421", false).is_ok());
         assert!(check_target("http://example.com", false).is_err());

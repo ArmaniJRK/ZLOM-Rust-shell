@@ -386,6 +386,7 @@ fn private_temp_dir() -> std::io::Result<TempDir> {
     let base = std::env::temp_dir();
     for _ in 0..16 {
         let dir = base.join(format!("translations-{}", random_suffix()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -422,9 +423,12 @@ fn resolve_in_path(program: &str, path_var: Option<OsString>) -> Option<PathBuf>
         if !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join(program);
-        if is_executable(&candidate) {
-            return Some(candidate);
+        // Windows: programy w PATH mają .exe (python3.exe itd.).
+        for name in [program.to_string(), format!("{program}.exe")] {
+            let candidate = dir.join(&name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -456,7 +460,14 @@ fn run_command(name: &str, program: &str, args: &[OsString]) -> i32 {
         ));
         return 1;
     };
-    match Command::new(&path).args(args).status() {
+    // Sekrety SWAPSRV nie przechodzą do kompilowanego/uruchamianego
+    // kodu (env_get/exec w programie ich nie zobaczą).
+    match Command::new(&path)
+        .args(args)
+        .env_remove("SWAPSRV_TOKEN")
+        .env_remove("SWAPSRV_SIGN_KEY")
+        .status()
+    {
         Ok(status) => match status.code() {
             Some(code) => code.clamp(0, 255),
             None => {
@@ -534,7 +545,11 @@ pub fn run_translated(name: &str, to: Language, code: &str, run_args: &[OsString
                 Language::C => "cc",
                 _ => "c++",
             };
-            let bin = dir.0.join("program");
+            let bin = dir.0.join(if cfg!(windows) {
+                "program.exe"
+            } else {
+                "program"
+            });
             let bin_arg: OsString = bin.clone().into_os_string();
             let compiled = run_command(
                 name,
@@ -548,11 +563,17 @@ pub fn run_translated(name: &str, to: Language, code: &str, run_args: &[OsString
                 compiled
             }
         }
-        Language::Mould => run_command(
-            name,
-            "mouldc",
-            &with_args(&OsString::from("run"), std::slice::from_ref(&code_arg)),
-        ),
+        Language::Mould => {
+            // Argumenty programu też dla MOULD (wcześniej gubione):
+            // mouldc run plik -- argumenty...
+            let mut args = vec![
+                OsString::from("run"),
+                code_arg.clone(),
+                OsString::from("--"),
+            ];
+            args.extend_from_slice(run_args);
+            run_command(name, "mouldc", &args)
+        }
         Language::Kotlin => unreachable!("kotlin handled above"),
     };
     // dir kasuje się w Drop.

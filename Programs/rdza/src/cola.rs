@@ -1043,25 +1043,100 @@ pub fn parse_chimera(source: &str) -> Result<ChimeraPipeline, String> {
             targets: Vec::new(),
         });
     };
-    Ok(ChimeraPipeline {
+    let pipeline = ChimeraPipeline {
         stages: block
             .get_string_list("stages")
             .unwrap_or_else(|| vec!["build".into(), "test".into()]),
         artifacts: block.get_string_list("artifacts").unwrap_or_default(),
         targets: block.get_string_list("targets").unwrap_or_default(),
-    })
+    };
+    validate_chimera(&pipeline)?;
+    Ok(pipeline)
+}
+
+fn validate_chimera(pipeline: &ChimeraPipeline) -> Result<(), String> {
+    // Etapy to wyłącznie akcje deskryptora; pusta lista etapów
+    // nie może raportować sukcesu bez wykonania czegokolwiek.
+    if pipeline.stages.is_empty() || pipeline.stages.len() > 64 {
+        return Err("cola chimera: stages must contain 1..=64 stages".into());
+    }
+    for stage in &pipeline.stages {
+        if !crate::descriptor::actions().contains(&stage.as_str()) {
+            return Err(format!(
+                "cola chimera: unknown stage {stage:?} (available: {})",
+                crate::descriptor::actions().join(", ")
+            ));
+        }
+    }
+    if pipeline.artifacts.len() > 1024 || pipeline.targets.len() > 64 {
+        return Err("cola chimera: too many artifacts/targets".into());
+    }
+    for artifact in &pipeline.artifacts {
+        // Artefakt musi być ścieżką względną wewnątrz projektu:
+        // wcześniej artifacts = ["/etc/passwd"] albo ["../../.ssh/id"]
+        // kopiowało dowolny plik do target/chimera.
+        let path = Path::new(artifact);
+        if artifact.is_empty()
+            || artifact.len() > 512
+            || path.is_absolute()
+            || !path.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(format!(
+                "cola chimera: artifact must stay inside the project: {artifact:?}"
+            ));
+        }
+    }
+    for target in &pipeline.targets {
+        if target.is_empty()
+            || target.len() > 64
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!("cola chimera: invalid target {target:?}"));
+        }
+    }
+    Ok(())
 }
 
 /// `cola chimera [--dir KATALOG]`: wykonuje etapy pipeline'u jako akcje
 /// deskryptora, kopiuje artefakty do target/chimera/ i pisze raport.
 pub fn chimera_command(args: &[String]) -> Result<(), String> {
+    // Tylko --dir/-C KATALOG; nieznane argumenty to błąd, nie cisza.
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dir" | "-C" => i += 2,
+            a if a.starts_with("--dir=") => i += 1,
+            other => return Err(format!("cola chimera: unknown argument {other:?}")),
+        }
+    }
     let root = dir_arg(args);
     let descriptor =
         descriptor_path(&root).ok_or("cola chimera: brak deskryptora Cola.rdza w projekcie")?;
+    if fs::metadata(&descriptor)
+        .map(|m| m.len() > 1024 * 1024)
+        .unwrap_or(false)
+    {
+        return Err("cola chimera: descriptor exceeds the 1 MiB limit".into());
+    }
     let source = fs::read_to_string(&descriptor).map_err(|e| e.to_string())?;
     let pipeline = parse_chimera(&source)?;
+    let root_real = fs::canonicalize(&root).map_err(|e| e.to_string())?;
     let out_dir = root.join("target").join("chimera");
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    if out_dir
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("cola chimera: target/chimera is a symlink; refusing".into());
+    }
     let mut report = String::from("Chimera CI report\n");
     if !pipeline.targets.is_empty() {
         report.push_str(&format!("targets: {}\n", pipeline.targets.join(", ")));
@@ -1072,25 +1147,51 @@ pub fn chimera_command(args: &[String]) -> Result<(), String> {
             Ok(()) => report.push_str(&format!("stage {stage}: ok\n")),
             Err(e) => {
                 report.push_str(&format!("stage {stage}: FAILED: {e}\n"));
-                let _ = fs::write(out_dir.join("report.txt"), &report);
+                let _ = crate::native::write_atomic_path(
+                    &out_dir.join("report.txt"),
+                    report.as_bytes(),
+                );
                 return Err(format!("chimera stage {stage} failed: {e}"));
             }
         }
     }
+    let mut copied_names: std::collections::BTreeSet<String> = Default::default();
     for artifact in &pipeline.artifacts {
         let from = root.join(artifact);
-        if from.is_file() {
-            let name = from
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "artifact".into());
-            fs::copy(&from, out_dir.join(&name)).map_err(|e| e.to_string())?;
-            report.push_str(&format!("artifact {artifact}: copied\n"));
-        } else {
-            report.push_str(&format!("artifact {artifact}: missing\n"));
+        // Symlink artefaktu też nie może wyjść poza projekt.
+        let real = fs::canonicalize(&from).ok();
+        match real {
+            Some(real) if real.starts_with(&root_real) && real.is_file() => {
+                let name = real
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "artifact".into());
+                if name == "report.txt" || !copied_names.insert(name.clone()) {
+                    return Err(format!("cola chimera: artifact name collision: {name}"));
+                }
+                if fs::metadata(&real)
+                    .map(|m| m.len() > 512 * 1024 * 1024)
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "cola chimera: artifact {artifact} exceeds the 512 MiB limit"
+                    ));
+                }
+                // Kopiowanie przez tmp+rename: symlink w miejscu
+                // docelowym nie przekierowuje zapisu.
+                let data = fs::read(&real).map_err(|e| e.to_string())?;
+                crate::native::write_atomic_path(&out_dir.join(&name), &data)?;
+                report.push_str(&format!("artifact {artifact}: copied\n"));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "cola chimera: artifact escapes the project: {artifact}"
+                ));
+            }
+            None => report.push_str(&format!("artifact {artifact}: missing\n")),
         }
     }
-    fs::write(out_dir.join("report.txt"), &report).map_err(|e| e.to_string())?;
+    crate::native::write_atomic_path(&out_dir.join("report.txt"), report.as_bytes())?;
     print!("{report}");
     println!("chimera: artefakty i raport w {}", out_dir.display());
     Ok(())
@@ -1132,7 +1233,14 @@ pub fn installed_nodes() -> Vec<PkgNode> {
                 .map(|p| PathBuf::from(p).join(".rdza"))
         });
     let Some(home) = home else { return Vec::new() };
-    let Ok(text) = fs::read_to_string(home.join("status.rdza")) else {
+    let status = home.join("status.rdza");
+    if fs::metadata(&status)
+        .map(|m| m.len() > 16 * 1024 * 1024)
+        .unwrap_or(false)
+    {
+        return Vec::new();
+    }
+    let Ok(text) = fs::read_to_string(&status) else {
         return Vec::new();
     };
     let Ok(doc) = crate::format::parse(&text) else {
@@ -1161,24 +1269,44 @@ pub fn installed_nodes() -> Vec<PkgNode> {
         .collect()
 }
 
+/// Pole CSV (RFC 4180) z neutralizacją formuł arkuszowych:
+/// nazwa pakietu z przecinkiem/nową linią nie może wstrzyknąć
+/// dodatkowych encji, a `=cmd` nie może stać się formułą.
+fn csv_field(value: &str) -> String {
+    let value = value.replace(['\r', '\n'], " ");
+    let value = if value.starts_with(['=', '+', '-', '@', '\t']) {
+        format!("'{value}")
+    } else {
+        value
+    };
+    if value.contains([',', '"']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value
+    }
+}
+
 pub fn maltego_export(nodes: &[PkgNode]) -> String {
     let mut out = String::from("# Maltego entities (rdza.COLA)\n");
     out.push_str("Type,Value,Notes\n");
     for node in nodes {
         out.push_str(&format!(
-            "rdza.Package,{}@{},manual={}\n",
-            node.name, node.version, node.manual
+            "rdza.Package,{},{}\n",
+            csv_field(&format!("{}@{}", node.name, node.version)),
+            csv_field(&format!("manual={}", node.manual))
         ));
         for dep in &node.depends {
             out.push_str(&format!(
-                "rdza.Dependency,{dep},required by {}\n",
-                node.name
+                "rdza.Dependency,{},{}\n",
+                csv_field(dep),
+                csv_field(&format!("required by {}", node.name))
             ));
         }
         for provided in &node.provides {
             out.push_str(&format!(
-                "rdza.VirtualPackage,{provided},provided by {}\n",
-                node.name
+                "rdza.VirtualPackage,{},{}\n",
+                csv_field(provided),
+                csv_field(&format!("provided by {}", node.name))
             ));
         }
     }
@@ -1196,11 +1324,16 @@ pub fn maltego_command(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) != Some("export") {
         return Err("usage: cola maltego export [-o PLIK]".into());
     }
+    let rest = &args[1..];
+    let output = match rest {
+        [] => None,
+        [flag, path] if flag == "-o" => Some(path.clone()),
+        _ => return Err("usage: cola maltego export [-o PLIK]".into()),
+    };
     let nodes = installed_nodes();
     let text = maltego_export(&nodes);
-    if let Some(pos) = args.iter().position(|a| a == "-o") {
-        let path = args.get(pos + 1).ok_or("maltego export: -o needs a file")?;
-        fs::write(path, &text).map_err(|e| e.to_string())?;
+    if let Some(path) = output {
+        crate::native::write_atomic_path(Path::new(&path), text.as_bytes())?;
         println!("maltego: zapisano {path} ({} pakietów)", nodes.len());
     } else {
         print!("{text}");
@@ -1228,6 +1361,40 @@ mod tests {
     fn chimera_default_pipeline_without_block() {
         let pipeline = parse_chimera("build { step { program = \"cargo\" } }").unwrap();
         assert_eq!(pipeline.stages, ["build", "test", "package"]);
+    }
+
+    #[test]
+    fn chimera_rejects_traversal_and_unknown_stage() {
+        for source in [
+            "chimera {\n stages = [\"build\"]\n artifacts = [\"../../.ssh/id_ed25519\"]\n }",
+            "chimera {\n stages = [\"build\"]\n artifacts = [\"/etc/passwd\"]\n }",
+            "chimera {\n stages = [\"rm-rf\"]\n }",
+            "chimera {\n stages = []\n }",
+        ] {
+            assert!(parse_chimera(source).is_err(), "{source}");
+        }
+        assert!(parse_chimera(
+            "chimera {\n stages = [\"build\"]\n artifacts = [\"target/release/app\"]\n }"
+        )
+        .is_ok());
+        assert!(chimera_command(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn maltego_export_escapes_csv_and_formula_injection() {
+        let nodes = vec![PkgNode {
+            name: "evil,rdza.Key\ninjected".into(),
+            version: "=cmd".into(),
+            manual: true,
+            depends: vec!["=2+2".into(), "a\"b".into()],
+            provides: vec![],
+        }];
+        let text = maltego_export(&nodes);
+        assert!(!text.contains("\ninjected"), "{text}");
+        assert!(text.contains("\"evil,rdza.Key injected@=cmd\""), "{text}");
+        assert!(text.contains("'=2+2"), "{text}");
+        assert!(text.contains("\"a\"\"b\""), "{text}");
+        assert!(maltego_command(&["export".into(), "--bogus".into()]).is_err());
     }
 
     #[test]

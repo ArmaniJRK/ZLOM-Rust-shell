@@ -3,9 +3,10 @@
 //! Tylko metadata, tylko odczyt, std-only.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
-use crate::autopsy::{detect_type, entropy, sha256_hex, strings_sample};
+use crate::autopsy::{clean, detect_type, entropy, esc, sha256_hex, strings_sample};
 
 #[derive(Debug)]
 pub struct Section {
@@ -174,10 +175,6 @@ pub fn imports(d: &[u8]) -> Vec<String> {
     out
 }
 
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 pub fn meth_command(args: &[String]) -> Result<(), String> {
     let usage = "usage: rdza meth analyze <plik> [--json]";
     if args.first().map(String::as_str) != Some("analyze") {
@@ -186,13 +183,24 @@ pub fn meth_command(args: &[String]) -> Result<(), String> {
     let json = args.iter().any(|a| a == "--json");
     let target = args.get(1).ok_or(usage)?;
     let path = Path::new(target);
-    if fs::metadata(path)
-        .map(|meta| meta.len() > 512 * 1024 * 1024)
-        .unwrap_or(false)
-    {
+    let meta =
+        fs::metadata(path).map_err(|e| format!("meth: cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("meth: {target} is not a regular file"));
+    }
+    if meta.len() > 512 * 1024 * 1024 {
         return Err(format!("meth: {target} exceeds the 512 MiB analysis limit"));
     }
-    let data = fs::read(path).map_err(|e| format!("meth: cannot read {}: {e}", path.display()))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("meth: cannot read {}: {e}", path.display()))?;
+    let mut data = Vec::new();
+    file.by_ref()
+        .take(512 * 1024 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("meth: cannot read {}: {e}", path.display()))?;
+    if data.len() as u64 > 512 * 1024 * 1024 {
+        return Err(format!("meth: {target} exceeds the 512 MiB analysis limit"));
+    }
     let kind = detect_type(&data);
     let sections = if data.starts_with(b"\x7fELF") {
         elf_sections(&data)
@@ -210,7 +218,7 @@ pub fn meth_command(args: &[String]) -> Result<(), String> {
             imps.iter().map(|s| format!("\"{}\"", esc(s))).collect::<Vec<_>>().join(","));
         return Ok(());
     }
-    println!("meth: {target}");
+    println!("meth: {}", clean(target));
     println!("  typ:      {kind}");
     println!("  rozmiar:  {} B", data.len());
     println!("  sha256:   {}", sha256_hex(&data));
@@ -220,19 +228,21 @@ pub fn meth_command(args: &[String]) -> Result<(), String> {
         for s in &sections {
             println!(
                 "    {:<32} {:>10} B  entropia {:.3}",
-                s.name, s.size, s.entropy
+                clean(&s.name),
+                s.size,
+                s.entropy
             );
         }
     }
     if !imps.is_empty() {
         println!("  importy/biblioteki ({}):", imps.len());
         for i in &imps {
-            println!("    {i}");
+            println!("    {}", clean(i));
         }
     }
     println!("  stringi:  {strings} (>=6 znaków), próbka:");
     for s in &sample {
-        println!("    {s}");
+        println!("    {}", clean(s));
     }
     Ok(())
 }

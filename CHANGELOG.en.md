@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Hardening of all applications + Windows polish: ZLOM relative
+  PATH/mux guest/plugins/flash confirm/sandbox fds/session env;
+  RDZA/COLA native-builder sandbox, build.rs directives, module
+  and SWAPSRV-dep SHA-256, crates.io caps, chimera/autopsy/
+  maltego tests and escaping; SWAPSRV module ownership,
+  module+version+body signature, smuggling, rate limits; MOULD
+  capability bypasses closed; Translations Mould-emit validation.
+  Windows: cargo check x86_64-pc-windows-gnu everywhere, clear
+  mux/TUI/sandbox degradation. SECURITY.md (+EN) updated.
+
 - Android tools in ZLOM and COLA: `android`/`flash`/`serial`
   builtins and `cola android|flash|serial|usb` (adb/fastboot,
   heimdall, usb_modeswitch, putty/plink, picocom), device

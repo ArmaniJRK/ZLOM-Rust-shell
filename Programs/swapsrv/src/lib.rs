@@ -76,6 +76,55 @@ impl Config {
                 return Err(format!("config: duplikat bloku {name}"));
             }
         }
+        // Nieznany blok/klucz to zwykle literówka (np. `uplod = true`
+        // albo `tokn = ...`): ciche zignorowanie startowałoby serwer
+        // z innymi ustawieniami niż zamierzone. audit/client dozwolone,
+        // bo ten sam plik bywa configiem klienta/audytu.
+        for block in &doc.blocks {
+            let allowed: &[&str] = match block.name.as_str() {
+                "server" => &[
+                    "bind",
+                    "root",
+                    "token",
+                    "upload",
+                    "signing_key",
+                    "require_signature",
+                    "audit_log",
+                    "replication",
+                ],
+                "limits" => &[
+                    "rate_per_minute",
+                    "transfer_bytes_per_minute",
+                    "max_artifact_bytes",
+                    "quota_bytes",
+                ],
+                "user" => &[
+                    "name",
+                    "token",
+                    "upload",
+                    "rate_per_minute",
+                    "transfer_bytes_per_minute",
+                    "max_artifact_bytes",
+                    "quota_bytes",
+                ],
+                "audit" | "client" => continue,
+                other => return Err(format!("config: nieznany blok {other}")),
+            };
+            if !block.children.is_empty() {
+                return Err(format!(
+                    "config: blok {} nie przyjmuje bloków zagnieżdżonych",
+                    block.name
+                ));
+            }
+            for assignment in &block.assignments {
+                if !allowed.contains(&assignment.key.as_str()) {
+                    return Err(format!(
+                        "config: nieznany klucz {} w bloku {}",
+                        assignment.key, block.name
+                    ));
+                }
+            }
+        }
         if let Some(s) = doc.block("server") {
             if let Some(v) = get_str_checked(s, "bind")? {
                 cfg.bind = v.to_string();
@@ -116,8 +165,16 @@ impl Config {
         for b in doc.blocks_named("user") {
             let name = get_str_checked(b, "name")?.unwrap_or("").to_string();
             let token = get_str_checked(b, "token")?.unwrap_or("").to_string();
-            if !valid_name(&name) {
+            if !valid_name(&name) || matches!(name.as_str(), "token" | "anonymous") {
+                // "token"/"anonymous" to tożsamości wbudowane (stary
+                // token i anonimowy localhost): użytkownik o tej nazwie
+                // dzieliłby z nimi liczniki limitów i quota owner.
                 return Err(format!("user: nieprawidłowa nazwa {name:?}"));
+            }
+            if cfg.token.as_deref() == Some(token.as_str()) && !token.is_empty() {
+                return Err(format!(
+                    "user {name}: token identyczny z tokenem serwera (tożsamość niejednoznaczna)"
+                ));
             }
             if token.is_empty() {
                 return Err(format!("user {name}: brak tokenu"));
@@ -130,12 +187,20 @@ impl Config {
                     "user {name}: token już użyty przez innego użytkownika"
                 ));
             }
+            if cfg.users.len() >= 1024 {
+                return Err("config: za dużo użytkowników (limit 1024)".into());
+            }
             cfg.users.push(UserAccount {
                 name,
                 token,
                 upload: get_bool_checked(b, "upload")?.unwrap_or(false),
                 limits: limits_from_block(b)?,
             });
+        }
+        if cfg.require_signature && cfg.signing_key.is_none() {
+            // Bez klucza podpisu nie da się zweryfikować: wcześniej
+            // dowolny nagłówek X-Signature spełniał require_signature.
+            return Err("config: require_signature = true wymaga signing_key".into());
         }
         Ok(cfg)
     }
@@ -217,6 +282,143 @@ pub fn hmac_sha256_hex(key: &str, data: &[u8]) -> String {
     let inner = hex_bytes(&sha256::sha256_hex(&[ipad, data.to_vec()].concat()));
     sha256::sha256_hex(&[opad, inner].concat())
 }
+/// Podpis artefaktu wiążemy z modułem i wersją, nie tylko treścią:
+/// sam HMAC(body) dawał się odtworzyć (replay) dla innego modułu/
+/// wersji o tej samej treści. Klient podpisuje ten sam kontekst;
+/// replikacja zachowuje name/version, więc podpis dalej się zgadza.
+pub fn artifact_signature(key: &str, name: &str, version: &str, body: &[u8]) -> String {
+    let mut data = format!("swapsrv-v1\n{name}\n{version}\n").into_bytes();
+    data.extend_from_slice(body);
+    format!("hmac-sha256:{}", hmac_sha256_hex(key, &data))
+}
+
+/// Escape wartości do stringa .rdza: poza \\ i \" także znaki
+/// sterujące (surowy \r/\n w metadata wstrzyknąłby nowe klucze
+/// do module.rdza/manifestu).
+pub(crate) fn rdza_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push('?'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Czy adres bind jest wyłącznie loopback (IP loopback albo
+/// "localhost"). Sam prefiks "127.0.0.1" nie wystarcza:
+/// "127.0.0.1.evil.example:7421" zaczyna się tak samo, a rozwiązuje
+/// się na publiczny adres.
+pub fn bind_is_loopback(bind: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    match bind.to_socket_addrs() {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomowy zapis artefaktu: plik tymczasowy tworzony create_new
+/// (przewidywalna nazwa + fs::write podążałaby za podstawionym
+/// symlinkiem i nadpisała jego cel), potem rename na target.
+/// Odmawia, gdy target albo katalog meta/module.rdza są symlinkami.
+pub(crate) fn write_artifact_atomic(dir: &Path, target: &Path, data: &[u8]) -> Result<(), String> {
+    for _ in 0..16 {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let tmp = dir.join(format!(".upload-{}-{n}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                let result = file
+                    .write_all(data)
+                    .and_then(|()| file.flush())
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| fs::rename(&tmp, target).map_err(|e| e.to_string()));
+                if result.is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                return result;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("nie mogę utworzyć pliku tymczasowego".into())
+}
+
+/// Zapis pliku bez podążania za symlinkiem (metadata, module.rdza):
+/// podstawiony symlink w katalogu wersji nie przekieruje zapisu
+/// poza root. Istniejący zwykły plik jest obcinany.
+pub(crate) fn write_no_follow(path: &Path, data: &[u8]) -> Result<(), String> {
+    if path
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink() || !m.is_file())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "{}: symlink/nie-zwykły plik odrzucony",
+            path.display()
+        ));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        opts.custom_flags(0o400_000 | 0o4000); // O_NOFOLLOW|O_NONBLOCK
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        opts.custom_flags(0x0100 | 0o4000);
+    }
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(format!("{}: nie jest zwykłym plikiem", path.display()));
+    }
+    file.write_all(data).map_err(|e| e.to_string())
+}
+
+/// Metadata per artefakt (meta/<plik>.rdza + module.rdza) z odmową
+/// symlinków: katalog meta będący symlinkiem na zewnątrz roota
+/// nie może wyprowadzić zapisu poza root.
+pub(crate) fn write_metadata(dir: &Path, file: &str, meta: &str, also_module: bool) {
+    let meta_dir = dir.join("meta");
+    let meta_is_symlink = meta_dir
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !meta_is_symlink {
+        let _ = fs::create_dir_all(&meta_dir);
+        if !meta_dir
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            let _ = write_no_follow(&meta_dir.join(format!("{file}.rdza")), meta.as_bytes());
+        }
+    }
+    if also_module {
+        let _ = write_no_follow(&dir.join("module.rdza"), meta.as_bytes());
+    }
+}
+
 fn hex_bytes(h: &str) -> Vec<u8> {
     (0..h.len())
         .step_by(2)
@@ -368,7 +570,17 @@ fn payload_files(dir: &Path) -> Vec<PathBuf> {
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(true)
         })
-        .filter(|p| p.file_name().map(|n| n != "module.rdza").unwrap_or(true))
+        // Tylko nazwy, które serwer sam by przyjął: obcy plik
+        // (np. ".upload-..." po awarii albo "a b.txt" wrzucony
+        // ręcznie) w liście/manifestie psuł replikację dla całości
+        // (parse_manifest odrzuca cały manifest przez jeden wpis).
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n != "module.rdza" && valid_name(n))
+                .unwrap_or(false)
+        })
+        .take(10_000)
         .collect();
     files.sort();
     files
@@ -379,7 +591,30 @@ fn artifact_info(root: &Path, name: &str, version: &str, file: &Path) -> Option<
     if !inside_root(root, &dir) || !inside_root(root, file) {
         return None;
     }
-    let data = fs::read(file).ok()?;
+    // Hash strumieniowo: listowanie/manifest nie wczytują całego
+    // artefaktu (plik na dysku może być większy niż max_body).
+    let (size, sha, head) = {
+        let mut f = fs::File::open(file).ok()?;
+        if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return None;
+        }
+        let mut hasher = sha256::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut size = 0u64;
+        let mut head = Vec::new();
+        loop {
+            let n = f.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            if head.len() < 8 {
+                head.extend_from_slice(&buf[..n.min(8 - head.len())]);
+            }
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        (size, hasher.finalize_hex(), head)
+    };
     let fname = file.file_name()?.to_string_lossy().into_owned();
     let (mut signature, mut description, mut language, mut platform) =
         (String::new(), String::new(), String::new(), String::new());
@@ -396,7 +631,22 @@ fn artifact_info(root: &Path, name: &str, version: &str, file: &Path) -> Option<
         dir.join("meta").join(format!("{fname}.rdza")),
         dir.join("module.rdza"),
     ] {
-        if let Ok(meta) = fs::read_to_string(&meta_path) {
+        // Metadata: bez symlinków (meta/<plik>.rdza -> /etc/...
+        // ujawniałby pola z obcego pliku) i z limitem rozmiaru.
+        let meta_text = (|| -> Option<String> {
+            if meta_path
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink() || !m.is_file())
+                .unwrap_or(true)
+            {
+                return None;
+            }
+            let f = fs::File::open(&meta_path).ok()?;
+            let mut text = String::new();
+            f.take(64 * 1024).read_to_string(&mut text).ok()?;
+            Some(text)
+        })();
+        if let Some(meta) = meta_text {
             if let Ok(doc) = format::parse(&meta) {
                 if let Some(m) = doc.block("module") {
                     let get = |k: &str, cur: &str| {
@@ -429,7 +679,7 @@ fn artifact_info(root: &Path, name: &str, version: &str, file: &Path) -> Option<
         platform = p.name().to_string();
     }
     if kind.is_empty() {
-        kind = ArtifactKind::infer(&fname, &data).name().to_string();
+        kind = ArtifactKind::infer(&fname, &head).name().to_string();
     }
     if arch.is_empty() {
         arch = match platform.as_str() {
@@ -457,8 +707,8 @@ fn artifact_info(root: &Path, name: &str, version: &str, file: &Path) -> Option<
     Some(VersionInfo {
         version: version.to_string(),
         file: fname,
-        size: data.len() as u64,
-        sha256: sha256::sha256_hex(&data),
+        size,
+        sha256: sha,
         signature,
         description,
         language,
@@ -545,6 +795,9 @@ pub fn list_modules(root: &Path) -> Vec<(String, Vec<VersionInfo>)> {
                 vs.sort();
                 for v in vs {
                     versions.extend(artifacts(root, &name, &v));
+                    if versions.len() > 100_000 {
+                        break;
+                    }
                 }
             }
             if !versions.is_empty() {
@@ -611,6 +864,9 @@ struct Request {
     abi: Option<String>,
     executable: bool,
     body: Vec<u8>,
+    /// Zadeklarowany Content-Length (body może być puste, gdy
+    /// odrzuciliśmy zapytanie przed czytaniem treści).
+    declared_len: usize,
 }
 
 fn audit(cfg: &Config, event: &str) {
@@ -619,7 +875,27 @@ fn audit(cfg: &Config, event: &str) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        // Audit log: nie podążaj za symlinkiem, nowy plik 0600
+        // (nazwy modułów/użytkowników nie są publiczne).
+        if path
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink() || !m.is_file())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            opts.custom_flags(0o400_000); // O_NOFOLLOW
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            opts.custom_flags(0x0100);
+        }
+        if let Ok(mut f) = opts.open(path) {
             let clean: String = event
                 .chars()
                 .map(|c| if (c as u32) < 0x20 { '?' } else { c })
@@ -651,6 +927,25 @@ fn read_request(stream: &mut TcpStream, cfg: &Config) -> Option<Request> {
             return None;
         }
     }
+    // Gołe LF/CR w nagłówku to klasyczny wektor request smuggling
+    // (proxy i serwer widzą inne granice zapytania): tylko CRLF.
+    {
+        let raw = &buf[..header_end];
+        let mut i = 0;
+        while i < raw.len() {
+            match raw[i] {
+                b'\r' => {
+                    if raw.get(i + 1) != Some(&b'\n') {
+                        return None;
+                    }
+                    i += 2;
+                }
+                b'\n' => return None,
+                0 => return None,
+                _ => i += 1,
+            }
+        }
+    }
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let mut lines = head.lines();
     let first = lines.next()?;
@@ -677,45 +972,178 @@ fn read_request(stream: &mut TcpStream, cfg: &Config) -> Option<Request> {
     let mut content_length = 0usize;
     let mut seen_cl = false;
     let mut header_count = 0usize;
+    let mut seen_headers: Vec<String> = Vec::new();
     for line in lines {
+        if line.is_empty() {
+            continue;
+        }
         header_count += 1;
         if header_count > 64
             || line.len() > 8192
+            || line.starts_with([' ', '\t'])
             || line.chars().any(|c| (c as u32) < 0x20 && c != '\t')
         {
             return None;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
-            match k.as_str() {
-                "authorization" => {
-                    token = v.strip_prefix("Bearer ").map(|s| s.to_string());
-                }
-                "x-swap-token" => token = Some(v.to_string()),
-                "x-sha256" => sha256 = Some(v.to_string()),
-                "x-signature" => signature = Some(v.to_string()),
-                "x-force" => force = v == "1" || v.eq_ignore_ascii_case("true"),
-                "x-keep-extension" => keep_extension = v == "1" || v.eq_ignore_ascii_case("true"),
-                "x-artifact-kind" => kind = Some(v.to_string()),
-                "x-artifact-platform" => platform = Some(v.to_string()),
-                "x-artifact-arch" => arch = Some(v.to_string()),
-                "x-artifact-rustc" => rustc = Some(v.to_string()),
-                "x-artifact-abi" => abi = Some(v.to_string()),
-                "x-executable" => executable = v == "1" || v.eq_ignore_ascii_case("true"),
-                "content-length" => {
-                    if seen_cl {
-                        return None;
-                    }
-                    seen_cl = true;
-                    content_length = v.parse().ok()?;
-                }
-                "transfer-encoding" => return None,
-                _ => {}
+        // Linia bez dwukropka / z nieprawidłową nazwą: odrzuć zamiast
+        // ignorować (rozjazd parserów proxy <-> serwer = smuggling).
+        let (k, v) = line.split_once(':')?;
+        if k.is_empty()
+            || !k.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '!' | '#'
+                            | '$'
+                            | '%'
+                            | '&'
+                            | '\''
+                            | '*'
+                            | '+'
+                            | '-'
+                            | '.'
+                            | '^'
+                            | '_'
+                            | '`'
+                            | '|'
+                            | '~'
+                    )
+            })
+        {
+            return None;
+        }
+        let (k, v) = (k.to_ascii_lowercase(), v.trim());
+        // Duplikaty nagłówków singletonów: ostatni wygrywał po cichu,
+        // więc dwa Authorization/X-Force dawały niejednoznaczność.
+        const SINGLETONS: &[&str] = &[
+            "authorization",
+            "x-swap-token",
+            "x-sha256",
+            "x-signature",
+            "x-force",
+            "x-keep-extension",
+            "x-artifact-kind",
+            "x-artifact-platform",
+            "x-artifact-arch",
+            "x-artifact-rustc",
+            "x-artifact-abi",
+            "x-executable",
+            "content-length",
+            "host",
+        ];
+        if SINGLETONS.contains(&k.as_str()) {
+            if seen_headers.contains(&k) {
+                return None;
             }
+            seen_headers.push(k.clone());
+        }
+        match k.as_str() {
+            "authorization" => {
+                if token.is_some() {
+                    return None;
+                }
+                // Schemat Bearer bez względu na wielkość liter,
+                // dokładnie jeden token bez spacji.
+                let mut parts = v.split_whitespace();
+                token = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(scheme), Some(t), None) if scheme.eq_ignore_ascii_case("bearer") => {
+                        Some(t.to_string())
+                    }
+                    _ => return None,
+                };
+            }
+            "x-swap-token" => {
+                if token.is_some() {
+                    return None;
+                }
+                token = Some(v.to_string())
+            }
+            "x-sha256" => sha256 = Some(v.to_string()),
+            "x-signature" => signature = Some(v.to_string()),
+            "x-force" => force = v == "1" || v.eq_ignore_ascii_case("true"),
+            "x-keep-extension" => keep_extension = v == "1" || v.eq_ignore_ascii_case("true"),
+            "x-artifact-kind" => kind = Some(v.to_string()),
+            "x-artifact-platform" => platform = Some(v.to_string()),
+            "x-artifact-arch" => arch = Some(v.to_string()),
+            "x-artifact-rustc" => rustc = Some(v.to_string()),
+            "x-artifact-abi" => abi = Some(v.to_string()),
+            "x-executable" => executable = v == "1" || v.eq_ignore_ascii_case("true"),
+            "content-length" => {
+                if seen_cl || v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                seen_cl = true;
+                content_length = v.parse().ok()?;
+            }
+            "transfer-encoding" | "expect" => return None,
+            _ => {}
         }
     }
     if content_length > cfg.max_body {
         return None;
+    }
+    if method == "GET" && content_length > 0 {
+        // GET z treścią: nie czytamy jej w ogóle (nieautoryzowany
+        // klient nie wymusi alokacji max_body na połączenie).
+        return None;
+    }
+    // Treść PUT czytamy dopiero po wstępnej autoryzacji: bez
+    // poprawnego tokenu z prawem uploadu (albo przy wyłączonym
+    // uploadzie / przekroczonym max_artifact_bytes) zwracamy
+    // zapytanie z pustą treścią, a handle() odrzuci je 401/403/413
+    // zanim użyje body. Inaczej 64 połączenia x 64 MiB nieautoryzowanej
+    // treści zjadały pamięć serwera.
+    let read_body = if method == "PUT" && content_length > 0 {
+        let probe = Request {
+            method: method.clone(),
+            path: path.clone(),
+            token: token.clone(),
+            sha256: None,
+            signature: None,
+            force: false,
+            keep_extension: false,
+            kind: None,
+            platform: None,
+            arch: None,
+            rustc: None,
+            abi: None,
+            executable: false,
+            body: Vec::new(),
+            declared_len: content_length,
+        };
+        match identity(cfg, &probe) {
+            Some(id) => {
+                cfg.upload
+                    && id.upload
+                    && id
+                        .limits
+                        .max_artifact_bytes
+                        .map(|max| content_length as u64 <= max)
+                        .unwrap_or(true)
+            }
+            None => false,
+        }
+    } else {
+        content_length > 0
+    };
+    if !read_body && content_length > 0 {
+        return Some(Request {
+            method,
+            path,
+            token,
+            sha256,
+            signature,
+            force,
+            keep_extension,
+            kind,
+            platform,
+            arch,
+            rustc,
+            abi,
+            executable,
+            body: Vec::new(),
+            declared_len: content_length,
+        });
     }
     let mut body = buf[header_end..].to_vec();
     while body.len() < content_length {
@@ -747,6 +1175,7 @@ fn read_request(stream: &mut TcpStream, cfg: &Config) -> Option<Request> {
         abi,
         executable,
         body,
+        declared_len: content_length,
     })
 }
 
@@ -876,10 +1305,12 @@ fn rate_limited(stream: &mut TcpStream, retry_after: u64, what: &str) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_artifact(
     cfg: &Config,
     state: &ServerState,
     id: &Identity,
+    peer: &str,
     stream: &mut TcpStream,
     name: &str,
     version: &str,
@@ -908,8 +1339,14 @@ fn send_artifact(
             return;
         }
     }
+    // Anonimowy localhost: licznik per IP, nie wspólny dla wszystkich.
+    let transfer_key = if id.authenticated {
+        format!("user:{}", id.name)
+    } else {
+        format!("ip:{peer}")
+    };
     if let Err(retry) = state.limiter.check_transfer(
-        &format!("user:{}", id.name),
+        &transfer_key,
         id.limits.transfer_bytes_per_minute,
         info.size,
         limits::now_secs(),
@@ -925,34 +1362,48 @@ fn send_artifact(
         cfg,
         &format!("download {name}/{version}/{} user={}", info.file, id.name),
     );
-    let data = fs::read(cfg.root.join(name).join(version).join(&info.file)).unwrap_or_default();
-    respond(
-        stream,
-        "200 OK",
-        "application/octet-stream",
-        &data,
-        &[
-            ("X-Sha256", info.sha256.clone()),
-            ("X-Signature", info.signature.clone()),
-            ("X-Artifact-Kind", info.kind.clone()),
-            ("X-Artifact-Platform", info.platform.clone()),
-            ("X-Artifact-Arch", info.arch.clone()),
-            ("X-Artifact-Rustc", info.rustc.clone()),
-            ("X-Artifact-Abi", info.abi.clone()),
-            (
-                "X-Executable",
-                if info.executable {
-                    "1".into()
-                } else {
-                    "0".into()
-                },
-            ),
-            (
-                "Content-Disposition",
-                format!("attachment; filename=\"{}\"", info.file),
-            ),
-        ],
+    // Strumieniowo z dysku: artefakt nie musi mieścić się w pamięci.
+    let file_path = cfg.root.join(name).join(version).join(&info.file);
+    let Ok(mut file) = fs::File::open(&file_path) else {
+        respond(
+            stream,
+            "404 Not Found",
+            "text/plain",
+            b"no such file\n",
+            &[],
+        );
+        return;
+    };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(info.size);
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\n"
     );
+    for (k, v) in [
+        ("X-Sha256", info.sha256.clone()),
+        ("X-Signature", info.signature.clone()),
+        ("X-Artifact-Kind", info.kind.clone()),
+        ("X-Artifact-Platform", info.platform.clone()),
+        ("X-Artifact-Arch", info.arch.clone()),
+        ("X-Artifact-Rustc", info.rustc.clone()),
+        ("X-Artifact-Abi", info.abi.clone()),
+        (
+            "X-Executable",
+            if info.executable {
+                "1".into()
+            } else {
+                "0".into()
+            },
+        ),
+        (
+            "Content-Disposition",
+            format!("attachment; filename=\"{}\"", info.file),
+        ),
+    ] {
+        head.push_str(&format!("{k}: {}\r\n", sanitize_header_value(&v)));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = std::io::copy(&mut file, stream);
 }
 
 fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
@@ -1008,9 +1459,24 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
     // Limit zapytań per użytkownik; bez poprawnego tokenu per IP
     // (tylko gdy ustawiony domyślny limits.rate_per_minute).
     let (rate_key, rate_limit) = match &id {
-        Some(i) => (format!("user:{}", i.name), i.limits.rate_per_minute),
+        Some(i) if i.authenticated => (format!("user:{}", i.name), i.limits.rate_per_minute),
+        Some(i) => (format!("ip:{peer}"), i.limits.rate_per_minute),
         None => (format!("ip:{peer}"), cfg.limits.rate_per_minute),
     };
+    // Zgadwanie tokenu: bez skonfigurowanego limitu domyślnie
+    // 60 nieudanych autoryzacji/min/IP (z limitem w configu
+    // obowiązuje tamten, liczony wyżej per IP).
+    if id.is_none() && cfg.limits.rate_per_minute.is_none() {
+        if let Err(retry) =
+            state
+                .limiter
+                .check_request(&format!("authfail:{peer}"), Some(60), limits::now_secs())
+        {
+            audit(cfg, &format!("auth-rate-limit ip={peer}"));
+            rate_limited(stream, retry, "auth");
+            return;
+        }
+    }
     if let Err(retry) = state
         .limiter
         .check_request(&rate_key, rate_limit, limits::now_secs())
@@ -1170,7 +1636,9 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                     q_kind.as_deref(),
                     q_platform.as_deref(),
                 ) {
-                    Some(info) => send_artifact(cfg, state, &id, stream, name, version, &info),
+                    Some(info) => {
+                        send_artifact(cfg, state, &id, &peer, stream, name, version, &info)
+                    }
                     None => respond(
                         stream,
                         "404 Not Found",
@@ -1192,7 +1660,9 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                     .into_iter()
                     .find(|v| v.file == file)
                 {
-                    Some(info) => send_artifact(cfg, state, &id, stream, name, version, &info),
+                    Some(info) => {
+                        send_artifact(cfg, state, &id, &peer, stream, name, version, &info)
+                    }
                     None => respond(
                         stream,
                         "404 Not Found",
@@ -1243,7 +1713,7 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                     return;
                 }
                 if let Some(max) = id.limits.max_artifact_bytes {
-                    if req.body.len() as u64 > max {
+                    if req.declared_len as u64 > max {
                         audit(cfg, &format!("publish-reject-size {name} user={}", id.name));
                         respond(
                             stream,
@@ -1251,8 +1721,7 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                             "text/plain",
                             format!(
                                 "artifact {} B exceeds max_artifact_bytes {max} for user {}\n",
-                                req.body.len(),
-                                id.name
+                                req.declared_len, id.name
                             )
                             .as_bytes(),
                             &[],
@@ -1274,6 +1743,47 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                         &[],
                     );
                     return;
+                }
+                // Własność modułu: pierwszy publikujący (owner w
+                // metadata) jest właścicielem przestrzeni nazw.
+                // Inny użytkownik nie nadpisze (--force) ani nie
+                // dopisze artefaktu do cudzego modułu; stary wspólny
+                // token ("token") działa jak administrator, moduły
+                // bez ownera (pliki lokalne) są niczyje.
+                if id.authenticated && id.name != "token" {
+                    let owners: Vec<String> = list_modules(&cfg.root)
+                        .into_iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, vs)| {
+                            vs.iter()
+                                .map(|v| v.owner.clone())
+                                .filter(|o| !o.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !owners.is_empty() && !owners.contains(&id.name) {
+                        audit(
+                            cfg,
+                            &format!(
+                                "publish-reject-owner {name}/{version} user={} owners={}",
+                                id.name,
+                                owners.join(",")
+                            ),
+                        );
+                        respond(
+                            stream,
+                            "403 Forbidden",
+                            "text/plain",
+                            format!(
+                                "module {name} belongs to {}; user {} cannot publish to it\n",
+                                owners.join(","),
+                                id.name
+                            )
+                            .as_bytes(),
+                            &[],
+                        );
+                        return;
+                    }
                 }
                 let actual = sha256::sha256_hex(&req.body);
                 match &req.sha256 {
@@ -1366,6 +1876,16 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                 // Signature: HMAC-SHA256 verified when signing_key configured;
                 // otherwise stored unverified and marked as such.
                 let mut sig_verified = false;
+                if cfg.require_signature && cfg.signing_key.is_none() {
+                    respond(
+                        stream,
+                        "403 Forbidden",
+                        "text/plain",
+                        b"signature required but no signing_key configured\n",
+                        &[],
+                    );
+                    return;
+                }
                 if cfg.require_signature && req.signature.is_none() {
                     respond(
                         stream,
@@ -1377,7 +1897,7 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                     return;
                 }
                 if let (Some(key), Some(sig)) = (&cfg.signing_key, &req.signature) {
-                    let expected = format!("hmac-sha256:{}", hmac_sha256_hex(key, &req.body));
+                    let expected = artifact_signature(key, name, version, &req.body);
                     if !constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
                         audit(cfg, &format!("publish-reject-signature {name}/{version}"));
                         respond(
@@ -1486,12 +2006,9 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                     rate_limited(stream, retry, "transfer");
                     return;
                 }
-                let tmp = dir.join(format!(".upload-{}-{}", std::process::id(), &actual[..12]));
                 if fs::create_dir_all(&dir).is_err()
-                    || fs::write(&tmp, &req.body).is_err()
-                    || fs::rename(&tmp, &target).is_err()
+                    || write_artifact_atomic(&dir, &target, &req.body).is_err()
                 {
-                    let _ = fs::remove_file(&tmp);
                     respond(
                         stream,
                         "500 Internal Server Error",
@@ -1502,11 +2019,7 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                     return;
                 }
                 {
-                    let esc = |x: &str| {
-                        x.replace('\\', "\\\\")
-                            .replace('"', "\\\"")
-                            .replace(['\n', '\r'], " ")
-                    };
+                    let esc = rdza_escape;
                     let executable = req.executable || kind.default_executable();
                     let meta = format!(
                         "module {{\n    name = \"{name}\"\n    version = \"{version}\"\n    kind = \"{}\"\n    platform = \"{platform}\"\n    arch = \"{}\"\n    rustc = \"{}\"\n    abi = \"{}\"\n    executable = {executable}\n    signature = \"{}\"\n    signature_verified = {sig_verified}\n    sha256 = \"{actual}\"\n    owner = \"{}\"\n    original_name = \"{}\"\n}}\n",
@@ -1521,12 +2034,13 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
                         esc(&id.name),
                         esc(seg[3])
                     );
-                    let _ = fs::create_dir_all(dir.join("meta"));
-                    let _ = fs::write(dir.join("meta").join(format!("{file}.rdza")), &meta);
                     // module.rdza = metadata pierwszego/źródłowego artefaktu (zgodność).
-                    if kind == ArtifactKind::Source || !dir.join("module.rdza").exists() {
-                        let _ = fs::write(dir.join("module.rdza"), &meta);
-                    }
+                    write_metadata(
+                        &dir,
+                        file,
+                        &meta,
+                        kind == ArtifactKind::Source || !dir.join("module.rdza").exists(),
+                    );
                     // Serwer nigdy nie trzyma artefaktu jako wykonywalnego;
                     // bit ustawia klient przy pobraniu na życzenie użytkownika.
                     #[cfg(unix)]
@@ -1595,7 +2109,23 @@ pub fn serve_on(listener: TcpListener, cfg: Config) {
 }
 
 pub fn serve(cfg: Config) -> Result<(), String> {
-    let listener = TcpListener::bind(&cfg.bind).map_err(|e| format!("bind {}: {e}", cfg.bind))?;
+    // Bind poza loopback bez tokenu/użytkowników = anonimowy
+    // serwer w sieci. Sprawdzamy rozwiązane adresy (nie prefiks
+    // stringa) i wiążemy dokładnie ten adres, który sprawdziliśmy.
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<std::net::SocketAddr> = cfg
+        .bind
+        .to_socket_addrs()
+        .map_err(|e| format!("bind {}: {e}", cfg.bind))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("bind {}: brak adresu", cfg.bind));
+    }
+    if !addrs.iter().all(|a| a.ip().is_loopback()) && cfg.token.is_none() && cfg.users.is_empty() {
+        return Err("bind poza localhost wymaga tokenu albo użytkowników w configu".into());
+    }
+    let listener =
+        TcpListener::bind(addrs.as_slice()).map_err(|e| format!("bind {}: {e}", cfg.bind))?;
     eprintln!(
         "swapsrv: http://{} root={} upload={} token={} users={} replication={}",
         cfg.bind,
@@ -1652,11 +2182,71 @@ pub fn request_ext(
     {
         return Err("request: niedozwolony znak w metodzie/ścieżce/adresie".into());
     }
+    if method.is_empty()
+        || !method.chars().all(|c| c.is_ascii_uppercase() || c == '-')
+        || !path.starts_with('/')
+    {
+        return Err("request: nieprawidłowa metoda albo ścieżka".into());
+    }
+    for (k, _) in extra_headers {
+        if k.is_empty()
+            || !k.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '!' | '#'
+                            | '$'
+                            | '%'
+                            | '&'
+                            | '\''
+                            | '*'
+                            | '+'
+                            | '-'
+                            | '.'
+                            | '^'
+                            | '_'
+                            | '`'
+                            | '|'
+                            | '~'
+                    )
+            })
+        {
+            return Err(format!("request: nieprawidłowa nazwa nagłówka {k:?}"));
+        }
+    }
+    if server.starts_with("https://") {
+        return Err(
+            "request: https nie jest obsługiwane przez klienta SWAPSRV (użyj Tor onion albo reverse proxy z TLS po stronie serwera)"
+                .into(),
+        );
+    }
     let addr = server
         .strip_prefix("http://")
         .unwrap_or(server)
         .trim_end_matches('/');
-    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    // Adres to samo host:port: userinfo/ścieżka/query w URL
+    // ("127.0.0.1@evil.example:7421") myliły walidację localhost
+    // i mogły wysłać token w nieoczekiwane miejsce.
+    if addr.is_empty() || addr.contains(['@', '/', '?', '#']) {
+        return Err(format!("request: nieprawidłowy adres serwera {server:?}"));
+    }
+    use std::net::ToSocketAddrs;
+    let sock_addrs: Vec<std::net::SocketAddr> = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("connect {addr}: {e}"))?
+        .collect();
+    let mut stream = None;
+    let mut last_err = String::new();
+    for sock in &sock_addrs {
+        match TcpStream::connect_timeout(sock, Duration::from_secs(10)) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| format!("connect {addr}: {last_err}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut head = format!(
@@ -1678,7 +2268,10 @@ pub fn request_ext(
         .and_then(|_| stream.write_all(body))
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    let mut limited = stream.take(64 * 1024 * 1024 + 65536);
+    // take(limit + 1): przy samym take(limit) warunek > limit
+    // nigdy nie był prawdziwy i za duża odpowiedź była po cichu
+    // obcinana zamiast odrzucona.
+    let mut limited = stream.take(64 * 1024 * 1024 + 65536 + 1);
     limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     if raw.len() > 64 * 1024 * 1024 + 65536 {
         return Err("response too large".into());
@@ -1691,13 +2284,39 @@ pub fn request_ext(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .ok_or("bad status")?;
-    let headers = lines
+    let headers: Vec<(String, String)> = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
+    if headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return Err("response: transfer-encoding nieobsługiwane".into());
+    }
+    let body = raw[split + 4..].to_vec();
+    // Content-Length, gdy obecny, musi zgadzać się z treścią:
+    // obcięta/wydłużona odpowiedź to błąd, nie częściowy artefakt.
+    let cls: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if cls.len() > 1 {
+        return Err("response: duplikat Content-Length".into());
+    }
+    if let Some(cl) = cls.first() {
+        let declared: usize = cl.parse().map_err(|_| "response: zły Content-Length")?;
+        if declared != body.len() {
+            return Err(format!(
+                "response: Content-Length {declared}, odebrano {} B",
+                body.len()
+            ));
+        }
+    }
     Ok(Response {
         status,
         headers,
-        body: raw[split + 4..].to_vec(),
+        body,
     })
 }

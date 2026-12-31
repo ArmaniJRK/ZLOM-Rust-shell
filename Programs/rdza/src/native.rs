@@ -30,10 +30,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
-    net::TcpStream,
+    net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -907,8 +907,8 @@ pub fn toolchain_tool(name: &str) -> PathBuf {
                         .nth(1)
                         .map(|v| v.trim().trim_matches('"').to_string())
                     {
-                        if let Some(home) = std::env::var_os("HOME") {
-                            let base = PathBuf::from(home).join(".rustup/toolchains");
+                        if let Some(home) = crate::home_dir() {
+                            let base = home.join(".rustup/toolchains");
                             if let Ok(rd) = fs::read_dir(&base) {
                                 let mut cands: Vec<PathBuf> = rd
                                     .flatten()
@@ -992,19 +992,57 @@ fn manifest_env(manifest: &Manifest) -> Vec<(String, String)> {
     ]
 }
 
+/// Zapis przez tmp+rename w tym samym katalogu: symlink celu
+/// (np. cola.lock.rdza -> ~/.bashrc w spreparowanym repo) jest
+/// zastępowany, nie podążany.
+pub fn write_atomic_path(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_extension(format!("tmp-{}-{nonce}", std::process::id()));
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = options.open(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 fn run_cmd_env(
     program: &Path,
     args: &[String],
     cwd: &Path,
     env: &[(String, String)],
 ) -> Result<i32, String> {
-    eprintln!("[cola:native] {} {}", program.display(), args.join(" "));
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .envs(env.iter().cloned())
-        .status()
-        .map_err(|e| format!("cola: {}: {e}", program.display()))?;
+    // Natywny builder honoruje ten sam sandbox co delegacja cargo:
+    // wcześniej --sandbox=full był po cichu ignorowany, a rustc
+    // (ładujący proc-macro zależności) i build.rs działały bez
+    // limitów, z pełnym środowiskiem. Domyślnie limits.
+    eprintln!(
+        "[cola:native] {} {}",
+        program.display(),
+        crate::sandbox::redact_args(args).join(" ")
+    );
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let spec = crate::sandbox::SandboxSpec::new(mode, cwd, Some(Duration::from_secs(3600)));
+    let status = crate::sandbox::run(
+        &spec,
+        program,
+        args,
+        cwd,
+        env,
+        &format!("cola {}", program.display()),
+    )?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -1022,7 +1060,49 @@ pub struct BuildScriptOutput {
 /// Parsowanie dyrektyw `cargo:`/`cargo::` jak w cargo:
 /// rustc-cfg, rustc-link-lib, rustc-link-search, rustc-flags,
 /// rustc-env, rerun-if-changed, rerun-if-env-changed, warning, error.
+/// Czy argument linkowania z build.rs/cache jest bezpieczny:
+/// tylko -l/-L i ich wartości, bez flag przejmujących kompilację
+/// (-C linker=, -Z, --extern, -o, @plik odpowiedzi).
+pub fn valid_link_arg(arg: &str) -> bool {
+    if arg == "-l" || arg == "-L" {
+        return true;
+    }
+    if let Some(v) = arg.strip_prefix("-l") {
+        return !v.is_empty()
+            && v.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b':' | b'=')
+            });
+    }
+    if let Some(v) = arg.strip_prefix("-L") {
+        return !v.is_empty() && !v.bytes().any(|b| b < b' ' || b == 0x7f);
+    }
+    // Wartość po osobnym -l/-L (nazwa biblioteki albo ścieżka).
+    !arg.starts_with('-')
+        && !arg.is_empty()
+        && arg.len() <= 4096
+        && !arg.bytes().any(|b| b < b' ' || b == 0x7f)
+}
+
+fn valid_cfg_value(val: &str) -> bool {
+    // ident albo ident="wartość" bez wstrzyknięcia kolejnych cfg.
+    let (key, value) = match val.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (val, None),
+    };
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && value.is_none_or(|v| {
+            v.len() >= 2
+                && v.starts_with('"')
+                && v.ends_with('"')
+                && !v[1..v.len() - 1].contains(['"', '\\'])
+        })
+}
+
 pub fn parse_cargo_directives(out: &str) -> Result<BuildScriptOutput, String> {
+    if out.len() > 16 * 1024 * 1024 {
+        return Err("cola: build.rs output exceeds the 16 MiB limit".into());
+    }
     let mut o = BuildScriptOutput::default();
     for line in out.lines() {
         let line = line.trim();
@@ -1034,22 +1114,98 @@ pub fn parse_cargo_directives(out: &str) -> Result<BuildScriptOutput, String> {
         };
         let (key, val) = rest.split_once('=').unwrap_or((rest, ""));
         match key {
-            "rustc-cfg" => o.rustc_args.push(format!("--cfg={val}")),
+            "rustc-cfg" => {
+                if !valid_cfg_value(val) {
+                    return Err(format!("cola: build.rs: invalid rustc-cfg {val:?}"));
+                }
+                o.rustc_args.push(format!("--cfg={val}"));
+            }
             "rustc-check-cfg" => {}
             "rustc-link-lib" => {
+                // np. static:+whole-archive=foo jest legalne w cargo.
+                let lib = val.rsplit('=').next().unwrap_or(val);
+                if lib.is_empty()
+                    || !lib.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+')
+                    })
+                {
+                    return Err(format!("cola: build.rs: invalid rustc-link-lib {val:?}"));
+                }
                 o.link_args.push("-l".into());
                 o.link_args.push(val.to_string());
             }
             "rustc-link-search" => {
                 let v = val.split_once('=').map(|(_, p)| p).unwrap_or(val);
+                if v.is_empty() || v.bytes().any(|b| b < b' ') {
+                    return Err(format!("cola: build.rs: invalid rustc-link-search {val:?}"));
+                }
                 o.link_args.push("-L".into());
                 o.link_args.push(v.to_string());
             }
-            "rustc-flags" => o
-                .link_args
-                .extend(val.split_whitespace().map(str::to_string)),
+            "rustc-flags" => {
+                // Jak cargo: tylko -l/-L. Inne flagi (-Clinker=,
+                // -Z, --extern) przejmowałyby kompilację projektu.
+                let flags: Vec<&str> = val.split_whitespace().collect();
+                let mut i = 0;
+                while i < flags.len() {
+                    let flag = flags[i];
+                    if flag == "-l" || flag == "-L" {
+                        let Some(value) = flags.get(i + 1) else {
+                            return Err(format!(
+                                "cola: build.rs: rustc-flags {flag} without value"
+                            ));
+                        };
+                        if !valid_link_arg(value) {
+                            return Err(format!(
+                                "cola: build.rs: invalid rustc-flags value {value:?}"
+                            ));
+                        }
+                        o.link_args.push(flag.to_string());
+                        o.link_args.push(value.to_string());
+                        i += 2;
+                    } else if (flag.starts_with("-l") || flag.starts_with("-L"))
+                        && valid_link_arg(flag)
+                    {
+                        o.link_args.push(flag.to_string());
+                        i += 1;
+                    } else {
+                        return Err(format!(
+                            "cola: build.rs: rustc-flags only allows -l/-L, got {flag:?}"
+                        ));
+                    }
+                }
+            }
             "rustc-env" => {
                 if let Some((k, v)) = val.split_once('=') {
+                    // Env trafia do procesu rustc: LD_PRELOAD/PATH/
+                    // RUSTC itp. dawały wykonanie kodu poza build.rs.
+                    let upper = k.to_ascii_uppercase();
+                    if k.is_empty()
+                        || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        || crate::sandbox::env_key_dangerous(k)
+                        || matches!(
+                            upper.as_str(),
+                            "PATH"
+                                | "HOME"
+                                | "RUSTC"
+                                | "RUSTFLAGS"
+                                | "RUSTDOCFLAGS"
+                                | "CARGO"
+                                | "CC"
+                                | "CXX"
+                                | "AR"
+                                | "RANLIB"
+                                | "SHELL"
+                                | "OUT_DIR"
+                                | "CARGO_MANIFEST_DIR"
+                                | "CARGO_PKG_NAME"
+                                | "CARGO_PKG_VERSION"
+                        )
+                        || upper.starts_with("CARGO_FEATURE_")
+                        || upper.starts_with("CARGO_CFG_")
+                    {
+                        return Err(format!("cola: build.rs: forbidden rustc-env key {k:?}"));
+                    }
                     o.env.push((k.to_string(), v.to_string()));
                 }
             }
@@ -1126,48 +1282,61 @@ pub fn run_build_script(
                 .to_string(),
         )
     };
-    let mut cmd = Command::new(&exe);
-    cmd.current_dir(root)
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("HOME", std::env::var("HOME").unwrap_or_default())
-        .env(
-            "CARGO",
+    let mut env: Vec<(String, String)> = vec![
+        ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+        (
+            "HOME".into(),
+            crate::home_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+        (
+            "CARGO".into(),
             std::env::current_exe()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| "cola".into()),
-        )
-        .env("CARGO_PKG_NAME", pkg_name)
-        .env("CARGO_PKG_VERSION", pkg_version)
-        .env("CARGO_PKG_VERSION_MAJOR", major)
-        .env("CARGO_PKG_VERSION_MINOR", minor)
-        .env("CARGO_PKG_VERSION_PATCH", patch)
-        .env(
-            "CARGO_PKG_VERSION_PRE",
+        ),
+        ("CARGO_PKG_NAME".into(), pkg_name.to_string()),
+        ("CARGO_PKG_VERSION".into(), pkg_version.to_string()),
+        ("CARGO_PKG_VERSION_MAJOR".into(), major),
+        ("CARGO_PKG_VERSION_MINOR".into(), minor),
+        ("CARGO_PKG_VERSION_PATCH".into(), patch),
+        (
+            "CARGO_PKG_VERSION_PRE".into(),
             pkg_version
                 .split_once('-')
-                .map(|(_, pre)| pre)
-                .unwrap_or(""),
-        )
-        .env("CARGO_MANIFEST_DIR", root)
-        .env("CARGO_MANIFEST_LINKS", links.unwrap_or(""))
-        .env("OUT_DIR", out_dir)
-        .env("TARGET", target.unwrap_or(&host))
-        .env("HOST", &host)
-        .env("PROFILE", if release { "release" } else { "debug" })
-        .env("DEBUG", if release { "false" } else { "true" })
-        .env("OPT_LEVEL", if release { "3" } else { "0" })
-        .env("RUSTC", rustc())
-        .env("CARGO_ENCODED_RUSTFLAGS", "")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+                .map(|(_, pre)| pre.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "CARGO_MANIFEST_DIR".into(),
+            root.to_string_lossy().into_owned(),
+        ),
+        (
+            "CARGO_MANIFEST_LINKS".into(),
+            links.unwrap_or("").to_string(),
+        ),
+        ("OUT_DIR".into(), out_dir.to_string_lossy().into_owned()),
+        ("TARGET".into(), target.unwrap_or(&host).to_string()),
+        ("HOST".into(), host.clone()),
+        (
+            "PROFILE".into(),
+            if release { "release" } else { "debug" }.into(),
+        ),
+        (
+            "DEBUG".into(),
+            if release { "false" } else { "true" }.into(),
+        ),
+        ("OPT_LEVEL".into(), if release { "3" } else { "0" }.into()),
+        ("RUSTC".into(), rustc().to_string_lossy().into_owned()),
+        ("CARGO_ENCODED_RUSTFLAGS".into(), String::new()),
+    ];
     for f in features {
-        cmd.env(
+        env.push((
             format!("CARGO_FEATURE_{}", f.to_ascii_uppercase().replace('-', "_")),
-            "1",
-        );
+            "1".into(),
+        ));
     }
-    // CARGO_CFG_* jak w cargo, z triple'a targetu.
     let triple = target.unwrap_or(&host);
     let parts: Vec<&str> = triple.split('-').collect();
     let arch = parts.first().copied().unwrap_or("");
@@ -1178,44 +1347,51 @@ pub fn run_build_script(
     } else {
         "32"
     };
-    cmd.env("CARGO_CFG_TARGET_ARCH", arch)
-        .env("CARGO_CFG_TARGET_OS", os)
-        .env("CARGO_CFG_TARGET_ENV", env_name)
-        .env("CARGO_CFG_TARGET_POINTER_WIDTH", pointer_width)
-        .env("CARGO_CFG_TARGET_ENDIAN", "little")
-        .env(
-            "CARGO_CFG_TARGET_FAMILY",
-            if os == "windows" { "windows" } else { "unix" },
-        );
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => {
-                let mut out = String::new();
-                if let Some(mut so) = child.stdout.take() {
-                    let _ = so.read_to_string(&mut out);
-                }
-                if !status.success() {
-                    let mut err = String::new();
-                    if let Some(mut se) = child.stderr.take() {
-                        let _ = se.read_to_string(&mut err);
-                    }
-                    return Err(format!("cola: build.rs zakończył się błędem: {out} {err}"));
-                }
-                let parsed = parse_cargo_directives(&out)?;
-                for w in &parsed.warnings {
-                    eprintln!("[cola:build.rs] warning: {w}");
-                }
-                return Ok(parsed);
-            }
-            None if start.elapsed() > Duration::from_secs(60) => {
-                let _ = child.kill();
-                return Err("cola: build.rs przekroczył timeout 60 s".into());
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
+    env.extend([
+        ("CARGO_CFG_TARGET_ARCH".into(), arch.to_string()),
+        ("CARGO_CFG_TARGET_OS".into(), os.to_string()),
+        ("CARGO_CFG_TARGET_ENV".into(), env_name.to_string()),
+        (
+            "CARGO_CFG_TARGET_POINTER_WIDTH".into(),
+            pointer_width.into(),
+        ),
+        ("CARGO_CFG_TARGET_ENDIAN".into(), "little".into()),
+        (
+            "CARGO_CFG_TARGET_FAMILY".into(),
+            if os == "windows" { "windows" } else { "unix" }.into(),
+        ),
+    ]);
+    // Build script zależności to obcy kod: ten sam sandbox co
+    // maintainer scripts (domyślnie limits: timeout 60 s z zabiciem
+    // grupy procesów, rlimity, allowlista env; full = namespace,
+    // zapis tylko do katalogu roboczego). Wcześniej działał wprost,
+    // a stdout/stderr nie były drenowane (deadlock na pełnym pipe).
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let workdir = if out_dir.starts_with(root) {
+        root.to_path_buf()
+    } else {
+        out_dir.to_path_buf()
+    };
+    let spec = crate::sandbox::SandboxSpec::new(mode, &workdir, Some(Duration::from_secs(60)));
+    let output = crate::sandbox::run_output(
+        &spec,
+        &exe,
+        &[],
+        root,
+        &env,
+        "cola build.rs",
+        16 * 1024 * 1024,
+    )?;
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("cola: build.rs zakończył się błędem: {out} {err}"));
     }
+    let parsed = parse_cargo_directives(&out)?;
+    for w in &parsed.warnings {
+        eprintln!("[cola:build.rs] warning: {w}");
+    }
+    Ok(parsed)
 }
 
 // --- semver (std-only; COLA native nie zależy od crate semver) ---
@@ -1553,18 +1729,48 @@ fn swapsrv_get(path: &str) -> SwapsrvGet {
         .strip_prefix("http://")
         .ok_or("cola: SWAPSRV_URL musi być http://host:port (https przez tor/proxy)")?;
     let hostport = hostport.trim_end_matches('/');
-    let mut stream =
-        TcpStream::connect(hostport).map_err(|e| format!("cola: SWAPSRV {hostport}: {e}"))?;
+    if hostport.is_empty()
+        || hostport.len() > 255
+        || hostport.contains('@')
+        || !hostport.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'[' | b']' | b'_')
+        })
+        || path.bytes().any(|b| b <= b' ' || b == 0x7f)
+    {
+        return Err(format!(
+            "cola: invalid SWAPSRV address/path: {hostport:?} {path:?}"
+        ));
+    }
+    let addr = hostport
+        .to_socket_addrs()
+        .map_err(|e| format!("cola: SWAPSRV {hostport}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("cola: SWAPSRV {hostport}: brak adresu"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("cola: SWAPSRV {hostport}: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(30))).ok();
     let token = std::env::var("SWAPSRV_TOKEN").unwrap_or_default();
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-    );
+    if token.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err("cola: SWAPSRV_TOKEN contains whitespace/control characters".into());
+    }
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {token}\r\n")
+    };
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {hostport}\r\n{auth}Connection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
         .map_err(|e| e.to_string())?;
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).map_err(|e| e.to_string())?;
+    stream
+        .take(512 * 1024 * 1024 + 1)
+        .read_to_end(&mut resp)
+        .map_err(|e| e.to_string())?;
+    if resp.len() as u64 > 512 * 1024 * 1024 {
+        return Err("cola: SWAPSRV response exceeds the 512 MiB limit".into());
+    }
     let split = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1585,6 +1791,22 @@ fn swapsrv_get(path: &str) -> SwapsrvGet {
     Ok((headers, resp[split + 4..].to_vec()))
 }
 
+fn swapsrv_stamp(dest: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sha256", dest.display()))
+}
+/// Cache artefaktu SWAPSRV ważny tylko ze zgodnym stemplem SHA-256;
+/// podmieniony .rlib w target/cola/deps nie jest używany po cichu.
+fn swapsrv_cache_ok(dest: &Path) -> bool {
+    let Ok(expected) = fs::read_to_string(swapsrv_stamp(dest)) else {
+        return false;
+    };
+    let expected = expected.trim();
+    expected.len() == 64
+        && fs::read(dest)
+            .map(|data| crate::module_registry::sha256_hex(&data) == expected.to_ascii_lowercase())
+            .unwrap_or(false)
+}
+
 fn fetch_swapsrv(name: &str, version: &str, dest: &Path) -> Result<(), String> {
     fetch_swapsrv_kind(name, version, dest, None).map(|_| ())
 }
@@ -1594,10 +1816,28 @@ fn fetch_swapsrv_kind(
     dest: &Path,
     kind: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
+    if !valid_dep_name(name) || SemVer::parse(version).is_none() {
+        return Err(format!(
+            "cola: invalid swapsrv name/version {name:?} {version:?}"
+        ));
+    }
     let q = kind.map(|k| format!("?kind={k}")).unwrap_or_default();
     let (headers, body) = swapsrv_get(&format!("/module/{name}/{version}{q}"))?;
-    fs::create_dir_all(dest.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-    fs::write(dest, &body).map_err(|e| e.to_string())?;
+    // x-sha256 z serwera, gdy obecny, musi się zgadzać; stempel
+    // zapisujemy zawsze, żeby cache był rewalidowany lokalnie.
+    let digest = crate::module_registry::sha256_hex(&body);
+    if let Some((_, expected)) = headers.iter().find(|(k, _)| k == "x-sha256") {
+        if expected.len() != 64 || digest != expected.to_ascii_lowercase() {
+            return Err(format!(
+                "cola: SWAPSRV sha256 mismatch for {name} {version}"
+            ));
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    write_atomic_path(dest, &body)?;
+    write_atomic_path(&swapsrv_stamp(dest), format!("{digest}\n").as_bytes())?;
     Ok(headers)
 }
 
@@ -1655,6 +1895,15 @@ fn resolve_swapsrv(
             .unwrap_or(false);
     if exact && !opts.offline {
         return Ok(req.trim().trim_start_matches('v').to_string());
+    }
+    // cola.lock.rdza: zablokowana wersja swapsrv wygrywa z "latest"
+    // i nowszymi wersjami z serwera (reprodukowalność builda).
+    if let Ok(text) = fs::read_to_string(manifest.root.join("cola.lock.rdza")) {
+        if let Some(versions) = parse_cola_lock_versions(&text).get(name) {
+            if let Some(v) = resolve_version(req, versions)? {
+                return Ok(v);
+            }
+        }
     }
     let cached = cached_swapsrv_versions(manifest, name);
     if opts.offline {
@@ -1944,7 +2193,8 @@ fn build_deps(
             // używana wprost jako --extern, bez kompilacji źródła.
             // ABI .rlib zależy od wersji rustc — ostrzegamy przy różnicy.
             let ready_rlib = dir.join(format!("lib{}-{v}.rlib", n.replace('-', "_")));
-            if ready_rlib.is_file()
+            if swapsrv_cache_ok(&ready_rlib)
+                || (opts.offline && ready_rlib.is_file())
                 || (!opts.offline && fetch_swapsrv_kind(n, &v, &ready_rlib, Some("rlib")).is_ok())
             {
                 if *dev {
@@ -1961,7 +2211,7 @@ fn build_deps(
                 continue;
             }
             let artifact = dir.join(format!("{n}.rdza"));
-            if !artifact.is_file() {
+            if !swapsrv_cache_ok(&artifact) && !(opts.offline && artifact.is_file()) {
                 if opts.offline {
                     return Err(format!("cola: --offline: brak artefaktu {n}@{v} w cache"));
                 }
@@ -2279,7 +2529,25 @@ fn write_lock(manifest: &Manifest, lock: &[(String, String, String)]) -> Result<
             "package {{\n    name = {n:?}\n    version = {v:?}\n    source = {s:?}\n}}\n"
         ));
     }
-    fs::write(manifest.root.join("cola.lock.rdza"), text).map_err(|e| e.to_string())
+    write_atomic_path(&manifest.root.join("cola.lock.rdza"), text.as_bytes())
+}
+
+/// Wersje z cola.lock.rdza (name -> wersje), do preferencji
+/// resolverów crates/swapsrv. Lockfile był wcześniej tylko zapisywany.
+pub fn parse_cola_lock_versions(text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Ok(doc) = crate::format::parse(text) else {
+        return out;
+    };
+    for block in doc.blocks_named("package") {
+        if let (Some(name), Some(version)) = (block.get_str("name"), block.get_str("version")) {
+            let list = out.entry(name.to_string()).or_default();
+            if !list.iter().any(|v| v == version) {
+                list.push(version.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Generuje Cargo.toml tylko jako legacy compat (--compat-cargo).
@@ -3023,12 +3291,9 @@ fn run_suite(
 ) -> Result<i32, String> {
     println!("[cola:test] {label}");
     let env = test_env(manifest, built, out);
-    let status = Command::new(bin)
-        .args(harness)
-        .current_dir(root)
-        .envs(env.iter().cloned())
-        .status()
-        .map_err(|e| e.to_string())?;
+    let mode = crate::sandbox::resolve_mode(None)?;
+    let spec = crate::sandbox::SandboxSpec::new(mode, root, Some(Duration::from_secs(3600)));
+    let status = crate::sandbox::run(&spec, bin, harness, root, &env, "cola test")?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -3157,6 +3422,12 @@ fn project_build_command(
         return Ok(0);
     }
     if cmd == "run" {
+        if std::env::var_os("RDZA_SANDBOX_CLI").is_some() {
+            return Err(
+                "cola run: --sandbox applies to builds and tests, not to running the app; refusing to silently ignore it"
+                    .into(),
+            );
+        }
         let run_args: Vec<String> = args
             .iter()
             .skip_while(|a| *a != "--")
@@ -3501,8 +3772,11 @@ pub fn native_command(root: &Path, cmd: &str, args: &[String]) -> Result<i32, St
         return native_command(&member.root, "run", &member_args);
     }
     if opts.compat_cargo {
-        fs::write(root.join("Cargo.toml"), generate_cargo_toml(&manifest))
-            .map_err(|e| e.to_string())?;
+        write_atomic_path(
+            &root.join("Cargo.toml"),
+            generate_cargo_toml(&manifest).as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
         eprintln!("[cola:native] --compat-cargo: wygenerowano Cargo.toml, deleguję do cargo");
         return Ok(-1); // sygnał dla cola.rs: deleguj do cargo
     }
@@ -4112,5 +4386,28 @@ mod tests {
         assert_eq!(o.filter.as_deref(), Some("filtr"));
         assert_eq!(o.harness, ["--nocapture"]);
         assert!(parse_test_options(&["--bogus".to_string()], "test").is_err());
+    }
+
+    #[test]
+    fn cargo_directives_reject_injection() {
+        assert!(parse_cargo_directives("cargo:rustc-flags=-Clinker=/tmp/evil\n").is_err());
+        assert!(parse_cargo_directives("cargo:rustc-flags=-l ssl -L /usr/lib\n").is_ok());
+        assert!(parse_cargo_directives("cargo:rustc-env=LD_PRELOAD=/tmp/evil.so\n").is_err());
+        assert!(parse_cargo_directives("cargo:rustc-env=PATH=/tmp\n").is_err());
+        assert!(parse_cargo_directives("cargo:rustc-env=GEN_PATH=/tmp/gen.rs\n").is_ok());
+        assert!(parse_cargo_directives("cargo:rustc-cfg=feature=\"x\"\n").is_ok());
+        assert!(parse_cargo_directives("cargo:rustc-cfg=x\" )\n").is_err());
+        assert!(!valid_link_arg("-Clinker=/tmp/evil"));
+        assert!(valid_link_arg("-lssl"));
+    }
+
+    #[test]
+    fn cola_lock_versions_parse() {
+        let text = "root {\n name = \"app\"\n version = \"0.1.0\"\n}\n\
+                    package {\n name = \"serde\"\n version = \"1.0.200\"\n source = \"crates:serde@^1\"\n}\n\
+                    package {\n name = \"modul\"\n version = \"1.2.0\"\n source = \"swapsrv:modul@^1\"\n}\n";
+        let lock = parse_cola_lock_versions(text);
+        assert_eq!(lock["serde"], ["1.0.200"]);
+        assert_eq!(lock["modul"], ["1.2.0"]);
     }
 }

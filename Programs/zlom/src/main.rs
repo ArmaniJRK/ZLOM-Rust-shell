@@ -30,6 +30,7 @@ mod plugins;
 mod prompt;
 mod regex;
 mod sandbox;
+mod secure_io;
 mod shell;
 mod suggest;
 mod sys;
@@ -44,7 +45,11 @@ use std::io::IsTerminal;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os + lossy: nie-UTF8 argv nie może panikować powłoki.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let code = real_main(&args);
     std::process::exit(code);
 }
@@ -77,6 +82,16 @@ fn real_main(args: &[String]) -> i32 {
                 ),
             }
             println!("możliwości: {}", os::capabilities_summary());
+            let caps = os::capabilities();
+            if !caps.mux {
+                println!("{}", os::unsupported_message("mux"));
+            }
+            if !caps.tui {
+                println!("{}", os::unsupported_message("tui"));
+            }
+            if !caps.sandbox_limits {
+                println!("{}", os::unsupported_message("sandbox"));
+            }
             if let Some(home) = os::home_dir() {
                 println!("home: {}", home.display());
             }
@@ -183,7 +198,7 @@ fn run_script_file(path: &str, script_args: &[String], unsafe_flag: bool) -> i32
             return status;
         }
     }
-    match std::fs::read_to_string(path) {
+    match secure_io::read_capped_string(std::path::Path::new(path), secure_io::MAX_SCRIPT_BYTES) {
         Ok(content) => {
             let mut entry = path.to_string();
             for arg in script_args {
@@ -407,6 +422,15 @@ fn repl(unsafe_flag: bool) -> i32 {
                 if buffer.is_empty() && line.trim().is_empty() {
                     continue;
                 }
+                if buffer.len().saturating_add(line.len()) > secure_io::MAX_SCRIPT_BYTES as usize {
+                    eprintln!(
+                        "zlom: wejście przekracza limit {} bajtów — odrzucam kontynuację",
+                        secure_io::MAX_SCRIPT_BYTES
+                    );
+                    buffer.clear();
+                    shell.last_status = 2;
+                    continue;
+                }
                 if !buffer.is_empty() {
                     buffer.push('\n');
                 }
@@ -435,6 +459,7 @@ fn repl(unsafe_flag: bool) -> i32 {
 
 /// Ekspansja historii: `!!` = poprzednia komenda, `!n` = komenda numer n.
 fn expand_history(shell: &Shell, line: &str) -> String {
+    const MAX_EXPANDED_HISTORY: usize = 1024 * 1024;
     // Jak bash: brak ekspansji w pojedynczych cudzysłowach i po \!.
     // Wklejony tekst z '!!' nie może wykonać poprzedniej komendy.
     let mut out = String::new();
@@ -457,7 +482,11 @@ fn expand_history(shell: &Shell, line: &str) -> String {
         if !in_single && c == '!' && i + 1 < chars.len() {
             if chars[i + 1] == '!' {
                 if let Some(prev) = shell.history.last() {
-                    out.push_str(prev);
+                    if out.len().saturating_add(prev.len()) > MAX_EXPANDED_HISTORY {
+                        out.push_str("!!");
+                    } else {
+                        out.push_str(prev);
+                    }
                     i += 2;
                     continue;
                 }
@@ -471,7 +500,12 @@ fn expand_history(shell: &Shell, line: &str) -> String {
                 if let Ok(n) = num.parse::<usize>() {
                     if n >= 1 {
                         if let Some(entry) = shell.history.get(n - 1) {
-                            out.push_str(entry);
+                            if out.len().saturating_add(entry.len()) > MAX_EXPANDED_HISTORY {
+                                out.push('!');
+                                out.push_str(&num);
+                            } else {
+                                out.push_str(entry);
+                            }
                             i = j;
                             continue;
                         }
@@ -499,5 +533,14 @@ mod tests {
         assert_eq!(expand_history(&shell, "echo !"), "echo !");
         assert_eq!(expand_history(&shell, "echo '!!'"), "echo '!!'");
         assert_eq!(expand_history(&shell, "echo \\!!"), "echo !!");
+    }
+
+    #[test]
+    fn history_expansion_is_capped() {
+        let mut shell = Shell::new(false);
+        shell.history.push("x".repeat(600_000));
+        let expanded = expand_history(&shell, "!! !! !!");
+        assert!(expanded.len() <= 1024 * 1024 + 8, "{}", expanded.len());
+        assert!(expanded.contains("!!"));
     }
 }

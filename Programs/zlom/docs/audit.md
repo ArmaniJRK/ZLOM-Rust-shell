@@ -326,3 +326,70 @@ error (exit 2), never a silent fallback; `off` combined with
   stack first (unverified on device); `full` is chroot +
   seccomp denylist, not pivot_root/allowlist; Termux behaviour
   needs on-device verification (expected clear 126, no fallback).
+
+## 2026-12-31 hardening (second pass) + Windows polish
+
+- Relative PATH entries no longer execute cwd binaries on ANY
+  execution path (external spawn, `exec`, `env`, editor, plugin
+  python/host-exec/swapsrv, android tools, doctor tools, session
+  swapsrv, translate rustc/interpreter, MOULD rustc): bare names
+  resolve only through absolute PATH entries and the resolved
+  path is executed. Helper binaries (adb/fastboot/doctor tools/
+  swapsrv) must also be owned by the user/root and not
+  group/other-writable; doctor no longer executes tools found by
+  walking up from cwd.
+- Mux: session-name traversal rejected everywhere; caps on
+  clients/windows/panes/grid size/layout recursion; token format
+  strictly validated, fail-closed randomness, private atomic
+  token/layout/clipboard writes; daemon socket only shared when
+  the token file parses; WINDOWS/CLIENTS/SAVE_LAYOUT/NEW_WINDOW
+  require the owner uid (a guest token no longer spawns shells);
+  handshake/query deadlines; stale-socket cleanup never deletes
+  regular files.
+- Plugins: manifest `permissions.env` validation actually runs
+  (it validated the empty default before) and rejects loader/
+  PATH/HOME/interpreter env; version/platform/command shapes
+  validated (option/traversal injection via registry/bundle/
+  fetch); host-exec allowlist bare name no longer matches an
+  absolute path by basename; fs prefixes checked after
+  canonicalization (symlink/`~/.` cannot reach HOME, `~/.zlom`,
+  `~/.ssh`); entry containment for process/native plugins;
+  host-call/write/log caps; bounded JSON-RPC queue; drained+
+  capped stderr; trust flags only before plugin args; sign-key
+  permissions enforced; copy/integrity streaming with O_NOFOLLOW.
+  Residual: exec allowlist is per-program, not per-argument
+  (e.g. `git -c core.sshCommand=...` still runs); native plugins
+  are trusted code (dlopen), not a sandbox boundary.
+- Android/flash: confirmation must bind to a detected/specified
+  serial (arbitrary `--confirm` text no longer suffices);
+  fastboot requires exactly the detected device and always
+  passes `-s`; heimdall requires explicit serial+confirm (the
+  wrapper cannot read the serial back — user-declared);
+  usb_modeswitch config-file options rejected; logcat/install/
+  push/pull/reboot/serial/plink argument shapes allowlisted;
+  image inspection streams the hash and requires a regular file.
+- Backup/session/tools: private atomic writes (symlink replaced,
+  never followed), random staging dirs, streaming hashes, caps
+  on scans/entries/bytes, session restore env filtered
+  (LD_PRELOAD/PATH-relative/HOME/editor/token rejected), watch/
+  sysmon numeric ranges validated, sysmon clear-errors without
+  /proc instead of printing zeros.
+- Resource limits: script/source/stdin/translate/MOULD inputs
+  error on overflow instead of executing a truncated prefix;
+  command substitution/pipeline/plugin/compiler output drained
+  with caps; printf width/precision/total capped; mapfile/read
+  capped; expansion field/byte caps; glob matcher memoized;
+  regex repeat iterative; arithmetic recursion capped; editor
+  line/completion scans capped; prompt `.git/HEAD` small regular
+  file only; TUI listing capped.
+- Sandbox `full`: inherited fds closed with close_range (the old
+  3..1024 loop left host handles >=1024 reachable via
+  /proc/self/fd); setuid/setgid/capability-drop/capset/dumpable
+  failures abort with 126 instead of continuing.
+- Windows: `cargo check --target x86_64-pc-windows-gnu` passes
+  (compile-checked only, not hardware-tested). Mux (no ConPTY+
+  named pipes), TUI (no Console/VT raw mode) and sandbox/plugin
+  `limits|full` (no Job Objects/AppContainer) return clear
+  errors — never a silent downgrade; explicit `off` works.
+  `zlom --platform` and `doctor` state this. See
+  docs/platforms.md.

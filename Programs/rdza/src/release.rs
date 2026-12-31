@@ -139,6 +139,23 @@ pub fn parse_releases(text: &str) -> Result<Vec<Release>, String> {
             created: num("created"),
         };
         release.semver()?;
+        // file trafia do dir.join(file) przy weryfikacji: traversal
+        // czytałby dowolny plik jako artefakt wydania.
+        if release.file.is_empty()
+            || release.file.len() > 255
+            || release.file.contains(['/', '\\'])
+            || release.file == "."
+            || release.file == ".."
+            || release.name.is_empty()
+            || release.name.len() > 64
+            || !release
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || release.name.contains("..")
+        {
+            return Err("rdza release: invalid name/file in manifest".into());
+        }
         if release.sha256.len() != 64 || !release.sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("rdza release: sha256 w manifeście nie jest 64-znakowym hex".into());
         }
@@ -179,8 +196,20 @@ pub fn verify_release_signature(release: &Release, key_file: &Path) -> Result<bo
             .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap_or(""), 16))
             .collect::<Result<_, _>>()
             .map_err(|_| "rdza release: podpis ed25519 nie jest hex".to_string())?;
-        let dir = std::env::temp_dir().join(format!("rdza-release-verify-{}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rdza-release-verify-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
         let msg = dir.join("msg.bin");
         let sig_path = dir.join("sig.bin");
         fs::write(&msg, payload.as_bytes()).map_err(|e| e.to_string())?;
@@ -351,6 +380,12 @@ pub fn release_command(args: &[String], current_default: &str) -> Result<(), Str
                 .into_iter()
                 .next()
                 .ok_or_else(|| USAGE.to_string())?;
+            if fs::metadata(&manifest)
+                .map(|m| m.len() > 1024 * 1024)
+                .unwrap_or(false)
+            {
+                return Err("rdza release: manifest exceeds the 1 MiB limit".into());
+            }
             let text = fs::read_to_string(&manifest).map_err(|e| e.to_string())?;
             let releases = parse_releases(&text)?;
             let dir = opt(rest, "--dir").map(PathBuf::from).unwrap_or_else(|| {

@@ -20,3 +20,12 @@ pub mod release;
 pub mod repositories;
 pub mod sandbox;
 pub mod watch;
+
+/// Katalog domowy: HOME (Unix/Termux), a na Windows USERPROFILE
+/// (HOME zwykle nie istnieje). None, gdy żaden nie jest ustawiony.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}

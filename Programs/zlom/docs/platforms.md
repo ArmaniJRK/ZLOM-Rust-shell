@@ -19,8 +19,10 @@ ale nikt jeszcze nie uruchamiał tego na docelowym systemie.
 | macos-x86_64 | macos-amd64, darwin, osx | x86_64-apple-darwin | przygotowana (compile-only) |
 
 `zlom --platform` pokazuje wykrytą platformę, możliwości
-(job-control/sygnały/raw-terminal/mux/sandbox) oraz katalogi
-home i zlom.
+(job-control/sygnały/raw-terminal/mux/tui/sandbox, w tym jawne
+`sandbox-off=tak`), katalogi home i zlom, a dla niedostępnych
+mux/TUI/sandbox wypisuje konkretny powód i alternatywę.
+`doctor` pokazuje ten sam wiersz możliwości.
 
 ## Warstwa abstrakcji (`src/os.rs`)
 
@@ -48,16 +50,30 @@ są testowane jednostkowo także na Linuksie.
   TIOCGPTN/TIOCSPTLCK) — jasny błąd. Sandbox `full`
   niedostępny (namespaces to Linux), `limits` przez setrlimit.
   Niesprawdzone na sprzęcie: zachowanie termios/job control.
-- **Windows (przygotowane)**: REPL, `-c`, skrypty, wbudowane
-  komendy, zewnętrzne komendy z PATH+PATHEXT, zadania w tle
+- **Windows (przygotowane, compile-checked
+  `x86_64-pc-windows-gnu`, NIE testowane na sprzęcie Windows)**:
+  REPL, `-c`, skrypty, wbudowane komendy, zewnętrzne komendy
+  z PATH+PATHEXT (tylko bezwzględne wpisy PATH), zadania w tle
   (`&`, `jobs`, `fg`, `wait` — uchwyty dzieci trzyma rejestr
   w `sys.rs`, czekanie przez WinAPI), `kill` tylko TERM/KILL
-  (TerminateProcess) i `kill -l`. Niedostępne z jasnym błędem:
-  job control/`bg`/Ctrl-Z, sygnały POSIX poza TERM/KILL, mux,
-  TUI, sandbox `limits` i `full` (jawne `--sandbox=off` działa),
-  host.fs pluginów (brak O_NOFOLLOW). Edytor degraduje się do
-  czytania linii z promptem (bez raw mode). HOME uzupełniane
-  z USERPROFILE, config w `%APPDATA%\zlom`.
+  (TerminateProcess) i `kill -l`, `watch` bez `--exec`
+  (polling), porty szeregowe `COMn`. Niedostępne z jasnym
+  błędem i **bez cichego obniżenia**:
+  - **mux** — brak implementacji ConPTY + named pipes; użyj
+    osobnych okien Windows Terminal albo WSL/Termuxa. Żaden
+    słabszy zamiennik nie startuje po cichu.
+  - **TUI** — brak raw mode przez Console API/VT; działa REPL.
+  - **sandbox `limits`/`full`** (skrypty i pluginy) — brak
+    implementacji Job Objects/AppContainer; status 126.
+    Jawne `--sandbox=off` / `sandbox = "off"` działa i znaczy
+    dokładnie brak piaskownicy.
+  - job control/`bg`/Ctrl-Z, sygnały POSIX poza TERM/KILL,
+    host.fs pluginów (brak O_NOFOLLOW), `watch --exec`
+    (brak `/bin/sh`), `sysmon` (brak `/proc` — jasny błąd
+    zamiast mylących zer).
+  Edytor degraduje się do czytania linii z promptem (bez raw
+  mode). HOME uzupełniane z USERPROFILE, config
+  w `%APPDATA%\zlom`.
 
 ## Sprawdzanie cross-compile
 

@@ -61,6 +61,10 @@ pub const MAX_EXEC_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_EXEC_ARGV: usize = 64;
 pub const MAX_EXEC_ARG_BYTES: usize = 4096;
 pub const MAX_LOG_BYTES: usize = 4096;
+pub const MAX_HOST_CALLS: usize = 10_000;
+pub const MAX_HOST_LOG_LINES: usize = 1_000;
+pub const MAX_HOST_WRITE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PLUGIN_COMMANDS: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Minimalny JSON (zero zależności): parser + serializacja.
@@ -430,6 +434,38 @@ pub fn valid_plugin_name(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
+/// Wersja trafia m.in. jako argument swapsrv i do nazw artefaktów:
+/// tylko bezpieczny zestaw znaków, bez wiodącej kreski (opcja CLI).
+pub fn valid_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && !version.starts_with('-')
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        && !version.contains("..")
+}
+
+/// Platforma artefaktu swapsrv (`linux-x86_64`, `android-aarch64`).
+pub fn valid_platform(platform: &str) -> bool {
+    !platform.is_empty()
+        && platform.len() <= 64
+        && !platform.starts_with('-')
+        && platform
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !platform.contains("..")
+}
+
+fn valid_plugin_command(command: &str) -> bool {
+    !command.is_empty()
+        && command.len() <= 64
+        && !command.starts_with('-')
+        && command
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+}
+
 fn block_str(block: &Block, key: &str) -> Option<String> {
     block.get_str(key).map(str::to_string)
 }
@@ -476,6 +512,18 @@ pub fn parse_manifest(content: &str, dir: &Path) -> Result<Manifest, String> {
         }
         _ => DEFAULT_TIMEOUT_SECS,
     };
+    let version = block_str(block, "version").unwrap_or_else(|| "0.1.0".to_string());
+    if !valid_version(&version) {
+        return Err(format!("plugin.rdza: nieprawidłowa wersja: {version}"));
+    }
+    let description = block_str(block, "description").unwrap_or_default();
+    if description.len() > 1024 {
+        return Err("plugin.rdza: description za długie (limit 1024 B)".to_string());
+    }
+    let commands = block_list(block, "commands");
+    if commands.len() > MAX_PLUGIN_COMMANDS || commands.iter().any(|c| !valid_plugin_command(c)) {
+        return Err("plugin.rdza: nieprawidłowa lista commands".to_string());
+    }
     let mut permissions = Permissions::default();
     if let Some(perms) = block.child("permissions") {
         permissions.fs_read = block_list(perms, "fs_read");
@@ -483,24 +531,45 @@ pub fn parse_manifest(content: &str, dir: &Path) -> Result<Manifest, String> {
         permissions.network = perms.get_bool("network").unwrap_or(false);
         permissions.exec = perms.get_bool("exec").unwrap_or(false);
         permissions.exec_allow = block_list(perms, "exec_allow");
+        // Najpierw przypisanie, potem walidacja: wcześniej pętla
+        // sprawdzała pustą listę domyślną i LD_PRELOAD przechodził.
+        permissions.env = block_list(perms, "env");
+        permissions.network_hosts = block_list(perms, "network_hosts");
+        if permissions.fs_read.len() > 64
+            || permissions.fs_write.len() > 64
+            || permissions.exec_allow.len() > 64
+            || permissions.env.len() > 64
+            || permissions.network_hosts.len() > 64
+        {
+            return Err("plugin.rdza: za dużo wpisów w permissions (limit 64/listę)".to_string());
+        }
         for prefix in permissions.fs_read.iter().chain(&permissions.fs_write) {
             validate_permission_prefix(prefix)?;
         }
         for name in &permissions.env {
-            if name.is_empty()
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                || name.chars().next().is_some_and(|c| c.is_ascii_digit())
+            if name.len() > 128
+                || !crate::config::valid_env_name(name)
+                || crate::config::untrusted_env_name(name)
             {
-                return Err(format!("plugin.rdza: nieprawidłowa nazwa env: {name}"));
+                return Err(format!(
+                    "plugin.rdza: niedozwolona nazwa env: {name} \
+                     (loader/PATH/HOME/ZLOM_* nie mogą być uprawnieniem pluginu)"
+                ));
             }
         }
         for program in &permissions.exec_allow {
-            if program.is_empty() || program.contains('\0') {
-                return Err("plugin.rdza: nieprawidłowy wpis exec_allow".to_string());
+            let bare_ok = valid_plugin_command(program);
+            let absolute_ok = Path::new(program).is_absolute()
+                && program.len() <= 4096
+                && !program.contains('\0')
+                && !program.chars().any(|c| c.is_control());
+            if !bare_ok && !absolute_ok {
+                return Err(format!(
+                    "plugin.rdza: nieprawidłowy wpis exec_allow: {program} \
+                     (goła nazwa albo ścieżka bezwzględna)"
+                ));
             }
         }
-        permissions.env = block_list(perms, "env");
-        permissions.network_hosts = block_list(perms, "network_hosts");
         for host in &permissions.network_hosts {
             if !valid_network_host(host) {
                 return Err(format!("plugin.rdza: nieprawidłowy network_hosts: {host}"));
@@ -527,12 +596,12 @@ pub fn parse_manifest(content: &str, dir: &Path) -> Result<Manifest, String> {
     // jawnego trybu in-process (--trust-native-inprocess).
     Ok(Manifest {
         name,
-        version: block_str(block, "version").unwrap_or_else(|| "0.1.0".to_string()),
+        version,
         api,
         kind,
         entry,
-        description: block_str(block, "description").unwrap_or_default(),
-        commands: block_list(block, "commands"),
+        description,
+        commands,
         permissions,
         sandbox,
         timeout_secs,
@@ -647,11 +716,22 @@ pub fn discover(home: &str) -> Vec<Result<Manifest, String>> {
     let Ok(entries) = std::fs::read_dir(&root) else {
         return out;
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir() && p.join("plugin.rdza").is_file())
-        .collect();
+    // Skan ograniczony: discover idzie przy wyszukiwaniu komend,
+    // więc katalog z milionem wpisów nie może zawieszać powłoki.
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.take(4096) {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if path.join("plugin.rdza").is_file() {
+            dirs.push(path);
+        }
+    }
     dirs.sort();
     dirs.truncate(crate::plugins::MAX_PLUGINS);
     for dir in dirs {
@@ -723,7 +803,10 @@ fn validate_permission_prefix(prefix: &str) -> Result<(), String> {
     if prefix.is_empty() || prefix.contains('\0') {
         return Err("plugin.rdza: pusty prefiks uprawnień fs".to_string());
     }
-    let broad = matches!(prefix, "/" | "~" | "~/" | "/home" | "/etc" | "/usr");
+    let broad = matches!(
+        prefix,
+        "/" | "~" | "~/" | "~/." | "/home" | "/etc" | "/usr" | "/root"
+    );
     if broad {
         return Err(format!(
             "plugin.rdza: prefiks uprawnień fs zbyt szeroki: {prefix}"
@@ -743,6 +826,39 @@ fn validate_permission_prefix(prefix: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Czy kanoniczny prefiks jest dopuszczalny: nie korzeń, nie HOME
+/// ani jego przodek, nie wnętrze ~/.zlom (config/tokeny/pluginy
+/// startowe), ~/.ssh, ~/.gnupg ani katalogi poświadczeń systemu.
+/// Sprawdzamy PO canonicalize, więc symlink i `~/.` nie omijają reguły.
+fn canonical_prefix_allowed(real: &Path, home: &str) -> bool {
+    if real.parent().is_none() {
+        return false; // "/"
+    }
+    let home_real = std::fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home));
+    if real == home_real || home_real.starts_with(real) {
+        return false;
+    }
+    for sensitive in [".zlom", ".ssh", ".gnupg"] {
+        let dir = home_real.join(sensitive);
+        if real == dir || real.starts_with(&dir) {
+            return false;
+        }
+    }
+    for sensitive in [
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/sudoers.d",
+        "/root",
+    ] {
+        let dir = Path::new(sensitive);
+        if real == dir || real.starts_with(dir) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Rozwiązuje ścieżkę do postaci kanonicznej i sprawdza prefiksy.
@@ -767,7 +883,10 @@ pub fn resolve_allowed_path(path: &str, prefixes: &[String], home: &str) -> Opti
         }
         let prefix_path = expand_home(prefix, home);
         match std::fs::canonicalize(&prefix_path) {
-            Ok(real) => target == real || target.starts_with(&real),
+            Ok(real) => {
+                canonical_prefix_allowed(&real, home)
+                    && (target == real || target.starts_with(&real))
+            }
             Err(_) => false,
         }
     });
@@ -950,23 +1069,17 @@ if __name__ == "__main__":
 "#;
 
 fn ensure_python_shim(home: &str) -> Result<PathBuf, String> {
-    let dir = Path::new(home).join(".zlom").join("plugin-api");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("plugin-api: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let zlom_dir = Path::new(home).join(".zlom");
+    crate::secure_io::ensure_private_dir(&zlom_dir).map_err(|e| format!("plugin-api: {e}"))?;
+    let dir = zlom_dir.join("plugin-api");
+    crate::secure_io::ensure_private_dir(&dir).map_err(|e| format!("plugin-api: {e}"))?;
     let path = dir.join("zlom_plugin.py");
-    // Zapis tylko gdy treść inna; plik 0600.
-    let current = std::fs::read_to_string(&path).unwrap_or_default();
+    // Odczyt z limitem i zapis atomowy: symlink w miejscu shima jest
+    // zastępowany, nie podążany; istniejący katalogu nie chmodujemy.
+    let current = crate::secure_io::read_capped_string(&path, 64 * 1024).unwrap_or_default();
     if current != PYTHON_SHIM {
-        std::fs::write(&path, PYTHON_SHIM).map_err(|e| format!("plugin-api: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+        crate::secure_io::write_private_atomic(&path, PYTHON_SHIM.as_bytes(), 0o600)
+            .map_err(|e| format!("plugin-api: {e}"))?;
     }
     Ok(dir)
 }
@@ -980,6 +1093,23 @@ struct RunContext<'a> {
     home: String,
     manifest: &'a Manifest,
     deadline: Instant,
+    host_calls: std::cell::Cell<usize>,
+    host_log_lines: std::cell::Cell<usize>,
+    host_write_bytes: std::cell::Cell<usize>,
+}
+
+impl RunContext<'_> {
+    fn new<'a>(shell: &'a Shell, home: String, manifest: &'a Manifest) -> RunContext<'a> {
+        RunContext {
+            shell,
+            home,
+            manifest,
+            deadline: Instant::now() + Duration::from_secs(manifest.timeout_secs),
+            host_calls: std::cell::Cell::new(0),
+            host_log_lines: std::cell::Cell::new(0),
+            host_write_bytes: std::cell::Cell::new(0),
+        }
+    }
 }
 
 fn plugin_env(ctx: &RunContext) -> Vec<(String, String)> {
@@ -988,7 +1118,7 @@ fn plugin_env(ctx: &RunContext) -> Vec<(String, String)> {
         .shell
         .get_var("PATH")
         .map(crate::sandbox::sanitize_path)
-        .unwrap_or_else(|| "/usr/bin:/bin".to_string());
+        .unwrap_or_else(|| crate::sandbox::default_path().to_string());
     env.push(("PATH".to_string(), path));
     env.push(("HOME".to_string(), ctx.home.clone()));
     for name in ["TERM", "LANG"] {
@@ -1003,8 +1133,14 @@ fn plugin_env(ctx: &RunContext) -> Vec<(String, String)> {
     }
     // Tylko zadeklarowane zmienne z uprawnień env.
     for name in &ctx.manifest.permissions.env {
+        // Obrona w głąb: manifest mógł powstać poza parse_manifest.
+        if crate::config::untrusted_env_name(name) {
+            continue;
+        }
         if let Some(value) = ctx.shell.get_var(name) {
-            env.push((name.clone(), value.to_string()));
+            if value.len() <= 64 * 1024 {
+                env.push((name.clone(), value.to_string()));
+            }
         }
     }
     env.push((
@@ -1029,13 +1165,67 @@ fn plugin_env(ctx: &RunContext) -> Vec<(String, String)> {
     env
 }
 
+/// Entry po kanonikalizacji musi zostać wewnątrz katalogu pluginu
+/// (symlink entry -> /tmp/evil nie może stać się programem pluginu).
+fn contained_entry(manifest: &Manifest) -> Result<PathBuf, String> {
+    let dir = std::fs::canonicalize(&manifest.dir)
+        .map_err(|e| format!("plugin {}: katalog: {e}", manifest.name))?;
+    let entry = std::fs::canonicalize(dir.join(&manifest.entry)).map_err(|e| {
+        format!(
+            "plugin {}: brak entry {}: {e}",
+            manifest.name, manifest.entry
+        )
+    })?;
+    if !entry.starts_with(&dir) || !entry.is_file() {
+        return Err(format!(
+            "plugin {}: entry {} wychodzi poza katalog pluginu",
+            manifest.name, manifest.entry
+        ));
+    }
+    Ok(entry)
+}
+
+/// Windows: limits/full pluginu nie mają implementacji Job Objects/
+/// AppContainer. Jasny błąd zamiast cichego uruchomienia bez limitów;
+/// jawne sandbox=off działa (timeout procesu nadal obowiązuje).
+fn plugin_sandbox_gate(manifest: &Manifest) -> Result<(), String> {
+    if manifest.sandbox != SandboxMode::Off && !crate::os::capabilities().sandbox_limits {
+        return Err(format!(
+            "plugin {}: sandbox={} niedostępny na tej platformie; \
+             nie obniżam do off (ustaw świadomie sandbox = \"off\" w manifeście)",
+            manifest.name,
+            manifest.sandbox.name()
+        ));
+    }
+    if manifest.sandbox == SandboxMode::Full && crate::os::is_windows() {
+        return Err(format!(
+            "plugin {}: sandbox=full niedostępny na Windows; nie obniżam do limits/off",
+            manifest.name
+        ));
+    }
+    Ok(())
+}
+
 fn build_command(ctx: &RunContext) -> Result<Command, String> {
+    plugin_sandbox_gate(ctx.manifest)?;
     let manifest = ctx.manifest;
-    let entry_path = manifest.dir.join(&manifest.entry);
+    let entry_path = contained_entry(manifest)?;
     let mut argv: Vec<String> = Vec::new();
     match manifest.kind {
         PluginKind::Python => {
-            argv.push("python3".to_string());
+            // Rozwiązana ścieżka bezwzględna, nie goła nazwa: względny
+            // wpis PATH nie wybierze python3 z bieżącego katalogu.
+            // W trybie full argv jest ignorowane (bwrap woła python3
+            // z oczyszczonego PATH wewnątrz piaskownicy).
+            let python = if manifest.sandbox == SandboxMode::Full {
+                PathBuf::from("python3")
+            } else {
+                let path_var = ctx.shell.get_var("PATH").unwrap_or("/usr/bin:/bin");
+                crate::secure_io::resolve_program("python3", path_var).ok_or_else(|| {
+                    "plugin python: nie znaleziono python3 w bezwzględnych wpisach PATH".to_string()
+                })?
+            };
+            argv.push(python.to_string_lossy().to_string());
             argv.push(entry_path.to_string_lossy().to_string());
         }
         PluginKind::Rust | PluginKind::Process => {
@@ -1084,11 +1274,13 @@ fn build_bwrap_command(
     env: &[(String, String)],
 ) -> Result<Command, String> {
     let manifest = ctx.manifest;
-    let bwrap = find_in_path(ctx.shell.get_var("PATH"), "bwrap").ok_or_else(|| {
-        "sandbox=full: brak bubblewrap (bwrap) w PATH; plugin NIE został \
+    let bwrap = find_in_path(ctx.shell.get_var("PATH"), "bwrap")
+        .filter(|path| crate::secure_io::trusted_executable(path))
+        .ok_or_else(|| {
+            "sandbox=full: brak bubblewrap (bwrap) w PATH; plugin NIE został \
          uruchomiony (nie obniżam do limits)"
-            .to_string()
-    })?;
+                .to_string()
+        })?;
     let mut cmd = Command::new(bwrap);
     cmd.args([
         "--unshare-all",
@@ -1106,7 +1298,7 @@ fn build_bwrap_command(
     if manifest.permissions.network {
         cmd.arg("--share-net");
     }
-    for dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc"] {
+    for dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ssl"] {
         if Path::new(dir).exists() {
             cmd.args(["--ro-bind", dir, dir]);
         }
@@ -1119,11 +1311,19 @@ fn build_bwrap_command(
         .chain(manifest.permissions.fs_write.iter())
     {
         let path = expand_home(prefix, &ctx.home);
-        if path.exists() {
-            let s = path.to_string_lossy().to_string();
-            let write = manifest.permissions.fs_write.contains(prefix);
-            cmd.args([if write { "--bind" } else { "--ro-bind" }, &s, &s]);
+        // Montujemy kanoniczną ścieżkę po tej samej kontroli co
+        // host.fs: symlink prefiksu do / albo HOME nie przejdzie.
+        let Ok(real) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical_prefix_allowed(&real, &ctx.home) {
+            return Err(format!(
+                "sandbox=full: prefiks uprawnień fs zbyt szeroki/wrażliwy: {prefix}"
+            ));
         }
+        let s = real.to_string_lossy().to_string();
+        let write = manifest.permissions.fs_write.contains(prefix);
+        cmd.args([if write { "--bind" } else { "--ro-bind" }, &s, &s]);
     }
     cmd.args([
         "--ro-bind",
@@ -1154,17 +1354,8 @@ fn build_bwrap_command(
 }
 
 fn find_in_path(path_var: Option<&str>, program: &str) -> Option<PathBuf> {
-    let path_var = path_var.unwrap_or("/usr/bin:/bin");
-    for dir in path_var.split(':') {
-        if dir.is_empty() || !dir.starts_with('/') {
-            continue;
-        }
-        let candidate = Path::new(dir).join(program);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let path_var = path_var.unwrap_or_else(|| crate::sandbox::default_path());
+    crate::secure_io::resolve_program(program, path_var)
 }
 
 fn rpc_error(id: &Json, code: i64, message: &str) -> Json {
@@ -1195,8 +1386,18 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
     let method = message.get("method").and_then(Json::as_str).unwrap_or("");
     let params = message.get("params").cloned().unwrap_or(Json::Null);
     let perms = &ctx.manifest.permissions;
+    let calls = ctx.host_calls.get() + 1;
+    ctx.host_calls.set(calls);
+    if calls > MAX_HOST_CALLS {
+        return rpc_error(&id, -32003, "limit wywołań host.* pluginu przekroczony");
+    }
     match method {
         "host.log" => {
+            let lines = ctx.host_log_lines.get() + 1;
+            ctx.host_log_lines.set(lines);
+            if lines > MAX_HOST_LOG_LINES {
+                return rpc_error(&id, -32003, "limit linii host.log pluginu przekroczony");
+            }
             let raw = params.get("message").and_then(Json::as_str).unwrap_or("");
             // Sanityzacja: bez sekwencji sterujących terminala, limit długości.
             let text: String = raw
@@ -1217,7 +1418,10 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
                 );
             }
             match ctx.shell.get_var(name) {
-                Some(value) => rpc_result(&id, Json::Str(value.to_string())),
+                Some(value) if value.len() <= 64 * 1024 => {
+                    rpc_result(&id, Json::Str(value.to_string()))
+                }
+                Some(_) => rpc_error(&id, -32003, "wartość env za długa"),
                 None => rpc_result(&id, Json::Null),
             }
         }
@@ -1234,6 +1438,15 @@ fn handle_host_call(ctx: &RunContext, message: &Json, err: &mut dyn Write) -> Js
         "host.fs.write" => {
             let path = params.get("path").and_then(Json::as_str).unwrap_or("");
             let content = params.get("content").and_then(Json::as_str).unwrap_or("");
+            let written = ctx.host_write_bytes.get().saturating_add(content.len());
+            if written > MAX_HOST_WRITE_BYTES {
+                return rpc_error(
+                    &id,
+                    -32003,
+                    "limit łącznych zapisów host.fs.write przekroczony",
+                );
+            }
+            ctx.host_write_bytes.set(written);
             let Some(target) = resolve_allowed_path(path, &perms.fs_write, &ctx.home) else {
                 return rpc_error(&id, -32001, &format!("brak uprawnienia fs_write: {path}"));
             };
@@ -1312,11 +1525,16 @@ pub fn validate_exec_argv(argv: &[String], allow: &[String]) -> Result<(), Strin
     }
     if !allow.is_empty() {
         let program = &argv[0];
-        let base = Path::new(program)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let ok = allow.iter().any(|entry| entry == program || entry == &base);
+        // Goły wpis allowlisty pasuje tylko do gołej nazwy (rozwiązanej
+        // potem w systemowym PATH), wpis bezwzględny tylko do dokładnej
+        // ścieżki. Wcześniej exec_allow=["git"] pozwalał na /tmp/evil/git.
+        let ok = allow.iter().any(|entry| {
+            if Path::new(entry).is_absolute() {
+                entry == program
+            } else {
+                !program.contains('/') && entry == program
+            }
+        });
         if !ok {
             return Err(format!(
                 "host.exec: program {program} poza allowlistą exec_allow"
@@ -1338,12 +1556,25 @@ fn resolve_exec_program(program: &str) -> Result<PathBuf, String> {
             ));
         }
         let real = std::fs::canonicalize(path).map_err(|e| format!("host.exec {program}: {e}"))?;
-        if !real.is_file() {
-            return Err(format!("host.exec: nie plik: {program}"));
+        if !crate::secure_io::is_executable(&real) {
+            return Err(format!("host.exec: nie plik wykonywalny: {program}"));
         }
         return Ok(real);
     }
-    find_in_path(Some("/usr/local/bin:/usr/bin:/bin"), program)
+    // Systemowy PATH + Termux $PREFIX/bin (bezwzględny), nigdy cwd.
+    let mut dirs = vec![
+        "/usr/local/bin".to_string(),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ];
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        if Path::new(&prefix).is_absolute() {
+            dirs.insert(0, format!("{prefix}/bin"));
+        }
+    }
+    let path_var = dirs.join(":");
+    find_in_path(Some(&path_var), program)
+        .filter(|path| crate::secure_io::trusted_executable(path))
         .ok_or_else(|| format!("host.exec: nie znaleziono programu: {program}"))
 }
 
@@ -1394,7 +1625,15 @@ fn run_host_exec(
     command
         .args(&argv[1..])
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env(
+            "PATH",
+            match std::env::var("PREFIX") {
+                Ok(prefix) if Path::new(&prefix).is_absolute() => {
+                    format!("{prefix}/bin:/usr/local/bin:/usr/bin:/bin")
+                }
+                _ => "/usr/local/bin:/usr/bin:/bin".to_string(),
+            },
+        )
         .env("HOME", home)
         .env(
             "LANG",
@@ -1511,7 +1750,7 @@ fn run_process_plugin(
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     // Czytelnik linii stdout pluginu z limitem rozmiaru linii.
-    let (tx, rx) = mpsc::channel::<Result<String, String>>();
+    let (tx, rx) = mpsc::sync_channel::<Result<String, String>>(16);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
@@ -1540,10 +1779,22 @@ fn run_process_plugin(
     });
     let (err_tx, err_rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut buf = String::new();
-        let _ = reader.by_ref().take(64 * 1024).read_to_string(&mut buf);
-        let _ = err_tx.send(buf);
+        // Drenujemy do końca (nadmiar odrzucamy), inaczej gadatliwy
+        // plugin blokuje się na pełnym potoku stderr do timeoutu.
+        let mut reader = stderr;
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = (64 * 1024usize).saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = err_tx.send(String::from_utf8_lossy(&kept).to_string());
     });
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
@@ -1620,7 +1871,12 @@ fn run_process_plugin(
                             .get("message")
                             .and_then(Json::as_str)
                             .unwrap_or("błąd pluginu");
-                        let _ = writeln!(err, "zlom: plugin {}: {text}", manifest.name);
+                        let _ = writeln!(
+                            err,
+                            "zlom: plugin {}: {}",
+                            manifest.name,
+                            crate::secure_io::sanitize_one_line(text)
+                        );
                         status = Some(1);
                     } else {
                         let result = message.get("result").cloned().unwrap_or(Json::Null);
@@ -1645,8 +1901,13 @@ fn run_process_plugin(
                                 let _ = writeln!(out);
                             }
                         }
-                        status =
-                            Some(result.get("status").and_then(Json::as_i64).unwrap_or(0) as i32);
+                        status = Some(
+                            result
+                                .get("status")
+                                .and_then(Json::as_i64)
+                                .unwrap_or(0)
+                                .clamp(0, 255) as i32,
+                        );
                     }
                     break;
                 }
@@ -1699,6 +1960,7 @@ fn run_process_plugin(
         let _ = child.wait();
     }
     if let Ok(text) = err_rx.recv_timeout(Duration::from_millis(200)) {
+        let text = crate::secure_io::sanitize_display(&text);
         if !text.trim().is_empty() {
             let _ = write!(err, "{text}");
             if !text.ends_with('\n') {
@@ -1781,13 +2043,41 @@ mod native {
     }
 }
 
+fn truncate_utf8(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
+    }
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Tryb pomocniczy: `zlom plugin-native-helper <plik.so> <request-json>`
+/// albo `... <plik.so> -` z requestem na stdin (rodzic używa stdin,
+/// żeby argumenty pluginu nie były widoczne w liście procesów).
 /// ładuje .so w TYM procesie (dziecku powłoki) i wypisuje JSON
 /// {status, output}. Rodzic nakłada limity/timeout/sandbox.
 pub fn run_native_helper_cli(args: &[String]) -> i32 {
     let (Some(path), Some(request)) = (args.first(), args.get(1)) else {
         eprintln!("użycie: zlom plugin-native-helper <plik.so> <request-json>");
         return 2;
+    };
+    let request_owned;
+    let request = if request == "-" {
+        match crate::secure_io::read_capped_from(std::io::stdin(), 1024 * 1024) {
+            Ok(bytes) => {
+                request_owned = String::from_utf8_lossy(&bytes).to_string();
+                &request_owned
+            }
+            Err(e) => {
+                eprintln!("plugin-native-helper: request stdin: {e}");
+                return 2;
+            }
+        }
+    } else {
+        request
     };
     #[cfg(unix)]
     {
@@ -1842,6 +2132,10 @@ fn run_native_plugin(
         ),
     ])
     .to_string_compact();
+    if let Err(e) = plugin_sandbox_gate(manifest) {
+        let _ = writeln!(err, "zlom: {e}");
+        return 126;
+    }
     if trust_inprocess {
         if manifest.sandbox != SandboxMode::Off {
             let _ = writeln!(
@@ -1858,13 +2152,20 @@ fn run_native_plugin(
         );
         #[cfg(unix)]
         {
-            return match native::run(&manifest.dir.join(&manifest.entry), &request) {
+            let entry = match contained_entry(manifest) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    let _ = writeln!(err, "zlom: {e}");
+                    return 126;
+                }
+            };
+            return match native::run(&entry, &request) {
                 Ok((status, output)) => {
                     let _ = write!(out, "{output}");
                     if !output.is_empty() && !output.ends_with('\n') {
                         let _ = writeln!(out);
                     }
-                    status
+                    status.clamp(0, 255)
                 }
                 Err(e) => {
                     let _ = writeln!(err, "zlom: plugin {}: {e}", manifest.name);
@@ -1887,17 +2188,20 @@ fn run_native_plugin(
             return 126;
         }
     };
-    let so_path = manifest.dir.join(&manifest.entry);
-    let ctx = RunContext {
-        shell,
-        home: home.to_string(),
-        manifest,
-        deadline: Instant::now() + Duration::from_secs(manifest.timeout_secs),
+    let so_path = match contained_entry(manifest) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: {e}");
+            return 126;
+        }
     };
+    let ctx = RunContext::new(shell, home.to_string(), manifest);
     let env = plugin_env(&ctx);
     let mut command = if manifest.sandbox == SandboxMode::Full {
         // bwrap: helper i .so read-only, sieć wg uprawnień.
-        let Some(bwrap) = find_in_path(shell.get_var("PATH"), "bwrap") else {
+        let Some(bwrap) = find_in_path(shell.get_var("PATH"), "bwrap")
+            .filter(|path| crate::secure_io::trusted_executable(path))
+        else {
             let _ = writeln!(
                 err,
                 "zlom: plugin {}: sandbox=full: brak bubblewrap, nie obniżam do limits",
@@ -1920,7 +2224,7 @@ fn run_native_plugin(
         if manifest.permissions.network {
             cmd.arg("--share-net");
         }
-        for dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc"] {
+        for dir in ["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ssl"] {
             if Path::new(dir).exists() {
                 cmd.args(["--ro-bind", dir, dir]);
             }
@@ -1944,12 +2248,12 @@ fn run_native_plugin(
             "/zlom-helper",
             "plugin-native-helper",
             &format!("/plugin/{}", manifest.entry),
-            &request,
+            "-",
         ]);
         cmd
     } else {
         let mut cmd = Command::new(&exe);
-        cmd.args(["plugin-native-helper", &so_path.to_string_lossy(), &request]);
+        cmd.args(["plugin-native-helper", &so_path.to_string_lossy(), "-"]);
         cmd.current_dir(&manifest.dir);
         cmd.env_clear();
         for (key, value) in &env {
@@ -1957,7 +2261,7 @@ fn run_native_plugin(
         }
         cmd
     };
-    command.stdin(Stdio::null());
+    command.stdin(Stdio::piped());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     #[cfg(unix)]
@@ -1985,13 +2289,49 @@ fn run_native_plugin(
             return 127;
         }
     };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(request.as_bytes());
+    }
     let stdout = child.stdout.take().expect("stdout piped");
-    let cap = ((manifest.limits.max_output_kb as usize) * 1024).max(64 * 1024);
+    let stderr = child.stderr.take().expect("stderr piped");
+    // JSON-escapowane wyjście może być kilka razy większe niż cap
+    // treści; drenujemy całość, trzymamy ograniczony prefiks.
+    let cap = ((manifest.limits.max_output_kb as usize) * 1024)
+        .saturating_mul(6)
+        .clamp(64 * 1024, 32 * 1024 * 1024);
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.take((cap + 4096) as u64).read_to_end(&mut buf);
-        let _ = tx.send(buf);
+        let mut reader = stdout;
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(kept);
+    });
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = stderr;
+        let mut kept = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = (64 * 1024usize).saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = err_tx.send(String::from_utf8_lossy(&kept).to_string());
     });
     let deadline = ctx.deadline;
     let mut timed_out = false;
@@ -2019,6 +2359,15 @@ fn run_native_plugin(
         );
         return 124;
     }
+    if let Ok(text) = err_rx.recv_timeout(Duration::from_millis(200)) {
+        let text = crate::secure_io::sanitize_display(&text);
+        if !text.trim().is_empty() {
+            let _ = write!(err, "{text}");
+            if !text.ends_with('\n') {
+                let _ = writeln!(err);
+            }
+        }
+    }
     let buf = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
     let text = String::from_utf8_lossy(&buf);
     let Some(line) = text.lines().last() else {
@@ -2027,14 +2376,14 @@ fn run_native_plugin(
     };
     match parse_json(line) {
         Ok(reply) => {
-            let status = reply.get("status").and_then(Json::as_i64).unwrap_or(126) as i32;
+            let status = reply
+                .get("status")
+                .and_then(Json::as_i64)
+                .unwrap_or(126)
+                .clamp(0, 255) as i32;
             let output = reply.get("output").and_then(Json::as_str).unwrap_or("");
             let cap = (manifest.limits.max_output_kb as usize) * 1024;
-            let output = if output.len() > cap {
-                &output[..cap.min(output.len())]
-            } else {
-                output
-            };
+            let output = truncate_utf8(output, cap);
             let _ = write!(out, "{output}");
             if !output.is_empty() && !output.ends_with('\n') {
                 let _ = writeln!(out);
@@ -2055,7 +2404,8 @@ fn run_native_plugin(
 fn copy_plugin_tree(source: &Path, target: &Path) -> Result<(), String> {
     let mut files = 0usize;
     let mut bytes = 0u64;
-    copy_tree_inner(source, target, &mut files, &mut bytes)
+    let mut scanned = 0usize;
+    copy_tree_inner(source, target, &mut files, &mut bytes, &mut scanned, 0)
 }
 
 fn copy_tree_inner(
@@ -2063,14 +2413,18 @@ fn copy_tree_inner(
     target: &Path,
     files: &mut usize,
     bytes: &mut u64,
+    scanned: &mut usize,
+    depth: usize,
 ) -> Result<(), String> {
-    std::fs::create_dir_all(target).map_err(|e| format!("install: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o700));
+    if depth > 16 {
+        return Err("install: paczka pluginu za głęboka".to_string());
     }
+    crate::secure_io::ensure_private_dir(target).map_err(|e| format!("install: {e}"))?;
     for entry in std::fs::read_dir(source).map_err(|e| format!("install: {e}"))? {
+        *scanned += 1;
+        if *scanned > 8192 {
+            return Err("install: paczka pluginu ma za dużo wpisów".to_string());
+        }
         let entry = entry.map_err(|e| format!("install: {e}"))?;
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("install: {e}"))?;
@@ -2082,25 +2436,63 @@ fn copy_tree_inner(
         }
         let dest = target.join(entry.file_name());
         if meta.is_dir() {
-            copy_tree_inner(&path, &dest, files, bytes)?;
+            copy_tree_inner(&path, &dest, files, bytes, scanned, depth + 1)?;
         } else if meta.is_file() {
             *files += 1;
-            *bytes += meta.len();
+            *bytes = bytes.saturating_add(meta.len());
             if *files > MAX_PLUGIN_FILES || *bytes > MAX_PLUGIN_BYTES {
                 return Err("install: paczka pluginu za duża".to_string());
             }
-            std::fs::copy(&path, &dest).map_err(|e| format!("install: {e}"))?;
+            // Źródło O_NOFOLLOW (wyścig podmiany na symlink), cel
+            // create_new z docelowym trybem od początku.
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                // Zachowaj bit wykonywalności binarki, reszta 0600.
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(O_NOFOLLOW | O_CLOEXEC);
+            }
+            let mut input = options
+                .open(&path)
+                .map_err(|e| format!("install: {}: {e}", path.display()))?;
+            let mut out_options = std::fs::OpenOptions::new();
+            out_options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
                 let mode = if meta.mode() & 0o111 != 0 {
                     0o700
                 } else {
                     0o600
                 };
-                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode));
+                out_options.mode(mode);
             }
+            let mut output = out_options
+                .open(&dest)
+                .map_err(|e| format!("install: {}: {e}", dest.display()))?;
+            let mut copied: u64 = 0;
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let n = input
+                    .read(&mut chunk)
+                    .map_err(|e| format!("install: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                copied = copied.saturating_add(n as u64);
+                if copied > meta.len() || bytes.saturating_add(copied) > MAX_PLUGIN_BYTES {
+                    return Err("install: paczka pluginu za duża".to_string());
+                }
+                output
+                    .write_all(&chunk[..n])
+                    .map_err(|e| format!("install: {e}"))?;
+            }
+            output.sync_all().map_err(|e| format!("install: {e}"))?;
+        } else {
+            return Err(format!(
+                "install: plik specjalny w paczce odrzucony: {}",
+                path.display()
+            ));
         }
     }
     Ok(())
@@ -2157,8 +2549,17 @@ fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
         dir: &Path,
         out: &mut Vec<(String, PathBuf)>,
         bytes: &mut u64,
+        scanned: &mut usize,
+        depth: usize,
     ) -> Result<(), String> {
+        if depth > 16 {
+            return Err("integrity: paczka za głęboka".to_string());
+        }
         for entry in std::fs::read_dir(dir).map_err(|e| format!("integrity: {e}"))? {
+            *scanned += 1;
+            if *scanned > 8192 {
+                return Err("integrity: paczka ma za dużo wpisów".to_string());
+            }
             let entry = entry.map_err(|e| format!("integrity: {e}"))?;
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("integrity: {e}"))?;
@@ -2169,7 +2570,7 @@ fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
                 ));
             }
             if meta.is_dir() {
-                walk(base, &path, out, bytes)?;
+                walk(base, &path, out, bytes, scanned, depth + 1)?;
             } else if meta.is_file() {
                 let rel = path
                     .strip_prefix(base)
@@ -2179,7 +2580,9 @@ fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
                 if rel == INTEGRITY_FILE || rel == ".disabled" {
                     continue;
                 }
-                *bytes += meta.len();
+                *bytes = bytes
+                    .checked_add(meta.len())
+                    .ok_or("integrity: paczka za duża")?;
                 if out.len() >= MAX_PLUGIN_FILES || *bytes > MAX_PLUGIN_BYTES {
                     return Err("integrity: paczka za duża".to_string());
                 }
@@ -2194,7 +2597,7 @@ fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
         Ok(())
     }
     let mut out = Vec::new();
-    walk(dir, dir, &mut out, &mut 0)?;
+    walk(dir, dir, &mut out, &mut 0, &mut 0, 0)?;
     out.sort();
     Ok(out)
 }
@@ -2202,12 +2605,23 @@ fn package_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
 fn integrity_payload(dir: &Path) -> Result<String, String> {
     let mut payload = String::new();
     for (rel, path) in package_files(dir)? {
-        let data = std::fs::read(&path).map_err(|e| format!("integrity: {rel}: {e}"))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(O_NOFOLLOW | O_CLOEXEC);
+        }
+        let file = options
+            .open(&path)
+            .map_err(|e| format!("integrity: {rel}: {e}"))?;
+        let (hash, size) = crate::backup::sha256_reader(file, MAX_PLUGIN_BYTES)
+            .map_err(|e| format!("integrity: {rel}: {e}"))?;
         payload.push_str(&format!(
             "file {{\n  path = \"{}\"\n  sha256 = \"{}\"\n  size = {}\n}}\n",
             rel.replace('\\', "\\\\").replace('"', "\\\""),
-            crate::backup::sha256_hex(&data),
-            data.len()
+            hash,
+            size
         ));
     }
     Ok(payload)
@@ -2230,12 +2644,8 @@ pub fn sign_package(dir: &Path, key: Option<&[u8]>) -> Result<PathBuf, String> {
     text.push_str("}\n");
     text.push_str(&payload);
     let target = dir.join(INTEGRITY_FILE);
-    std::fs::write(&target, text).map_err(|e| format!("sign: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::secure_io::write_private_atomic(&target, text.as_bytes(), 0o600)
+        .map_err(|e| format!("sign: {e}"))?;
     Ok(target)
 }
 
@@ -2244,10 +2654,13 @@ pub fn sign_package(dir: &Path, key: Option<&[u8]>) -> Result<PathBuf, String> {
 /// brakujący/dodatkowy/zmieniony = błąd. Podpis HMAC wymaga klucza.
 pub fn verify_package(dir: &Path, key: Option<&[u8]>) -> Result<bool, String> {
     let path = dir.join(INTEGRITY_FILE);
-    if !path.is_file() {
-        return Ok(false);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Err("integrity: plugin.integrity.rdza nie jest plikiem".to_string()),
+        Err(_) => return Ok(false),
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("integrity: {e}"))?;
+    let text = crate::secure_io::read_capped_string(&path, 4 * 1024 * 1024)
+        .map_err(|e| format!("integrity: {e}"))?;
     let document = parse_rdza(&text).map_err(|e| format!("integrity: {e}"))?;
     let header = document
         .block("integrity")
@@ -2295,8 +2708,20 @@ fn sign_key(shell: &Shell, args: &[String]) -> Result<Option<Vec<u8>>, String> {
             return Err("--key wymaga ścieżki pliku klucza".to_string());
         };
         let home = shell.get_var("HOME").unwrap_or("");
-        let data =
-            std::fs::read(expand_home(path, home)).map_err(|e| format!("klucz {path}: {e}"))?;
+        let key_path = expand_home(path, home);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::symlink_metadata(&key_path) {
+                if meta.file_type().is_symlink() || meta.mode() & 0o077 != 0 {
+                    return Err(format!(
+                        "klucz {path}: wymagany plik regularny 0600 (chmod 600)"
+                    ));
+                }
+            }
+        }
+        let data = crate::secure_io::read_capped(&key_path, 64 * 1024)
+            .map_err(|e| format!("klucz {path}: {e}"))?;
         let trimmed = String::from_utf8_lossy(&data).trim().to_string();
         if trimmed.is_empty() {
             return Err("klucz pusty".to_string());
@@ -2305,7 +2730,7 @@ fn sign_key(shell: &Shell, args: &[String]) -> Result<Option<Vec<u8>>, String> {
     }
     Ok(shell
         .get_var("ZLOM_PLUGIN_SIGN_KEY")
-        .filter(|v| !v.is_empty())
+        .filter(|v| !v.is_empty() && v.len() <= 64 * 1024)
         .map(|v| v.as_bytes().to_vec()))
 }
 
@@ -2341,10 +2766,8 @@ fn install_plugin_opts(
     // Walidacja manifestu przed kopiowaniem (bez wymogu zaufanych
     // uprawnień źródła; kopia dostaje 0700/0600).
     let content =
-        std::fs::read_to_string(source.join("plugin.rdza")).map_err(|e| format!("install: {e}"))?;
-    if content.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err("install: manifest za duży".to_string());
-    }
+        crate::secure_io::read_capped_string(&source.join("plugin.rdza"), MAX_MANIFEST_BYTES)
+            .map_err(|e| format!("install: {e}"))?;
     let manifest = parse_manifest(&content, &source)?;
     if verify {
         let present = verify_package(&source, key)?;
@@ -2352,17 +2775,18 @@ fn install_plugin_opts(
             return Err("install: brak plugin.integrity.rdza (--require-signature)".to_string());
         }
     }
+    crate::secure_io::ensure_private_dir(&Path::new(home).join(".zlom"))
+        .map_err(|e| format!("install: {e}"))?;
     let root = plugins_root(home);
-    std::fs::create_dir_all(&root).map_err(|e| format!("install: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in [Path::new(home).join(".zlom"), root.clone()] {
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-    }
+    crate::secure_io::ensure_private_dir(&root).map_err(|e| format!("install: {e}"))?;
     let target = root.join(&manifest.name);
-    if target.exists() {
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "install: {} istnieje i nie jest katalogiem pluginu",
+                target.display()
+            ));
+        }
         if !force {
             return Err(format!(
                 "install: plugin {} już istnieje (--force nadpisuje)",
@@ -2492,6 +2916,9 @@ pub struct RegistryEntry {
 /// `swapsrv info` ({name, versions:[...]}); zostawia tylko moduły
 /// `plugin-*` (rejestr pluginów), opcjonalnie filtruje zapytaniem.
 pub fn parse_registry(text: &str, query: Option<&str>) -> Result<Vec<RegistryEntry>, String> {
+    if text.len() > 16 * 1024 * 1024 {
+        return Err("swapsrv: odpowiedź rejestru za duża".to_string());
+    }
     let root = parse_json(text).map_err(|e| format!("swapsrv: zły JSON listy: {e}"))?;
     let modules: Vec<&Json> = match root.get("modules") {
         Some(Json::Arr(items)) => items.iter().collect(),
@@ -2499,7 +2926,7 @@ pub fn parse_registry(text: &str, query: Option<&str>) -> Result<Vec<RegistryEnt
     };
     let query = query.map(|q| q.to_ascii_lowercase());
     let mut out = Vec::new();
-    for module in modules {
+    for module in modules.into_iter().take(4096) {
         let Some(module_name) = module.get("name").and_then(Json::as_str) else {
             continue;
         };
@@ -2512,7 +2939,10 @@ pub fn parse_registry(text: &str, query: Option<&str>) -> Result<Vec<RegistryEnt
         let Some(Json::Arr(versions)) = module.get("versions") else {
             continue;
         };
-        for version in versions {
+        for version in versions.iter().take(1024) {
+            if out.len() >= 8192 {
+                break;
+            }
             let entry = RegistryEntry {
                 name: name.to_string(),
                 version: version
@@ -2525,11 +2955,15 @@ pub fn parse_registry(text: &str, query: Option<&str>) -> Result<Vec<RegistryEnt
                     .and_then(Json::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                description: version
-                    .get("description")
-                    .and_then(Json::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                description: crate::secure_io::sanitize_one_line(
+                    version
+                        .get("description")
+                        .and_then(Json::as_str)
+                        .unwrap_or_default(),
+                )
+                .chars()
+                .take(512)
+                .collect(),
                 size: version.get("size").and_then(Json::as_i64).unwrap_or(0) as u64,
                 sha256: version
                     .get("sha256")
@@ -2537,6 +2971,13 @@ pub fn parse_registry(text: &str, query: Option<&str>) -> Result<Vec<RegistryEnt
                     .unwrap_or_default()
                     .to_string(),
             };
+            if !valid_version(&entry.version)
+                || entry.kind.len() > 64
+                || entry.kind.chars().any(|c| c.is_control())
+                || entry.sha256.len() > 128
+            {
+                continue;
+            }
             if let Some(q) = &query {
                 if !entry.name.to_ascii_lowercase().contains(q)
                     && !entry.description.to_ascii_lowercase().contains(q)
@@ -2564,11 +3005,20 @@ fn collect_bundle_files(
     if depth > 16 {
         return Err("publish: za głęboki katalog pluginu".to_string());
     }
-    let mut items: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+    let mut items: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir)
         .map_err(|e| format!("publish: {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok())
-        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
-        .collect();
+        .take(8192)
+    {
+        let entry = entry.map_err(|e| format!("publish: {e}"))?;
+        items.push((
+            entry.file_name().to_string_lossy().to_string(),
+            entry.path(),
+        ));
+        if out.len() + items.len() > MAX_PLUGIN_FILES + 64 {
+            return Err("publish: za dużo plików w pluginie".to_string());
+        }
+    }
     items.sort();
     for (name, path) in items {
         if name == ".disabled" {
@@ -2586,7 +3036,12 @@ fn collect_bundle_files(
         if meta.is_dir() {
             collect_bundle_files(&path, &rel, out, depth + 1)?;
         } else if meta.is_file() {
+            if out.len() >= MAX_PLUGIN_FILES {
+                return Err("publish: za dużo plików w pluginie".to_string());
+            }
             out.push((rel, path));
+        } else {
+            return Err(format!("publish: plik specjalny w pluginie: {rel}"));
         }
     }
     Ok(())
@@ -2612,11 +3067,13 @@ pub fn serialize_bundle(manifest: &Manifest) -> Result<String, String> {
     );
     let mut total: u64 = 0;
     for (rel, path) in &files {
-        let data = std::fs::read(path).map_err(|e| format!("publish: {rel}: {e}"))?;
-        total += data.len() as u64;
-        if total > MAX_PLUGIN_BYTES {
-            return Err("publish: plugin za duży".to_string());
-        }
+        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("publish: {rel}: {e}"))?;
+        total = total
+            .checked_add(meta.len())
+            .filter(|t| *t <= MAX_PLUGIN_BYTES)
+            .ok_or("publish: plugin za duży")?;
+        let data = crate::secure_io::read_capped(path, meta.len())
+            .map_err(|e| format!("publish: {rel}: {e}"))?;
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
@@ -2656,6 +3113,9 @@ pub fn parse_bundle(text: &str, expected_name: &str) -> BundleResult {
         ));
     }
     let bundle_version = head.get_str("version").unwrap_or_default().to_string();
+    if !bundle_version.is_empty() && !valid_version(&bundle_version) {
+        return Err("rejestr: nieprawidłowa wersja bundle".to_string());
+    }
     let mut files: Vec<(String, u32, Vec<u8>)> = Vec::new();
     let mut total: u64 = 0;
     for block in doc.blocks_named("file") {
@@ -2673,13 +3133,18 @@ pub fn parse_bundle(text: &str, expected_name: &str) -> BundleResult {
         let content = block
             .get_str("content")
             .ok_or("rejestr: file bez content")?;
+        if content.len() as u64 > MAX_PLUGIN_BYTES.saturating_mul(2) {
+            return Err("rejestr: bundle przekracza limity pluginu".to_string());
+        }
         let data = base64_decode(content).map_err(|e| format!("rejestr: {rel}: {e}"))?;
-        total += data.len() as u64;
+        total = total
+            .checked_add(data.len() as u64)
+            .ok_or("rejestr: bundle przekracza limity pluginu")?;
         if total > MAX_PLUGIN_BYTES || files.len() >= MAX_PLUGIN_FILES {
             return Err("rejestr: bundle przekracza limity pluginu".to_string());
         }
         let mode = match block.get("mode") {
-            Some(RdzaValue::Number(n)) => n.parse::<u32>().unwrap_or(0o600),
+            Some(RdzaValue::Number(n)) => n.parse::<u32>().unwrap_or(0o600) & 0o777,
             _ => 0o600,
         };
         files.push((rel, mode, data));
@@ -2739,9 +3204,17 @@ fn find_swapsrv(shell: &Shell) -> Option<PathBuf> {
         .or_else(|| std::env::var("ZLOM_SWAPSRV_BIN").ok())
         .filter(|b| !b.is_empty())
     {
-        return Some(PathBuf::from(bin));
+        let path = PathBuf::from(bin);
+        // Jawna zmienna też musi wskazywać bezwzględną, zaufaną binarkę;
+        // względna ścieżka zależałaby od bieżącego katalogu.
+        if path.is_absolute() && crate::secure_io::trusted_executable(&path) {
+            return Some(path);
+        }
+        return None;
     }
-    if let Some(path) = crate::builtins::find_in_path(shell, "swapsrv") {
+    if let Some(path) = crate::builtins::find_in_path(shell, "swapsrv")
+        .filter(|path| crate::secure_io::trusted_executable(path))
+    {
         return Some(path);
     }
     // Bundlowana binarka z repo (jak builtin swapsrv).
@@ -2753,7 +3226,7 @@ fn find_swapsrv(shell: &Shell) -> Option<PathBuf> {
             dir.join("swapsrv/target/release/swapsrv"),
             dir.join("../swapsrv/target/release/swapsrv"),
         ] {
-            if candidate.is_file() {
+            if crate::secure_io::trusted_executable(&candidate) {
                 return Some(candidate);
             }
         }
@@ -2772,19 +3245,37 @@ fn swapsrv_command(shell: &Shell) -> Result<Command, String> {
     })?;
     let mut command = Command::new(bin);
     command.env_clear();
-    for (key, value) in shell.child_env() {
-        command.env(key, value);
-    }
+    // Minimalne środowisko: swapsrv dostaje token/URL/proxy i podstawy,
+    // nie cały eksport powłoki z sekretami użytkownika.
     for key in [
         "HOME",
         "PATH",
+        "TERM",
+        "LANG",
         "SWAPSRV_URL",
         "SWAPSRV_TOKEN",
         "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
         "RDZA_TOR",
+        "PREFIX",
+        "TMPDIR",
     ] {
-        if shell.get_var(key).is_none() {
-            if let Ok(value) = std::env::var(key) {
+        if let Some(value) = shell.get_var(key) {
+            if key == "PATH" {
+                command.env(key, crate::sandbox::sanitize_path(value));
+            } else {
+                command.env(key, value);
+            }
+        } else if let Ok(value) = std::env::var(key) {
+            if key == "PATH" {
+                command.env(key, crate::sandbox::sanitize_path(&value));
+            } else {
                 command.env(key, value);
             }
         }
@@ -2797,14 +3288,18 @@ fn swapsrv_command(shell: &Shell) -> Result<Command, String> {
 
 /// swapsrv z przechwyconym wyjściem: (status, stdout, stderr).
 fn run_swapsrv_capture(shell: &Shell, args: &[String]) -> Result<(i32, String, String), String> {
-    let output = swapsrv_command(shell)?
-        .args(args)
-        .output()
-        .map_err(|e| format!("swapsrv: {e}"))?;
+    let mut command = swapsrv_command(shell)?;
+    command.args(args);
+    let output =
+        crate::secure_io::run_captured(&mut command, Duration::from_secs(120), 16 * 1024 * 1024)
+            .map_err(|e| format!("swapsrv: {e}"))?;
+    if output.timed_out {
+        return Err("swapsrv: timeout 120 s".to_string());
+    }
     Ok((
         output.status.code().unwrap_or(1),
         String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
+        crate::secure_io::sanitize_display(&String::from_utf8_lossy(&output.stderr)),
     ))
 }
 
@@ -2914,6 +3409,12 @@ fn install_from_registry(
         let _ = writeln!(err, "zlom: plugin install: zła nazwa pluginu: {name}");
         return 2;
     }
+    if let Some(version) = &requested {
+        if !valid_version(version) {
+            let _ = writeln!(err, "zlom: plugin install: zła wersja: {version}");
+            return 2;
+        }
+    }
     let module = format!("{REGISTRY_PREFIX}{name}");
     // Bez wersji: najnowsza paczka rdza-package z metadata.
     let version = match requested {
@@ -2953,20 +3454,44 @@ fn install_from_registry(
             }
         }
     };
-    let root = plugins_root(home);
-    if let Err(e) = std::fs::create_dir_all(&root) {
+    if !valid_version(&version) {
+        let _ = writeln!(
+            err,
+            "zlom: plugin install: zła wersja z rejestru: {version}"
+        );
+        return 2;
+    }
+    if let Err(e) = crate::secure_io::ensure_private_dir(&Path::new(home).join(".zlom")) {
         let _ = writeln!(err, "zlom: plugin install: {e}");
         return 1;
     }
-    let tmp = root.join(format!(".registry-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let result = (|| -> Result<Manifest, String> {
-        std::fs::create_dir_all(&tmp).map_err(|e| format!("install: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700));
+    let root = plugins_root(home);
+    if let Err(e) = crate::secure_io::ensure_private_dir(&root) {
+        let _ = writeln!(err, "zlom: plugin install: {e}");
+        return 1;
+    }
+    // Losowy katalog tymczasowy tworzony create_new (0700): przewidywalna
+    // nazwa z pid + remove_dir_all pozwalała podstawić symlink.
+    let mut tmp = None;
+    for _ in 0..32 {
+        let Ok(suffix) = crate::secure_io::random_hex(8) else {
+            break;
+        };
+        let candidate = root.join(format!(".registry-{name}-{suffix}"));
+        match crate::secure_io::ensure_private_dir(&candidate) {
+            Ok(true) => {
+                tmp = Some(candidate);
+                break;
+            }
+            Ok(false) => continue,
+            Err(_) => break,
         }
+    }
+    let Some(tmp) = tmp else {
+        let _ = writeln!(err, "zlom: plugin install: katalog tymczasowy");
+        return 1;
+    };
+    let result = (|| -> Result<Manifest, String> {
         let bundle_path = tmp.join("bundle.rdza");
         let (code, stdout, stderr) = run_swapsrv_capture(
             shell,
@@ -2986,8 +3511,8 @@ fn install_from_registry(
             ));
         }
         // swapsrv get weryfikuje SHA-256 artefaktu (X-Sha256).
-        let text =
-            std::fs::read_to_string(&bundle_path).map_err(|e| format!("install: bundle: {e}"))?;
+        let text = crate::secure_io::read_capped_string(&bundle_path, MAX_BUNDLE_BYTES)
+            .map_err(|e| format!("install: bundle: {e}"))?;
         let (manifest, files) = parse_bundle(&text, &name)?;
         if manifest.version != version {
             return Err(format!(
@@ -2996,26 +3521,37 @@ fn install_from_registry(
             ));
         }
         let staging = tmp.join("stage");
+        crate::secure_io::ensure_private_dir(&staging).map_err(|e| format!("install: {e}"))?;
         for (rel, mode, data) in &files {
             let target = staging.join(rel);
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("install: {e}"))?;
+                // Katalogi pośrednie pod staging, każdy 0700/create_new.
+                let rel_parent = parent.strip_prefix(&staging).unwrap_or(Path::new(""));
+                let mut current = staging.clone();
+                for component in rel_parent.components() {
+                    if let Component::Normal(part) = component {
+                        current.push(part);
+                        crate::secure_io::ensure_private_dir(&current)
+                            .map_err(|e| format!("install: {e}"))?;
+                    }
+                }
             }
-            std::fs::write(&target, data).map_err(|e| format!("install: {rel}: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = if mode & 0o111 != 0 { 0o700 } else { 0o600 };
-                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode));
-            }
+            let file_mode = if mode & 0o111 != 0 { 0o700 } else { 0o600 };
+            crate::secure_io::write_private_atomic(&target, data, file_mode)
+                .map_err(|e| format!("install: {rel}: {e}"))?;
         }
         // Integralność paczki z rejestru weryfikujemy PRZED zerowaniem
         // native_trust (zmiana manifestu unieważniłaby sumy).
         let key = sign_key(shell, &[])?;
         verify_package(&staging, key.as_deref())?;
         let manifest_path = staging.join("plugin.rdza");
-        if let Ok(text) = std::fs::read_to_string(&manifest_path) {
-            let _ = std::fs::write(&manifest_path, force_native_trust_false(&text));
+        if let Ok(text) = crate::secure_io::read_capped_string(&manifest_path, MAX_MANIFEST_BYTES) {
+            crate::secure_io::write_private_atomic(
+                &manifest_path,
+                force_native_trust_false(&text).as_bytes(),
+                0o600,
+            )
+            .map_err(|e| format!("install: {e}"))?;
         }
         install_plugin_opts(home, &staging, force, None, false, false)
     })();
@@ -3071,20 +3607,26 @@ fn publish_to_registry(
         }
     };
     let version = version_override.unwrap_or(&manifest.version).to_string();
+    if !valid_version(&version) {
+        let _ = writeln!(err, "zlom: plugin publish: zła wersja: {version}");
+        return 2;
+    }
     let root = plugins_root(home);
-    let tmp = root.join(format!(
-        ".publish-{}-{}.rdza",
-        std::process::id(),
-        manifest.name
-    ));
-    if let Err(e) = std::fs::write(&tmp, &bundle) {
+    if let Err(e) = crate::secure_io::ensure_private_dir(&root) {
         let _ = writeln!(err, "zlom: plugin publish: {e}");
         return 1;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    let suffix = match crate::secure_io::random_hex(8) {
+        Ok(suffix) => suffix,
+        Err(e) => {
+            let _ = writeln!(err, "zlom: plugin publish: {e}");
+            return 1;
+        }
+    };
+    let tmp = root.join(format!(".publish-{}-{suffix}.rdza", manifest.name));
+    if let Err(e) = crate::secure_io::write_private_atomic(&tmp, bundle.as_bytes(), 0o600) {
+        let _ = writeln!(err, "zlom: plugin publish: {e}");
+        return 1;
     }
     let mut args = vec![
         "put".to_string(),
@@ -3123,9 +3665,31 @@ const USAGE: &str = "użycie: plugin list | search [zapytanie] | info <nazwa> | 
 install <katalog> [--force] [--key PLIK] [--require-signature] | \
 install <nazwa>[@wersja] [--force] (rejestr SWAPSRV) | \
 sign <katalog> [--key PLIK] | verify <katalog|nazwa> [--key PLIK] | \
-enable <nazwa> | disable <nazwa> | run <nazwa> [--trust-native] [argumenty...] | \
+enable <nazwa> | disable <nazwa> | run <nazwa> [--trust-native] [--] [argumenty...] | \
 publish <nazwa> [--version W] [--force] (bundle do rejestru SWAPSRV) | \
 publish <nazwa> --native-so [--platform P] | fetch <nazwa> [wersja] [--platform P] (native .so)";
+
+/// Flagi zaufania tylko na początku, przed argumentami pluginu albo
+/// przed `--`. Późniejsze `--trust-native` jest zwykłym argumentem
+/// pluginu i nie może udzielić zaufania (np. z wklejonej komendy).
+fn parse_trust_args(rest: &[String]) -> (bool, bool, Vec<String>) {
+    let mut trust_native = false;
+    let mut trust_inprocess = false;
+    let mut index = 0;
+    while index < rest.len() {
+        match rest[index].as_str() {
+            "--trust-native" => trust_native = true,
+            "--trust-native-inprocess" => trust_inprocess = true,
+            "--" => {
+                index += 1;
+                break;
+            }
+            _ => break,
+        }
+        index += 1;
+    }
+    (trust_native, trust_inprocess, rest[index..].to_vec())
+}
 
 pub fn cmd_plugin(
     shell: &mut Shell,
@@ -3167,7 +3731,10 @@ pub fn cmd_plugin(
                             if m.description.is_empty() {
                                 String::new()
                             } else {
-                                format!(" — {}", m.description)
+                                format!(
+                                    " — {}",
+                                    crate::secure_io::sanitize_one_line(&m.description)
+                                )
                             }
                         );
                     }
@@ -3199,7 +3766,11 @@ pub fn cmd_plugin(
                     let _ = writeln!(out, "wersja: {}", m.version);
                     let _ = writeln!(out, "api: {} (host {PLUGIN_API_VERSION})", m.api);
                     let _ = writeln!(out, "kind: {}", m.kind.name());
-                    let _ = writeln!(out, "entry: {}", m.entry);
+                    let _ = writeln!(
+                        out,
+                        "entry: {}",
+                        crate::secure_io::sanitize_one_line(&m.entry)
+                    );
                     let _ = writeln!(out, "katalog: {}", m.dir.display());
                     let _ = writeln!(
                         out,
@@ -3249,7 +3820,11 @@ pub fn cmd_plugin(
                         let _ = writeln!(out, "native_trust: {}", m.native_trust);
                     }
                     if !m.description.is_empty() {
-                        let _ = writeln!(out, "opis: {}", m.description);
+                        let _ = writeln!(
+                            out,
+                            "opis: {}",
+                            crate::secure_io::sanitize_one_line(&m.description)
+                        );
                     }
                     0
                 }
@@ -3386,13 +3961,19 @@ pub fn cmd_plugin(
                 Ok(m) => {
                     let marker = disabled_marker(&m.dir);
                     let result = if enable {
-                        match std::fs::remove_file(&marker) {
-                            Ok(()) => Ok(()),
+                        match std::fs::symlink_metadata(&marker) {
+                            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                                std::fs::remove_file(&marker)
+                            }
+                            Ok(_) => Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                ".disabled nie jest plikiem regularnym",
+                            )),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                             Err(e) => Err(e),
                         }
                     } else {
-                        std::fs::write(&marker, b"disabled\n")
+                        crate::secure_io::write_private_atomic(&marker, b"disabled\n", 0o600)
                     };
                     match result {
                         Ok(()) => {
@@ -3421,16 +4002,7 @@ pub fn cmd_plugin(
                 let _ = writeln!(err, "zlom: {USAGE}");
                 return 2;
             };
-            let rest = &args[2..];
-            let trust_native = rest.iter().any(|a| a == "--trust-native");
-            let trust_inprocess = rest.iter().any(|a| a == "--trust-native-inprocess");
-            let plugin_args: Vec<String> = rest
-                .iter()
-                .filter(|a| {
-                    a.as_str() != "--trust-native" && a.as_str() != "--trust-native-inprocess"
-                })
-                .cloned()
-                .collect();
+            let (trust_native, trust_inprocess, plugin_args) = parse_trust_args(&args[2..]);
             match find(&home, name) {
                 Ok(m) => run_manifest(
                     shell,
@@ -3468,7 +4040,13 @@ pub fn cmd_plugin(
             // --native-so: samo .so pluginu do SWAPSRV jako artefakt dylib.
             match find(&home, name) {
                 Ok(m) => {
-                    let entry = m.dir.join(&m.entry);
+                    let entry = match contained_entry(&m) {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            let _ = writeln!(err, "zlom: {e}");
+                            return 1;
+                        }
+                    };
                     let mut a = vec![
                         "put".into(),
                         entry.to_string_lossy().into_owned(),
@@ -3480,9 +4058,15 @@ pub fn cmd_plugin(
                         "dylib".into(),
                     ];
                     if let Some(i) = args.iter().position(|x| x == "--platform") {
-                        if let Some(p) = args.get(i + 1) {
-                            a.push("--platform".into());
-                            a.push(p.clone());
+                        match args.get(i + 1) {
+                            Some(p) if valid_platform(p) => {
+                                a.push("--platform".into());
+                                a.push(p.clone());
+                            }
+                            _ => {
+                                let _ = writeln!(err, "zlom: plugin publish: zła platforma");
+                                return 2;
+                            }
                         }
                     }
                     run_swapsrv(shell, &a, err)
@@ -3500,15 +4084,40 @@ pub fn cmd_plugin(
                 let _ = writeln!(err, "zlom: {USAGE}");
                 return 2;
             };
+            if !valid_plugin_name(name) {
+                let _ = writeln!(err, "zlom: plugin fetch: zła nazwa pluginu: {name}");
+                return 2;
+            }
             let version = args
                 .get(2)
                 .filter(|v| !v.starts_with("--"))
                 .cloned()
                 .unwrap_or_else(|| "0.1.0".into());
-            let dir = std::path::PathBuf::from(&home)
-                .join(".zlom/plugins")
-                .join(name);
-            if let Err(e) = std::fs::create_dir_all(&dir) {
+            if !valid_version(&version) {
+                let _ = writeln!(err, "zlom: plugin fetch: zła wersja: {version}");
+                return 2;
+            }
+            let platform = match args.iter().position(|x| x == "--platform") {
+                Some(i) => match args.get(i + 1) {
+                    Some(p) if valid_platform(p) => Some(p.clone()),
+                    _ => {
+                        let _ = writeln!(err, "zlom: plugin fetch: zła platforma");
+                        return 2;
+                    }
+                },
+                None => None,
+            };
+            if let Err(e) = crate::secure_io::ensure_private_dir(&Path::new(&home).join(".zlom")) {
+                let _ = writeln!(err, "zlom: plugin fetch: {e}");
+                return 1;
+            }
+            let root = plugins_root(&home);
+            if let Err(e) = crate::secure_io::ensure_private_dir(&root) {
+                let _ = writeln!(err, "zlom: plugin fetch: {e}");
+                return 1;
+            }
+            let dir = root.join(name);
+            if let Err(e) = crate::secure_io::ensure_private_dir(&dir) {
                 let _ = writeln!(err, "zlom: plugin fetch: {e}");
                 return 1;
             }
@@ -3516,23 +4125,26 @@ pub fn cmd_plugin(
             let mut a = vec![
                 "get".into(),
                 name.clone(),
-                version,
+                version.clone(),
                 "--kind".into(),
                 "dylib".into(),
                 "-o".into(),
                 so.to_string_lossy().into_owned(),
             ];
-            if let Some(i) = args.iter().position(|x| x == "--platform") {
-                if let Some(p) = args.get(i + 1) {
-                    a.push("--platform".into());
-                    a.push(p.clone());
-                }
+            if let Some(p) = platform {
+                a.push("--platform".into());
+                a.push(p);
             }
             let code = run_swapsrv(shell, &a, err);
             if code == 0 && !dir.join("plugin.rdza").exists() {
-                let manifest = format!("plugin {{\n    name = \"{name}\"\n    version = \"0.1.0\"\n    api = \"2.0\"\n    kind = \"native\"\n    entry = \"{}\"\n    native_trust = false\n}}\n",
+                // name/version przeszły walidację, entry jest generowane.
+                let manifest = format!("plugin {{\n    name = \"{name}\"\n    version = \"{version}\"\n    api = \"2.0\"\n    kind = \"native\"\n    entry = \"{}\"\n    native_trust = false\n}}\n",
                     so.file_name().unwrap_or_default().to_string_lossy());
-                let _ = std::fs::write(dir.join("plugin.rdza"), manifest);
+                let _ = crate::secure_io::write_private_atomic(
+                    &dir.join("plugin.rdza"),
+                    manifest.as_bytes(),
+                    0o600,
+                );
                 let _ = writeln!(out, "plugin {name}: pobrano .so; ustaw native_trust = true świadomie, potem plugin run {name} --trust-native");
             }
             code
@@ -3580,12 +4192,7 @@ pub fn run_manifest(
             err,
         );
     }
-    let ctx = RunContext {
-        shell,
-        home: home.to_string(),
-        manifest,
-        deadline: Instant::now() + Duration::from_secs(manifest.timeout_secs),
-    };
+    let ctx = RunContext::new(shell, home.to_string(), manifest);
     run_process_plugin(&ctx, args, out, err)
 }
 
@@ -4088,6 +4695,72 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(out.len() <= 1024 + 1, "wyjście {} B", out.len());
         assert!(String::from_utf8_lossy(&out).starts_with("net=True/False"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn manifest_env_commands_version_hardening() {
+        for bad_env in ["LD_PRELOAD", "PATH", "HOME", "PYTHONPATH", "ZLOM_UNSAFE"] {
+            let content = MANIFEST.replace("MOJ_TOKEN", bad_env);
+            assert!(
+                parse_manifest(&content, Path::new("/tmp/x")).is_err(),
+                "env {bad_env} musi być odrzucone"
+            );
+        }
+        let bad_command = MANIFEST.replace("commands = [\"witaj\"]", "commands = [\"../witaj\"]");
+        assert!(parse_manifest(&bad_command, Path::new("/tmp/x")).is_err());
+        let bad_version = MANIFEST.replace("version = \"0.1.0\"", "version = \"--force\"");
+        assert!(parse_manifest(&bad_version, Path::new("/tmp/x")).is_err());
+        assert!(valid_version("1.2.3-alpha.1"));
+        assert!(!valid_version("-1.2"));
+        assert!(valid_platform("linux-x86_64"));
+        assert!(!valid_platform("--force"));
+    }
+
+    #[test]
+    fn exec_allowlist_bare_name_does_not_match_path() {
+        let allow = vec!["git".to_string()];
+        assert!(validate_exec_argv(&["git".into(), "status".into()], &allow).is_ok());
+        assert!(validate_exec_argv(&["/tmp/evil/git".into()], &allow).is_err());
+        let allow_abs = vec!["/usr/bin/git".to_string()];
+        assert!(validate_exec_argv(&["/usr/bin/git".into()], &allow_abs).is_ok());
+        assert!(validate_exec_argv(&["git".into()], &allow_abs).is_err());
+    }
+
+    #[test]
+    fn trust_flags_only_before_plugin_args() {
+        let (native, inprocess, args) = parse_trust_args(&[
+            "--trust-native".into(),
+            "plik".into(),
+            "--trust-native-inprocess".into(),
+        ]);
+        assert!(native);
+        assert!(!inprocess);
+        assert_eq!(args, vec!["plik", "--trust-native-inprocess"]);
+        let (native, _, args) = parse_trust_args(&["--".into(), "--trust-native".into()]);
+        assert!(!native);
+        assert_eq!(args, vec!["--trust-native"]);
+    }
+
+    #[test]
+    fn native_output_truncation_is_char_boundary_safe() {
+        assert_eq!(truncate_utf8("aąbc", 2), "a");
+        assert_eq!(truncate_utf8("aąbc", 3), "aą");
+    }
+
+    #[test]
+    fn fs_prefix_canonical_broad_and_sensitive_rejected() {
+        let home = temp_home("prefix");
+        let home_s = home.to_string_lossy().to_string();
+        std::fs::create_dir_all(home.join(".zlom")).unwrap();
+        std::fs::create_dir_all(home.join("docs")).unwrap();
+        for prefix in ["~/.", "~/./", "~/.zlom", "~/.zlom/plugins"] {
+            assert!(
+                resolve_allowed_path("~/docs/a.txt", &[prefix.to_string()], &home_s).is_none(),
+                "prefiks {prefix} musi być odrzucony"
+            );
+        }
+        assert!(resolve_allowed_path("~/docs/a.txt", &["~/docs".into()], &home_s).is_some());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

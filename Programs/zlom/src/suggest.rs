@@ -1009,6 +1009,7 @@ pub fn load_man_completions(dirs: &[PathBuf]) -> ManCompletions {
             continue;
         };
         let mut paths: Vec<PathBuf> = entries
+            .take(8192)
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| {
                 path.extension().is_some_and(|ext| ext == "1")
@@ -1037,7 +1038,7 @@ pub fn load_man_completions(dirs: &[PathBuf]) -> ManCompletions {
             if !metadata.is_file() || metadata.len() > MAX_MAN_BYTES {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Ok(bytes) = crate::secure_io::read_capped(&path, MAX_MAN_BYTES) else {
                 continue;
             };
             files += 1;
@@ -1098,6 +1099,7 @@ pub fn man_completions_cached(dirs: &[PathBuf]) -> ManCompletions {
         dir.hash(&mut hasher);
         if let Ok(entries) = std::fs::read_dir(dir) {
             let mut stamps: Vec<(String, u64, u128)> = entries
+                .take(8192)
                 .filter_map(|entry| entry.ok())
                 .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "1"))
                 .map(|entry| {

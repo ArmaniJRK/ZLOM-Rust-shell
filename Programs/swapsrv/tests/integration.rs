@@ -271,10 +271,7 @@ fn audit_signature_hmac_verified() {
     .unwrap();
     assert_eq!(r.status, 403);
     // good HMAC -> 201
-    let sig = format!(
-        "hmac-sha256:{}",
-        swapsrv::hmac_sha256_hex("klucz-podpisu", data)
-    );
+    let sig = swapsrv::artifact_signature("klucz-podpisu", "sig", "1.0.0", data);
     let r = request_ext(
         &server,
         "PUT",

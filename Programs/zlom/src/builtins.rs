@@ -342,7 +342,16 @@ fn cmd_config(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
             let editor = shell.get_var("EDITOR").unwrap_or("vi").to_string();
             let mut parts = editor.split_whitespace();
             let program = parts.next().unwrap_or("vi");
-            let mut command = std::process::Command::new(program);
+            let resolved = if program.contains('/') {
+                Some(PathBuf::from(program))
+            } else {
+                find_in_path(shell, program)
+            };
+            let Some(resolved) = resolved else {
+                let _ = writeln!(err, "zlom: config edit: {program}: nie znaleziono w PATH");
+                return 127;
+            };
+            let mut command = std::process::Command::new(&resolved);
             command.args(parts).arg(&path);
             command.env_clear();
             for (key, value) in shell.child_env() {
@@ -901,6 +910,10 @@ fn cmd_man(shell: &Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Wr
             0
         }
         Some(name) => {
+            if !crate::secure_io::valid_component_name(name) {
+                let _ = writeln!(err, "zlom: man: nieprawidłowa nazwa strony");
+                return 2;
+            }
             // Strona z dysku ma pierwszeństwo; katalogi wspólne
             // z dopełnianiem ze stron man (suggest::man_dirs):
             // $ZLOM_MAN_DIR, ./man, względem binarki,
@@ -914,8 +927,12 @@ fn cmd_man(shell: &Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Wr
             );
             for dir in &dirs {
                 let file = dir.join(format!("{name}.1"));
-                if let Ok(text) = std::fs::read_to_string(&file) {
-                    let _ = writeln!(out, "{}", render_roff(&text));
+                if let Ok(text) = crate::secure_io::read_capped_string(&file, 1024 * 1024) {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        crate::secure_io::sanitize_display(&render_roff(&text))
+                    );
                     return 0;
                 }
             }
@@ -1061,12 +1078,10 @@ fn cmd_source(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
             return status;
         }
     }
-    let capped = std::fs::File::open(&resolved).and_then(|file| {
-        use std::io::Read;
-        let mut text = String::new();
-        file.take(16 * 1024 * 1024).read_to_string(&mut text)?;
-        Ok(text)
-    });
+    let capped = crate::secure_io::read_capped_string(
+        Path::new(&resolved),
+        crate::secure_io::MAX_SCRIPT_BYTES,
+    );
     let content = match capped {
         Ok(content) => content,
         Err(e) => {
@@ -1390,33 +1405,7 @@ fn eval_binary_test(a: &str, op: &str, b: &str) -> Result<bool, String> {
 
 /// Szuka wykonywalnego pliku w PATH powłoki.
 pub fn find_in_path(shell: &Shell, name: &str) -> Option<PathBuf> {
-    if name.contains('/') || (crate::os::is_windows() && name.contains('\\')) {
-        let path = PathBuf::from(name);
-        return if is_executable(&path) {
-            Some(path)
-        } else {
-            None
-        };
-    }
-    let path_var = shell.get_var("PATH").unwrap_or("");
-    // Separator i bezwzględność z os.rs (unix `:`/`/...`,
-    // Windows `;`/`C:\...`); kandydaci nazwy: unix sama nazwa,
-    // Windows nazwa + rozszerzenia PATHEXT (.exe/.bat/.cmd...).
-    for dir in crate::os::split_path_list(path_var) {
-        // Bezpieczeństwo: pusty i każdy względny wpis PATH pomijamy —
-        // wyszukiwanie nigdy nie bierze komendy z bieżącego katalogu
-        // (ani podkatalogu) po cichu.
-        if !crate::os::path_entry_is_absolute(dir) {
-            continue;
-        }
-        for candidate_name in crate::os::exe_candidates(name) {
-            let candidate = Path::new(dir).join(candidate_name);
-            if is_executable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    crate::secure_io::resolve_program(name, shell.get_var("PATH").unwrap_or(""))
 }
 
 #[cfg(unix)]
@@ -2494,7 +2483,22 @@ fn cmd_env(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut dy
         }
         return 0;
     }
-    let mut command = std::process::Command::new(&args[i]);
+    let effective_path = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    let resolved = if args[i].contains('/') {
+        Some(PathBuf::from(&args[i]))
+    } else {
+        crate::secure_io::resolve_program(&args[i], effective_path)
+    };
+    let Some(resolved) = resolved else {
+        let _ = writeln!(err, "zlom: env: {}: nie znaleziono komendy", args[i]);
+        return 127;
+    };
+    let mut command = std::process::Command::new(&resolved);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -2675,15 +2679,19 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     // Czytaj bajt po bajcie do delimitera / EOF / limitu znaków.
     // Bez -r ukośnik chroni następny znak (i łączy linie przez \<newline>).
     let mut chars: Vec<(char, bool)> = Vec::new(); // (znak, chroniony)
+    let mut read_overflow = false;
     let mut got_delimiter = false;
     let mut timed_out = false;
     let mut pending_bytes: Vec<u8> = Vec::new();
     while status_override.is_none() {
-        if let Some(max) = max_chars {
-            if chars.len() >= max {
+        let hard_max = max_chars.unwrap_or(16 * 1024 * 1024).min(16 * 1024 * 1024);
+        if chars.len() >= hard_max {
+            if max_chars.is_some_and(|max| max <= hard_max) {
                 got_delimiter = true;
-                break;
+            } else {
+                read_overflow = true;
             }
+            break;
         }
         let byte = match read_byte_deadline(fd, deadline) {
             ReadByte::Byte(byte) => byte,
@@ -2752,8 +2760,12 @@ fn cmd_read(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
         }
     }
 
+    if read_overflow {
+        let _ = writeln!(err, "zlom: read: wejście przekracza limit 16 MiB");
+    }
     let status = match status_override {
         Some(status) => status,
+        None if read_overflow => 1,
         None if timed_out => 142,
         None if got_delimiter => 0,
         None => 1,
@@ -3075,6 +3087,10 @@ fn cmd_printf(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
     let mut result = String::new();
     loop {
         let (text, consumed, cycle_status) = printf_cycle(&format, values, &mut arg_index, err);
+        if result.len().saturating_add(text.len()) > 16 * 1024 * 1024 {
+            let _ = writeln!(err, "zlom: printf: wyjście przekracza limit 16 MiB");
+            return 1;
+        }
         result.push_str(&text);
         if cycle_status != 0 {
             status = cycle_status;
@@ -3287,6 +3303,17 @@ fn format_printf_arg(
     err: &mut dyn Write,
     status: &mut i32,
 ) -> String {
+    const MAX_PRINTF_FIELD: usize = 100_000;
+    if width.unsigned_abs() > MAX_PRINTF_FIELD as u64
+        || precision.is_some_and(|p| p > MAX_PRINTF_FIELD)
+    {
+        let _ = writeln!(
+            err,
+            "zlom: printf: szerokość/precyzja przekracza limit {MAX_PRINTF_FIELD}"
+        );
+        *status = 1;
+        return String::new();
+    }
     let left_align = flags.contains('-') || width < 0;
     let width = width.unsigned_abs() as usize;
     let zero_pad = flags.contains('0') && !left_align;
@@ -3328,10 +3355,10 @@ fn format_printf_arg(
             .unwrap_or_default(),
         'd' | 'i' => {
             let number = parse_printf_int(arg, err, status);
-            let mut text = number.abs().to_string();
+            let mut text = number.unsigned_abs().to_string();
             if let Some(precision) = precision {
-                while text.len() < precision {
-                    text = format!("0{text}");
+                if text.len() < precision {
+                    text = format!("{}{text}", "0".repeat(precision - text.len()));
                 }
             }
             let sign = if number < 0 {
@@ -3537,6 +3564,7 @@ fn cmd_mapfile(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
     let mut lines: Vec<String> = Vec::new();
     let mut current: Vec<u8> = Vec::new();
     let mut skipped = 0usize;
+    let mut total_bytes = 0usize;
     loop {
         if let Some(max) = max_count {
             if max > 0 && lines.len() >= max {
@@ -3562,7 +3590,18 @@ fn cmd_mapfile(shell: &mut Shell, args: &[String], err: &mut dyn Write) -> i32 {
                 }
                 current.clear();
             }
-            Some(byte) => current.push(byte),
+            Some(byte) => {
+                current.push(byte);
+                total_bytes += 1;
+                if current.len() > 16 * 1024 * 1024 || total_bytes > 64 * 1024 * 1024 {
+                    let _ = writeln!(err, "zlom: mapfile: wejście przekracza limit");
+                    return 1;
+                }
+            }
+        }
+        if lines.len() > 1_000_000 {
+            let _ = writeln!(err, "zlom: mapfile: za dużo linii (limit 1000000)");
+            return 1;
         }
     }
 
