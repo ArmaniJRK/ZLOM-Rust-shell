@@ -29,6 +29,9 @@ offline anywhere cargo runs (Linux, Termux).
 
 - `SECURITY.md` — security audit of all programs (2026-12-30),
   `docs/audit.md` reports in each program.
+- [DEPENDENCIES.en.md](DEPENDENCIES.en.md) — dependencies to install before building:
+  Termux, Debian and Windows, optional tools per program.
+  Polski: [DEPENDENCIES.md](DEPENDENCIES.md).
 
 Branch state: `main` contains the Backend-cola merge (RDZA, COLA,
 SWAPSRV); further work goes on main. Extension rule: files output

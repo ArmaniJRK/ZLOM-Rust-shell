@@ -33,6 +33,9 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 
 - `SECURITY.md` — audyt bezpieczeństwa wszystkich programów
   (2026-12-30), raporty `docs/audit.md` w każdym programie.
+- [DEPENDENCIES.md](DEPENDENCIES.md) — lista zależności do zainstalowania przed
+  budowaniem: Termux, Debian i Windows, narzędzia opcjonalne
+  per program. English: [DEPENDENCIES.en.md](DEPENDENCIES.en.md).
 
 Stan gałęzi: `main` zawiera merge gałęzi Backend-cola (RDZA, COLA,
 SWAPSRV); dalsza praca idzie na mainie. Zasada rozszerzenia: pliki
