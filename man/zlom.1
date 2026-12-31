@@ -1,10 +1,16 @@
-.TH ZLOM 1 "2026-12-30" "zlom 0.5.1" "ZLOM"
+.TH ZLOM 1 "2026-12-31" "zlom 0.6.0-alpha.2" "ZLOM"
 .SH NAZWA
 zlom \- powłoka w stylu bash/sh, w całości w Rust
 .SH SKŁADNIA
 .B zlom
 .br
-.B zlom -c \fIkomenda\fR
+.B zlom -l | --login
+.br
+.B zlom -i | --interactive
+.br
+.B zlom -lic \fIkomenda\fR
+.br
+.B zlom -c \fIkomenda\fR [nazwa [argumenty]]
 .br
 .B zlom \fIskrypt\fR [argumenty]
 .br
@@ -37,8 +43,20 @@ zlom \- powłoka w stylu bash/sh, w całości w Rust
 .B serial list|open [PORT] [BAUD]|plink HOST
 .br
 .SH OPIS
-ZLOM to powłoka z inteligentnymi podpowiedziami, multiplekserem sesji i paneli, Plugin API 2.0, sandboxem full|limits|off, narzędziami doctor/android/flash/serial (adb/fastboot/heimdall/usb_modeswitch/plink, flash własnego urządzenia z potwierdzeniem serialem, allowlista partycji, bez unlock/FRP), doctor (\-\-fix tworzy brakujące configi/katalogi 0600/0700, naprawia uprawnienia i usuwa martwe sockety mux, bez nadpisywania)/watch/session/sysmon/backup, automatyzacją cron (zadania cykliczne \-\-every i harmonogram 5\-polowy, daemon/run\-due, ~/.zlom/cron.rdza 0600)/queue (kolejka sekwencyjna z priorytetami i ponowieniami, worker, ~/.zlom/queue.rdza)/notify (powiadomienia o błędach opt\-in: log ~/.zlom/notifications.log, dzwonek, notify\-send; watch \-\-notify\-on\-error) oraz auto\-tłumaczeniem skryptów obcych języków na Rust. Mysz i dotyk SGR 1006: edytor klik kursor/zaznaczanie OSC 52/kółko historia, TUI klikalne zakładki, mux przeciąganie granicy panelu i klik okna; ZLOM_MOUSE=0 wyłącza. Konfiguracja: ~/.zlom/config.rdza. W powłoce: help, man <program>.
+ZLOM to powłoka z inteligentnymi podpowiedziami, multiplekserem sesji i paneli, Plugin API 2.0, sandboxem full|limits|off, narzędziami doctor/android/flash/serial (adb/fastboot/heimdall/usb_modeswitch/plink, flash własnego urządzenia z potwierdzeniem serialem, allowlista partycji, bez unlock/FRP), doctor (\-\-fix tworzy brakujące configi/katalogi 0600/0700, naprawia uprawnienia i usuwa martwe sockety mux, bez nadpisywania)/watch/session/sysmon/backup, automatyzacją cron (zadania cykliczne \-\-every i harmonogram 5\-polowy, daemon/run\-due, ~/.zlom/cron.rdza 0600)/queue (kolejka sekwencyjna z priorytetami i ponowieniami, worker, ~/.zlom/queue.rdza)/notify (powiadomienia o błędach opt\-in: log ~/.zlom/notifications.log, dzwonek, notify\-send; watch \-\-notify\-on\-error) oraz auto\-tłumaczeniem skryptów obcych języków na Rust. Mysz i dotyk SGR 1006: edytor klik kursor/zaznaczanie OSC 52/kółko historia, TUI klikalne zakładki, mux przeciąganie granicy panelu i klik okna; ZLOM_MOUSE=0 wyłącza. Konfiguracja: ~/.zlom/config.rdza. Powłoka logowania: -l/--login (tak Termux woła domyślną powłokę sesji po chsh) i argv0 -zlom wczytują ~/.zlom_profile, potem ~/.zlomrc i wtyczki; -i wymusza tryb interaktywny; kombinacje -li/-lic jak bash/sh. Odzyskiwanie sesji: failsafe Termuxa albo usunięcie ~/.termux/shell przywraca bash. W powłoce: help, man <program>.
 .SH OPCJE
+.TP
+.B \-l, \-\-login
+powłoka logowania: ~/.zlom_profile, potem ~/.zlomrc i wtyczki
+.TP
+.B \-i, \-\-interactive
+wymuś tryb interaktywny (.zlomrc, wtyczki)
+.TP
+.B \-c \fIkomenda\fR [nazwa [argumenty]]
+wykonaj komendę ($0=nazwa, $1... argumenty); kombinacje -lic
+.TP
+.B \-\-
+koniec opcji; następny argument to skrypt
 .TP
 .B \-h, \-\-help
 krótka pomoc, kod wyjścia 0

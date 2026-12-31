@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- ZLOM 0.6.0-alpha.2: krytyczna poprawka powłoki logowania —
+  `zlom -l`/`--login`, `-i`, kombinacje `-lic`, argv0 `-zlom`
+  jak bash/sh (Termux woła domyślną powłokę sesji z `-l`;
+  wcześniej każda sesja padała na `unknown option: -l`).
+  Login wczytuje `~/.zlom_profile`, potem `~/.zlomrc`.
+
+- ZLOM-CLOVER 0.1.0: nowy program, automat demo 5x3 w terminalu
+  (25 linii, WILD/WILD x2, koniczynki +3 darmowe spiny,
+  HOLD AND WIN z kulami/respinami/jackpotami demo), wyłącznie
+  wirtualne kredyty i napis TRYB DEMO. TUI ANSI, spin/sim
+  (RTP offline ok. 85%)/paytable/rules/stats/reset, rdzeń
+  MOULD, wrapper, index SWAPSRV, wiedza i sugestie zlom-ai.
+
 - ZLOM-AI 0.2.2: meth jako 5. moduł bezpieczeństwa aplikacji
   audytującej (`test meth [sciezka]`, alias `meth`) — metadata
   binarek ELF/PE/APK offline, entropia sekcji, .symtab,

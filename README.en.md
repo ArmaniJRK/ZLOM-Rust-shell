@@ -10,7 +10,7 @@ offline anywhere cargo runs (Linux, Termux).
 
 ## Programs in this repository
 
-- `Programs/zlom` — ZLOM shell 0.5.1 (smart suggestions, mux
+- `Programs/zlom` — ZLOM shell 0.6.0-alpha.2 (login shell `-l`/`--login`, as Termux after `chsh`) (smart suggestions, mux
   multiplexer, sandbox full/limits/off, Plugin API 2.0,
   Doctor/Watch/Session/Sysmon).
 - `Translations/` — code translators 0.3.0, 42 language2language
@@ -44,6 +44,10 @@ offline anywhere cargo runs (Linux, Termux).
   training). Docs: docs/zlom-ai-testy.en.md,
   docs/zlom-ai-audyt.en.md.
 - `Programs/zlom-usb` — ZLOM-USB USB device management.
+- `Programs/zlom-clover` — ZLOM-CLOVER 0.1.0, demo slot 5x3 in
+  the terminal: 25 lines, WILD/WILD x2, clovers +3 free spins,
+  HOLD AND WIN with balls and demo jackpots. Virtual credits
+  only, offline RTP simulation.
 - `Programs/cx80` — CX80 0.3.0, the x11 engine: gets everything,
   writes everything (the CX80 name stays). 11 language cores over
   a shared AST/IR (go/java/php only in CX80),

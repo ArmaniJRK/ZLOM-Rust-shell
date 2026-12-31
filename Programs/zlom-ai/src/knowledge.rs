@@ -144,6 +144,12 @@ const ENTRIES: &[Entry] = &[
         answer_en: "CX80 is the x11 language: gets everything, writes everything (the CX80 name stays, 11 cores inside since 0.3.0). One program with syntax mixed between 11 languages (rust, mould, python, kotlin, node, c, cpp, ruby, go, java, php) and one namespace: a Python variable works in a Rust/MOULD/Ruby line, a function from one syntax is callable from another. Cx80.rdza package or .cx80 file, commands cx80 init/check/run/emit/syntax/pack. I, zlom-ai, am its guardian: cx80 check audits capabilities and consults findings with me, and --require-ai blocks the package when I am absent. The Translations language2language scripts stay unchanged.",
     },
     Entry {
+        keys: &["zlom-clover", "clover", "gra slotowa", "slot game", "automat demo", "hold and win", "koniczynki gra"],
+        topic_pl: "zlom-clover", topic_en: "zlom-clover",
+        answer_pl: "zlom-clover to automat demo 5x3 w terminalu (25 linii, WILD/WILD x2, koniczynki +3 darmowe spiny, HOLD AND WIN z kulami i jackpotami demo). Wyłącznie wirtualne kredyty, zero prawdziwych pieniędzy. Gra: zlom-clover (alias clover), jeden spin: zlom-clover spin, symulacja RTP offline: zlom-clover sim --spins 10000, zasady: zlom-clover rules.",
+        answer_en: "zlom-clover is a demo slot 5x3 in the terminal (25 lines, WILD/WILD x2, clovers +3 free spins, HOLD AND WIN with balls and demo jackpots). Virtual credits only, no real money. Play: zlom-clover (alias clover), one spin: zlom-clover spin, offline RTP simulation: zlom-clover sim --spins 10000, rules: zlom-clover rules.",
+    },
+    Entry {
         keys: &["doctor", "diagnostyka", "diagnoza", "nie dziala", "not working", "sprawdz konfiguracje"],
         topic_pl: "doctor", topic_en: "doctor",
         answer_pl: "zlom-ai doctor sprawdza lokalnie: brak sieci domyślnie, konfigurację ollamy (tylko loopback), plik modelu, plik wiedzy, prawa historii (0600) i rdzeń MOULD. Z opcją --probe dodatkowo pyta skonfigurowaną ollamę na localhost o /api/tags. Nic nie wysyła na zewnątrz.",

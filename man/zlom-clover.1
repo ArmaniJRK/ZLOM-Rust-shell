@@ -1,0 +1,37 @@
+.TH ZLOM-CLOVER 1 "2026" "zlom-clover 0.1.0" "ZLOM"
+.SH NAZWA
+zlom-clover \- automat demo 5x3, 25 linii (rdzeń Rust + rdzeń MOULD)
+.SH SKŁADNIA
+.B zlom-clover
+[\fIkomenda\fR] [\fB\-\-bet N\fR] [\fB\-\-seed N\fR]
+[\fB\-\-json\fR] [\fB\-\-no-anim\fR]
+.SH OPIS
+Gra slotowa w terminalu, wyłącznie TRYB DEMO na wirtualne
+kredyty: zero prawdziwych pieniędzy, depozytów, wypłat i linków
+do kasyn. 5 bębnów x 3 rzędy, 25 linii wypłat od lewej, WILD
+i WILD x2, koniczynki zbierane na pasku (3 = +3 darmowe spiny),
+6+ kul uruchamia HOLD AND WIN z respinami i jackpotami demo
+MINI/MINOR/MAJOR/GRAND jako mnożnikami zakładu. Stan w
+\fB~/.zlom-clover/state.rdza\fR (0600).
+.SH KOMENDY
+.TP
+.B play
+Gra w terminalu (domyślnie). Klawisze: spacja/enter spin,
++/\- zakład, a autoplay demo, h pomoc, q wyjście.
+.TP
+.B spin [\-\-bet N] [\-\-seed N] [\-\-json]
+Jeden spin bez TUI.
+.TP
+.B sim \-\-spins N [\-\-bet N] [\-\-seed N]
+Symulacja RTP offline z raportem.
+.TP
+.B paytable | rules | stats | reset
+Tabela wypłat, zasady, statystyki, reset balansu demo.
+.TP
+.B mould check|info|emit|run \fIplik.mould\fR
+Rdzeń MOULD.
+.TP
+.B \-h, \-\-help | \-\-version
+.SH UWAGI
+Wynik jest losowy; RTP z symulacji to ok. 85%. Prawdziwych
+pieniędzy nie da się wygrać ani przegrać.

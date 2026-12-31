@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Powłoka logowania (krytyczna poprawka, wersja
+  0.6.0-alpha.2): `zlom -l`/`--login`, `-i`/`--interactive`,
+  kombinacje `-li`/`-il`/`-lic "komenda"`, argv0 `-zlom`,
+  `--` i skrypt pozycyjny jak bash/sh. Wcześniej ZLOM jako
+  domyślna powłoka Termuxa padał na `unknown option: -l`
+  (code 2) i każda sesja kończyła się od razu. Login wczytuje
+  `~/.zlom_profile`, potem `~/.zlomrc` i wtyczki; `-c` dalej
+  przyjmuje nazwę `$0` i argumenty, nieznane opcje dalej
+  kończą się kodem 2.
+
 - Automatyzacja (`src/automation.rs`): builtiny i CLI `cron`
   (zadania cykliczne: `--every`, harmonogram 5-polowy jak
   crontab z listami/zakresami/krokami i nazwami, aliasy

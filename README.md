@@ -11,7 +11,7 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 
 ## Programy w repozytorium
 
-- `Programs/zlom` — powłoka ZLOM 0.5.1 (inteligentne podpowiedzi,
+- `Programs/zlom` — powłoka ZLOM 0.6.0-alpha.2 (powłoka logowania `-l`/`--login`, jak Termux po `chsh`) (inteligentne podpowiedzi,
   multiplekser mux, sandbox full/limits/off, Plugin API 2.0,
   Doctor/Watch/Session/Sysmon).
 - `Translations/` — tłumacze kodu 0.3.0, 42 programy język2język,
@@ -43,6 +43,10 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   modelu). Docs: docs/zlom-ai-testy.md, docs/zlom-ai-audyt.md (+EN).
 - `Programs/zlom-usb` — ZLOM-USB, zarządzanie urządzeniami USB,
   mount/eject/modeswitch, wykrywanie adb/fastboot/heimdall.
+- `Programs/zlom-clover` — ZLOM-CLOVER 0.1.0, automat demo 5x3
+  w terminalu: 25 linii, WILD/WILD x2, koniczynki +3 darmowe
+  spiny, HOLD AND WIN z kulami i jackpotami demo. Wyłącznie
+  wirtualne kredyty, symulacja RTP offline.
 - `Programs/cx80` — CX80 0.3.0, silnik język x11: kuma wszystko,
   pisze wszystko (nazwa CX80 zostaje). 11 rdzeni języków nad
   wspólnym AST/IR (go/java/php tylko w CX80), składnia

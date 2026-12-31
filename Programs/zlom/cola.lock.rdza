@@ -1,7 +1,7 @@
 # cola.lock.rdza — generowane przez cola native, nie edytuj
 root {
     name = "zlom-shell"
-    version = "0.6.0-alpha.1"
+    version = "0.6.0-alpha.2"
 }
 package {
     name = "translations"

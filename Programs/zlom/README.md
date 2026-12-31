@@ -1,9 +1,22 @@
 # ZLOM — powłoka w Rust
 
-ZLOM 0.5.1 to powłoka w stylu bash/sh w całości w Rust, zero
+ZLOM 0.6.0-alpha.2 to powłoka w stylu bash/sh w całości w Rust, zero
 zależności zewnętrznych poza własnym crate'em `Translations`
 z tego repozytorium. Sygnały, grupy procesów i termios idą przez
 własne FFI, buduje się offline (Linux, Termux).
+
+Powłoka logowania: `zlom -l` / `zlom --login` (tak Termux
+uruchamia domyślną powłokę sesji po `chsh`) oraz argv0 `-zlom`
+wczytują `~/.zlom_profile`, potem `~/.zlomrc` i wtyczki
+(te same zasady zaufania: tylko własny plik bez zapisu dla
+grupy/innych). `-i`/`--interactive` wymusza tryb interaktywny,
+kombinacje `-li`/`-lic "komenda"` działają jak w bash/sh,
+`zlom -c "komenda" [nazwa [argumenty]]` ustawia `$0`/`$1...`,
+`--` kończy opcje, argument pozycyjny to skrypt. Ustawienie
+w Termuxie: zbuduj, skopiuj binarkę do `$PREFIX/bin/zlom`,
+sprawdź `zlom -l -c 'echo dziala'`, potem `chsh` i wybierz
+`zlom`. Odzyskiwanie: sesja failsafe w Termuxie albo usunięcie
+`~/.termux/shell` przywraca domyślny bash.
 
 Funkcje: job control (Ctrl-C/Ctrl-Z, jobs/bg/fg), edytor linii
 z podpowiedziami z historii i podświetlaniem składni, motywy promptu (plain/color/minimal/atom), Ctrl-R, funkcje, pętle, if/case, tablice i tablice

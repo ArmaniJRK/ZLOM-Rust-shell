@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Login shell (critical fix, version 0.6.0-alpha.2):
+  `zlom -l`/`--login`, `-i`/`--interactive`, `-li`/`-il`/
+  `-lic "command"` combinations, argv0 `-zlom`, `--` and
+  positional scripts like bash/sh. Before this, ZLOM as the
+  default Termux shell died on `unknown option: -l` (code 2)
+  and every session ended immediately. Login loads
+  `~/.zlom_profile`, then `~/.zlomrc` and plugins; `-c` still
+  takes a `$0` name and arguments, unknown options still exit
+  with code 2.
+
 - Automation (`src/automation.rs`): `cron` builtin and CLI
   (cyclic jobs: `--every`, 5-field crontab-style schedules
   with lists/ranges/steps and names, `@daily`-style aliases,

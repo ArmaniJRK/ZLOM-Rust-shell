@@ -1,0 +1,11 @@
+# Changelog
+
+## 0.1.0
+
+- Nowy program ZLOM-CLOVER: automat demo 5x3, 25 linii,
+  symbole 9/10/J/Q/K/A + kufel/fajka/kapelusz/podkowa,
+  WILD i WILD x2, koniczynki +3 darmowe spiny, HOLD AND WIN
+  z kulami, respinami i jackpotami demo. Wyłącznie wirtualne
+  kredyty, napis TRYB DEMO. TUI ANSI w Termuxie, spin/sim/
+  paytable/rules/stats/reset, symulacja RTP offline, rdzeń
+  MOULD, wrapper i index SWAPSRV.

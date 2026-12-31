@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- ZLOM 0.6.0-alpha.2: critical login-shell fix — `zlom -l`/
+  `--login`, `-i`, `-lic` combinations, argv0 `-zlom` like
+  bash/sh (Termux starts the default session shell with `-l`;
+  before this every session died on `unknown option: -l`).
+  Login loads `~/.zlom_profile`, then `~/.zlomrc`.
+
+- ZLOM-CLOVER 0.1.0: new program, demo slot 5x3 in the terminal
+  (25 lines, WILD/WILD x2, clovers +3 free spins, HOLD AND WIN
+  with balls/respins/demo jackpots), virtual credits only with
+  a DEMO MODE label. ANSI TUI, spin/sim (offline RTP around
+  85%)/paytable/rules/stats/reset, MOULD core, wrapper, SWAPSRV
+  index, zlom-ai knowledge and suggestions.
+
 - ZLOM-AI 0.2.2: meth as the 5th security module of the
   auditing app (`test meth [path]`, alias `meth`) — ELF/PE/APK
   binary metadata offline, section entropy, .symtab,

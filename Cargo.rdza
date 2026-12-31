@@ -2,5 +2,5 @@
 # clippy/doc z korzenia idą po wszystkich projektach natywnie,
 # bez cargo. Członkowie w kolejności zależności.
 workspace {
-    members = ["Translations", "Programs/mould", "Programs/zlom", "Programs/swapsrv", "Programs/rdza", "Programs/zlom-edit", "Programs/zlom-proc", "Programs/zlom-db", "Programs/zlom-dev", "Programs/zlom-ai", "Programs/zlom-usb", "Programs/cx80"]
+    members = ["Translations", "Programs/mould", "Programs/zlom", "Programs/swapsrv", "Programs/rdza", "Programs/zlom-edit", "Programs/zlom-proc", "Programs/zlom-db", "Programs/zlom-dev", "Programs/zlom-ai", "Programs/zlom-usb", "Programs/cx80", "Programs/zlom-clover"]
 }

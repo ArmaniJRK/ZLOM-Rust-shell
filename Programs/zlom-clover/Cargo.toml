@@ -1,0 +1,23 @@
+[package]
+name = "zlom-clover"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "ZLOM-CLOVER demo slot 5x3, 25 lines, free spins and hold-and-win; virtual credits only; Rust core + MOULD core"
+license = "MIT"
+
+[lib]
+name = "zlom_clover"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zlom-clover"
+path = "src/main.rs"
+
+[[bin]]
+name = "clover"
+path = "src/main.rs"
+
+[dependencies]
+translations = { path = "../../Translations" }
+mould = { path = "../mould" }

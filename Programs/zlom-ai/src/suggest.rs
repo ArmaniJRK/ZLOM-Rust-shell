@@ -24,6 +24,14 @@ pub fn suggest(context: &str, cwd: Option<&Path>, lang: Lang) -> Vec<String> {
         push!("ls -l PLIK   # kto jest właścicielem i jakie prawa".into());
         push!("chmod +x PLIK   # jeśli to program do uruchomienia".into());
     }
+    if ctx.contains("clover") || ctx.contains("slot") || ctx.contains("automat") {
+        push!(if pl {
+            "zlom-clover   # gra demo 5x3, wirtualne kredyty".into()
+        } else {
+            "zlom-clover   # demo slot 5x3, virtual credits".into()
+        });
+        push!("zlom-clover sim --spins 10000   # symulacja RTP offline".into());
+    }
     if ctx.contains("command not found") || ctx.contains("nie znaleziono komendy") {
         push!("command -v NAZWA   # czy program jest w PATH".into());
         push!("echo $PATH".into());

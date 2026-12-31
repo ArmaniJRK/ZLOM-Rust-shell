@@ -1,9 +1,21 @@
 # ZLOM — a shell in Rust
 
-ZLOM 0.5.1 is a bash/sh-style shell written entirely in Rust,
+ZLOM 0.6.0-alpha.2 is a bash/sh-style shell written entirely in Rust,
 zero external dependencies beyond this repository's own
 `Translations` crate. Signals, process groups and termios go
 through hand-written FFI; it builds offline (Linux, Termux).
+
+Login shell: `zlom -l` / `zlom --login` (how Termux starts the
+default session shell after `chsh`) and argv0 `-zlom` load
+`~/.zlom_profile`, then `~/.zlomrc` and plugins (same trust
+rules: own file only, no group/other write). `-i`/`--interactive`
+forces interactive mode, `-li`/`-lic "command"` combinations work
+like bash/sh, `zlom -c "command" [name [args]]` sets `$0`/`$1...`,
+`--` ends options, a positional argument is a script. Termux
+setup: build, copy the binary to `$PREFIX/bin/zlom`, check
+`zlom -l -c 'echo works'`, then run `chsh` and pick `zlom`.
+Recovery: a Termux failsafe session, or deleting
+`~/.termux/shell`, restores the default bash.
 
 Features: job control (Ctrl-C/Ctrl-Z, jobs/bg/fg), line editor
 with history autosuggestions and syntax highlighting, prompt

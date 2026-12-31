@@ -41,6 +41,11 @@ pub const ECOSYSTEM: &[(&str, &str, &str)] = &[
     ),
     ("zlom-usb", "Programs/zlom-usb", "urządzenia USB"),
     (
+        "zlom-clover",
+        "Programs/zlom-clover",
+        "automat demo 5x3, wirtualne kredyty",
+    ),
+    (
         "clamav",
         "",
         "moduł bezpieczeństwa: ClamAV (zlom-ai test clamav)",
@@ -59,11 +64,6 @@ pub const ECOSYSTEM: &[(&str, &str, &str)] = &[
         "opendkim",
         "",
         "moduł bezpieczeństwa: OpenDKIM (zlom-ai test opendkim)",
-    ),
-    (
-        "meth",
-        "",
-        "moduł bezpieczeństwa: meth, metadata binarek (zlom-ai test meth)",
     ),
 ];
 

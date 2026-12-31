@@ -1,0 +1,11 @@
+manifest {
+    name = "zlom-clover-przyklad"
+}
+mould Spin {
+    zaklad: int;
+    wygrana: int;
+}
+fn main[] {
+    let s = Spin[100, 250];
+    print[s.wygrana - s.zaklad];
+}

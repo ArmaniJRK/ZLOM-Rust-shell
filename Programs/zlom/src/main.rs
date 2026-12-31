@@ -3,12 +3,14 @@
 //! `translations` z tego repozytorium (builtin `translate`).
 //! Job control, edytor linii i termios przez własne FFI (sys.rs).
 //!
-//! Tryby: interaktywny REPL, `zlom -c "komenda"`, `zlom skrypt.zlom`.
+//! Tryby: interaktywny REPL, `zlom -c "komenda"`, `zlom skrypt.zlom`,
+//! powłoka logowania (`zlom -l`, `--login`, argv0 `-zlom` — tak
+//! Termux uruchamia domyślną powłokę sesji).
 
 mod android;
 mod arith;
-mod automation;
 mod audit;
+mod automation;
 mod backup;
 mod builtins;
 mod config;
@@ -48,28 +50,116 @@ use std::io::IsTerminal;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Opcje powłoki w stylu bash/sh zbierane przed trybem pracy.
+#[derive(Clone, Copy, Default)]
+struct ShellOpts {
+    unsafe_flag: bool,
+    /// -l/--login albo argv0 z myślnikiem (-zlom): powłoka logowania.
+    login: bool,
+    /// -i/--interactive: wymuś tryb interaktywny (.zlomrc, pluginy).
+    interactive: bool,
+}
+
 fn main() {
     // args_os + lossy: nie-UTF8 argv nie może panikować powłoki.
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
+    let mut argv = std::env::args_os();
+    let argv0 = argv
+        .next()
         .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+        .unwrap_or_default();
+    let args: Vec<String> = argv.map(|arg| arg.to_string_lossy().into_owned()).collect();
     // Autostart SWAPSRV + index (porażka = ostrzeżenie, działamy dalej).
     swapsrv_autostart::ensure_for_args(&args, "zlom");
-    let code = real_main(&args);
+    let code = real_main(&args, argv0_is_login(&argv0));
     std::process::exit(code);
 }
 
-fn real_main(args: &[String]) -> i32 {
-    // --unsafe może stać przed trybem: zlom --unsafe / -c / skrypt.
-    let mut unsafe_flag = false;
+/// Konwencja Unix: powłoka logowania ma argv0 z wiodącym myślnikiem
+/// (np. `-zlom`, czasem `-` + pełna ścieżka). Termux woła `-l`.
+fn argv0_is_login(argv0: &str) -> bool {
+    let base = argv0.rsplit('/').next().unwrap_or(argv0);
+    (argv0.len() > 1 && argv0.starts_with('-')) || (base.len() > 1 && base.starts_with('-'))
+}
+
+fn real_main(args: &[String], argv0_login: bool) -> i32 {
+    // Opcje w stylu bash/sh przed trybem: --unsafe, -l/--login,
+    // -i/--interactive i ich kombinacje (-li, -il, -lic 'komenda').
+    // Bez tego ZLOM jako domyślna powłoka Termuxa padał na `-l`
+    // i każda sesja kończyła się od razu (code 2).
+    let mut opts = ShellOpts {
+        login: argv0_login,
+        ..ShellOpts::default()
+    };
     let mut args = args;
-    while args.first().map(|s| s.as_str()) == Some("--unsafe") {
-        unsafe_flag = true;
-        args = &args[1..];
+    loop {
+        match args.first().map(|s| s.as_str()) {
+            Some("--unsafe") => {
+                opts.unsafe_flag = true;
+                args = &args[1..];
+            }
+            Some("--login") => {
+                opts.login = true;
+                args = &args[1..];
+            }
+            Some("--interactive") => {
+                opts.interactive = true;
+                args = &args[1..];
+            }
+            Some(flag) if is_short_cluster(flag) => {
+                // Klastr krótkich opcji: l, i, c. `c` bierze resztę
+                // klastra albo następny argument jako komendę.
+                let cluster = &flag[1..];
+                let mut command: Option<String> = None;
+                let mut rest_start = 1;
+                for (idx, ch) in cluster.char_indices() {
+                    match ch {
+                        'l' => opts.login = true,
+                        'i' => opts.interactive = true,
+                        'h' => {
+                            print_help();
+                            return 0;
+                        }
+                        'V' => {
+                            println!("zlom {VERSION}");
+                            return 0;
+                        }
+                        'c' => {
+                            let attached = &cluster[idx + ch.len_utf8()..];
+                            if attached.is_empty() {
+                                match args.get(1) {
+                                    Some(cmd) => {
+                                        command = Some(cmd.clone());
+                                        rest_start = 2;
+                                    }
+                                    None => {
+                                        eprintln!("{}", i18n::trf("requires_argument", &["-c"]));
+                                        return 2;
+                                    }
+                                }
+                            } else {
+                                command = Some(attached.to_string());
+                            }
+                            break;
+                        }
+                        _ => {
+                            eprintln!("{}", i18n::trf("unknown_option", &[flag]));
+                            return 2;
+                        }
+                    }
+                }
+                match command {
+                    Some(command) => {
+                        return run_command(&command, &args[rest_start..], opts);
+                    }
+                    None => args = &args[1..],
+                }
+            }
+            _ => break,
+        }
     }
+    let unsafe_flag = opts.unsafe_flag;
     match args.first().map(|s| s.as_str()) {
-        None => repl(unsafe_flag),
+        None => repl(opts),
         Some("--help") | Some("-h") => {
             print_help();
             0
@@ -174,47 +264,95 @@ fn real_main(args: &[String]) -> i32 {
                 }
             }
         }
-        Some("-c") => match args.get(1) {
-            Some(command) => {
-                // zlom -c 'komenda' [nazwa [$1...]] — jak bash.
-                let mut shell = Shell::new(false);
-                shell.unsafe_mode |= unsafe_flag;
-                if let Some(name) = args.get(2) {
-                    shell.arg0 = name.clone();
-                    shell.positional = args[3..].to_vec();
-                }
-                audit::maybe_log(shell.get_var("ZLOM_AUDIT"), shell.get_var("HOME"), command);
-                exec::run_line_expanded(&mut shell, command);
-                exec::run_exit_trap(&mut shell);
-                shell.should_exit.unwrap_or(shell.last_status)
-            }
-            None => {
-                eprintln!("{}", i18n::trf("requires_argument", &["-c"]));
-                2
-            }
-        },
         Some("--") => match args.get(1) {
-            Some(path) => run_script_file(path, &args[2..], unsafe_flag),
-            None => repl(unsafe_flag),
+            Some(path) => run_script_file(path, &args[2..], opts),
+            None => repl(opts),
         },
+        // Sam myślnik: komendy ze stdin, jak bash/sh.
+        Some("-") => repl(opts),
         Some(flag) if flag.starts_with('-') && flag.len() > 1 => {
             eprintln!("{}", i18n::trf("unknown_option", &[flag]));
             2
         }
-        Some(path) => run_script_file(path, &args[1..], unsafe_flag),
+        Some(path) => run_script_file(path, &args[1..], opts),
     }
 }
 
-fn run_script_file(path: &str, script_args: &[String], unsafe_flag: bool) -> i32 {
+/// Czy argument to klastr krótkich opcji (-l, -li, -lic, -h...).
+/// Długie opcje (--login) i sam myślnik obsługiwane są osobno.
+fn is_short_cluster(flag: &str) -> bool {
+    flag.len() > 1
+        && flag.starts_with('-')
+        && !flag.starts_with("--")
+        && flag[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+}
+
+/// `zlom [-l] [-i] -c 'komenda' [nazwa [$1...]]` — jak bash:
+/// login wczytuje ~/.zlom_profile, interactive ~/.zlomrc.
+fn run_command(command: &str, name_args: &[String], opts: ShellOpts) -> i32 {
+    let mut shell = Shell::new(opts.interactive);
+    shell.unsafe_mode |= opts.unsafe_flag;
+    if let Some(name) = name_args.first() {
+        shell.arg0 = name.clone();
+        shell.positional = name_args[1..].to_vec();
+    }
+    load_startup_files(&mut shell, opts);
+    audit::maybe_log(shell.get_var("ZLOM_AUDIT"), shell.get_var("HOME"), command);
+    exec::run_line_expanded(&mut shell, command);
+    exec::run_exit_trap(&mut shell);
+    shell.should_exit.unwrap_or(shell.last_status)
+}
+
+/// Pliki startowe powłoki logowania/interaktywnej: najpierw profil
+/// ~/.zlom_profile (tylko login), potem ~/.zlomrc i wtyczki
+/// (interaktywna albo login). Te same zasady zaufania co .zlomrc:
+/// tylko własny plik bez zapisu dla grupy/innych.
+fn load_startup_files(shell: &mut Shell, opts: ShellOpts) {
+    if !opts.login && !opts.interactive {
+        return;
+    }
+    let Some(home) = shell.get_var("HOME").map(|s| s.to_string()) else {
+        return;
+    };
+    if opts.login {
+        load_trusted_rc(shell, &format!("{home}/.zlom_profile"));
+    }
+    load_trusted_rc(shell, &format!("{home}/.zlomrc"));
+    // Wtyczki ~/.zlom/plugins/*.zlom po .zlomrc (plugins.rs);
+    // błąd wtyczki nie kończy powłoki.
+    plugins::load_plugins(shell, &home);
+}
+
+fn load_trusted_rc(shell: &mut Shell, rc: &str) {
+    if !std::path::Path::new(rc).exists() {
+        return;
+    }
+    match plugins::read_trusted_file(std::path::Path::new(rc)) {
+        Some(content) => {
+            exec::run_script(shell, &content);
+        }
+        None => eprintln!(
+            "zlom: UWAGA: pomijam {rc}: właściciel inny niż Ty, \
+             zapis dla grupy/innych albo niezaufany katalog HOME \
+             (chmod 600 {rc}; HOME bez zapisu dla grupy/innych)"
+        ),
+    }
+}
+
+fn run_script_file(path: &str, script_args: &[String], opts: ShellOpts) -> i32 {
     // Tryb piaskownicy z config.rdza / ZLOM_SANDBOX_MODE (full|limits)
     // obejmuje też zwykłe `zlom skrypt`; off/brak = normalne wykonanie.
     // Pliki obcego języka też idą przez piaskownicę (dziecko zlom
     // auto-tłumaczy je już w środku).
-    if let Some(code) = sandbox::maybe_run_script(path, script_args, unsafe_flag) {
+    if let Some(code) = sandbox::maybe_run_script(path, script_args, opts.unsafe_flag) {
         return code;
     }
-    let mut shell = Shell::new(false);
-    shell.unsafe_mode |= unsafe_flag;
+    let mut shell = Shell::new(opts.interactive);
+    shell.unsafe_mode |= opts.unsafe_flag;
+    load_startup_files(&mut shell, opts);
     shell.arg0 = path.to_string();
     shell.positional = script_args.to_vec();
     // zlom skrypt.py: konflikt języka — auto-tłumaczenie X2rust --run.
@@ -248,6 +386,12 @@ fn print_help() {
     println!();
     println!("Użycie:");
     println!("  zlom                  tryb interaktywny (REPL)");
+    println!("  zlom -l | --login     powłoka logowania (tak Termux woła domyślną");
+    println!("                        powłokę sesji; wczytuje ~/.zlom_profile,");
+    println!("                        potem ~/.zlomrc i wtyczki; argv0 -zlom też)");
+    println!("  zlom -i | --interactive");
+    println!("                        wymuś tryb interaktywny (.zlomrc, wtyczki)");
+    println!("  zlom -lic \"komenda\"   kombinacje -l/-i/-c jak bash/sh");
     println!("  zlom -c \"komenda\" [nazwa [argumenty]]");
     println!("                        wykonaj jedną komendę ($0=nazwa, $1... argumenty)");
     println!("  zlom skrypt.zlom [argumenty]");
@@ -285,13 +429,17 @@ fn print_help() {
     println!("                        autonomiczne programy (zlom-edit/-proc/-db/-dev/-ai/-usb)");
     println!("                        rejestracja/heartbeat/IPC przez SWAPSRV, fallback lokalny");
     println!("Automatyzacja: cron add --every 5m|--schedule \"0 9 * * mon-fri\" [--script PLIK] -- KOMENDA");
-    println!("           cron list|show|run|enable|disable|remove <id|nazwa> | run-due [--dry-run]");
+    println!(
+        "           cron list|show|run|enable|disable|remove <id|nazwa> | run-due [--dry-run]"
+    );
     println!("           cron daemon [--interval S] [--detach|--stop] | status  (~/.zlom/cron.rdza 0600)");
     println!("           queue add [--priority N] [--retries N] [--script PLIK] -- KOMENDA");
     println!("           queue list|show|cancel|retry|remove <id|nazwa> | run [--once|--max N]");
     println!("           queue worker [--interval S] [--detach|--stop] | clear | status (~/.zlom/queue.rdza)");
     println!("           notify on|off|status|send|test|log | notify run -- KOMENDA");
-    println!("                        powiadomienia o błędach zadań (opt-in; dzwonek, notify-send,");
+    println!(
+        "                        powiadomienia o błędach zadań (opt-in; dzwonek, notify-send,"
+    );
     println!("                        ~/.zlom/notifications.log); watch --notify-on-error też powiadamia.");
     println!("                        snapshoty sesji/configu/pluginów (~/.zlom/backups, SHA-256)");
     println!("(manifest plugin.rdza, Python/Rust/native, uprawnienia i sandbox).");
@@ -323,10 +471,14 @@ fn print_help() {
     println!("W powłoce wpisz `help`, żeby zobaczyć komendy wbudowane.");
 }
 
-fn repl(unsafe_flag: bool) -> i32 {
-    let interactive = std::io::stdin().is_terminal();
+fn repl(opts: ShellOpts) -> i32 {
+    // TTY decyduje o edytorze linii i job control; -i/--login
+    // wymuszają semantykę interaktywną (.zlomrc, pluginy, profil)
+    // także przy stdin z potoku, jak bash -i / bash -l.
+    let tty = std::io::stdin().is_terminal();
+    let interactive = tty || opts.interactive;
     let mut shell = Shell::new(interactive);
-    shell.unsafe_mode |= unsafe_flag;
+    shell.unsafe_mode |= opts.unsafe_flag;
 
     // Konfiguracja ~/.zlom/config.rdza (format .rdza z RDZA):
     // motyw, prompt (PS1), historia, aliasy, env, wtyczki.
@@ -339,7 +491,7 @@ fn repl(unsafe_flag: bool) -> i32 {
         config::apply(&mut shell, &cfg);
     }
 
-    if interactive && os::capabilities().job_control {
+    if tty && os::capabilities().job_control {
         // Job control (tylko unix): powłoka ignoruje sygnały
         // terminala, dzieci dostają domyślne dyspozycje i własne
         // grupy procesów. Na Windowsie REPL działa bez job
@@ -355,7 +507,7 @@ fn repl(unsafe_flag: bool) -> i32 {
         }
         shell.job_control = true;
     }
-    if interactive {
+    if interactive || opts.login {
         // Bezpieczeństwo PATH: pusty wpis albo `.` = bieżący katalog.
         if let Some(path) = shell.get_var("PATH") {
             if guard::path_has_unsafe_entry(path) {
@@ -365,24 +517,14 @@ fn repl(unsafe_flag: bool) -> i32 {
                 );
             }
         }
-        if let Some(home) = shell.get_var("HOME").map(|s| s.to_string()) {
-            let rc = format!("{home}/.zlomrc");
-            if std::path::Path::new(&rc).exists() {
-                match plugins::read_trusted_file(std::path::Path::new(&rc)) {
-                    Some(content) => {
-                        exec::run_script(&mut shell, &content);
-                    }
-                    None => eprintln!(
-                        "zlom: UWAGA: pomijam {rc}: właściciel inny niż Ty, \
-                         zapis dla grupy/innych albo niezaufany katalog HOME \
-                         (chmod 600 ~/.zlomrc; HOME bez zapisu dla grupy/innych)"
-                    ),
-                }
-            }
-            // Wtyczki ~/.zlom/plugins/*.zlom po .zlomrc (plugins.rs);
-            // błąd wtyczki nie kończy powłoki.
-            plugins::load_plugins(&mut shell, &home);
-        }
+        // Profil logowania (login), potem .zlomrc i wtyczki.
+        load_startup_files(
+            &mut shell,
+            ShellOpts {
+                interactive,
+                ..opts
+            },
+        );
     }
 
     // Trwała, wspólna historia: ~/.zlom_history (0600, limit
@@ -422,12 +564,12 @@ fn repl(unsafe_flag: bool) -> i32 {
         } else {
             "> ".to_string()
         };
-        let rprompt_text = if interactive && buffer.is_empty() {
+        let rprompt_text = if tty && buffer.is_empty() {
             prompt::right_prompt(&shell)
         } else {
             None
         };
-        let line = if interactive {
+        let line = if tty {
             match editor::read_line_raw_rprompt(&prompt_text, rprompt_text.as_deref(), &shell) {
                 editor::ReadResult::Line(line) => Some(line),
                 editor::ReadResult::Cancelled => {
@@ -443,7 +585,7 @@ fn repl(unsafe_flag: bool) -> i32 {
         };
         match line {
             None => {
-                if interactive {
+                if tty {
                     println!();
                 }
                 if !buffer.trim().is_empty() {
@@ -571,6 +713,20 @@ mod tests {
         assert_eq!(expand_history(&shell, "echo !"), "echo !");
         assert_eq!(expand_history(&shell, "echo '!!'"), "echo '!!'");
         assert_eq!(expand_history(&shell, "echo \\!!"), "echo !!");
+    }
+
+    #[test]
+    fn login_argv0_and_clusters() {
+        assert!(argv0_is_login("-zlom"));
+        assert!(argv0_is_login("-/data/data/com.termux/files/usr/bin/zlom"));
+        assert!(!argv0_is_login("zlom"));
+        assert!(!argv0_is_login("/usr/bin/zlom"));
+        assert!(!argv0_is_login("-"));
+        assert!(is_short_cluster("-l"));
+        assert!(is_short_cluster("-lic"));
+        assert!(!is_short_cluster("--login"));
+        assert!(!is_short_cluster("-"));
+        assert!(!is_short_cluster("skrypt.zlom"));
     }
 
     #[test]

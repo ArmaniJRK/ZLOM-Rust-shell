@@ -1,0 +1,16 @@
+# Manifest modułu wrappera (zlom wrapper run zlom-clover).
+# Format i protokół: docs/wrappers.md. Rejestracja w SWAPSRV jako
+# artefakt wrapper-zlom-clover, IPC: wrapper-ipc-<temat>.
+wrapper {
+    name = "zlom-clover"
+    version = "0.1.0"
+    description = "Automat demo 5x3, 25 linii, free spiny i HOLD AND WIN; wirtualne kredyty"
+    command = ["zlom-clover"]
+    capabilities = ["game", "demo", "slot"]
+    publish = ["zlom-clover.events"]
+    subscribe = ["zlom-clover.queries"]
+    autonomous = true
+    restart = "on-failure"
+    restart_max = 3
+    heartbeat_secs = 10
+}

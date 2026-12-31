@@ -802,7 +802,7 @@ fn version_is_0_6_0_alpha_1() {
         .arg("--version")
         .output()
         .unwrap();
-    assert_eq!(stdout(&out), "zlom 0.6.0-alpha.1\n");
+    assert_eq!(stdout(&out), "zlom 0.6.0-alpha.2\n");
 }
 
 fn zlom_in(dir: &std::path::Path, command: &str, envs: &[(&str, &str)]) -> Output {
@@ -1995,7 +1995,11 @@ fn cron_add_list_run_persists_private_state() {
         ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("dodano zadanie #1"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("dodano zadanie #1"),
+        "{}",
+        stdout(&out)
+    );
 
     let out = zlom_home(&home, &["cron", "list"]);
     assert_eq!(out.status.code(), Some(0));
@@ -2005,7 +2009,11 @@ fn cron_add_list_run_persists_private_state() {
     // Ten sam stan widzi builtin w powłoce.
     let out = zlom_home(&home, &["-c", "cron list --json"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("\"name\":\"witaj\""), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("\"name\":\"witaj\""),
+        "{}",
+        stdout(&out)
+    );
 
     let out = zlom_home(&home, &["cron", "run", "witaj"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
@@ -2029,10 +2037,21 @@ fn cron_add_list_run_persists_private_state() {
     }
 
     // disable/enable/remove.
-    assert_eq!(zlom_home(&home, &["cron", "disable", "witaj"]).status.code(), Some(0));
+    assert_eq!(
+        zlom_home(&home, &["cron", "disable", "witaj"])
+            .status
+            .code(),
+        Some(0)
+    );
     assert!(stdout(&zlom_home(&home, &["cron", "list"])).contains("wyłączone"));
-    assert_eq!(zlom_home(&home, &["cron", "enable", "1"]).status.code(), Some(0));
-    assert_eq!(zlom_home(&home, &["cron", "remove", "witaj"]).status.code(), Some(0));
+    assert_eq!(
+        zlom_home(&home, &["cron", "enable", "1"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        zlom_home(&home, &["cron", "remove", "witaj"]).status.code(),
+        Some(0)
+    );
     assert!(stdout(&zlom_home(&home, &["cron", "list"])).contains("brak zadań"));
     let _ = std::fs::remove_dir_all(&home);
 }
@@ -2042,12 +2061,23 @@ fn cron_run_due_only_due_jobs_and_advances() {
     let home = automation_home("run-due");
     let out = zlom_home(
         &home,
-        &["cron", "add", "--every", "1h", "--", "echo due >> $HOME/wynik.txt"],
+        &[
+            "cron",
+            "add",
+            "--every",
+            "1h",
+            "--",
+            "echo due >> $HOME/wynik.txt",
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     // Jeszcze niewymagalne.
     let out = zlom_home(&home, &["cron", "run-due", "--dry-run"]);
-    assert!(stdout(&out).contains("brak wymagalnych"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("brak wymagalnych"),
+        "{}",
+        stdout(&out)
+    );
     let out = zlom_home(&home, &["cron", "run-due"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(!home.join("wynik.txt").exists());
@@ -2083,12 +2113,46 @@ fn cron_run_due_only_due_jobs_and_advances() {
 fn queue_priority_retry_and_statuses() {
     let home = automation_home("queue");
     for args in [
-        vec!["queue", "add", "--name", "niska", "--priority", "-5", "--", "echo niska >> $HOME/kolejnosc.txt"],
-        vec!["queue", "add", "--name", "wysoka", "--priority", "5", "--", "echo wysoka >> $HOME/kolejnosc.txt"],
-        vec!["queue", "add", "--name", "pada", "--retries", "1", "--retry-delay", "0", "--", "false"],
+        vec![
+            "queue",
+            "add",
+            "--name",
+            "niska",
+            "--priority",
+            "-5",
+            "--",
+            "echo niska >> $HOME/kolejnosc.txt",
+        ],
+        vec![
+            "queue",
+            "add",
+            "--name",
+            "wysoka",
+            "--priority",
+            "5",
+            "--",
+            "echo wysoka >> $HOME/kolejnosc.txt",
+        ],
+        vec![
+            "queue",
+            "add",
+            "--name",
+            "pada",
+            "--retries",
+            "1",
+            "--retry-delay",
+            "0",
+            "--",
+            "false",
+        ],
     ] {
         let out = zlom_home(&home, &args);
-        assert_eq!(out.status.code(), Some(0), "{args:?} stderr: {}", stderr(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
     }
     let out = zlom_home(&home, &["queue", "run"]);
     // Zadanie "pada" ostatecznie failed po 2 próbach -> status 1.
@@ -2103,8 +2167,14 @@ fn queue_priority_retry_and_statuses() {
     assert!(list.contains("[failed]"), "{list}");
     assert!(list.contains("próby=2/2"), "{list}");
     // retry wraca do pending, cancel anuluje, clear sprząta zakończone.
-    assert_eq!(zlom_home(&home, &["queue", "retry", "pada"]).status.code(), Some(0));
-    assert_eq!(zlom_home(&home, &["queue", "cancel", "pada"]).status.code(), Some(0));
+    assert_eq!(
+        zlom_home(&home, &["queue", "retry", "pada"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        zlom_home(&home, &["queue", "cancel", "pada"]).status.code(),
+        Some(0)
+    );
     let out = zlom_home(&home, &["queue", "clear"]);
     assert!(stdout(&out).contains("usunięto 3"), "{}", stdout(&out));
     assert!(stdout(&zlom_home(&home, &["queue", "list"])).contains("kolejka pusta"));
@@ -2116,13 +2186,25 @@ fn queue_timeout_and_sandbox_limits() {
     let home = automation_home("timeout");
     let out = zlom_home(
         &home,
-        &["queue", "add", "--timeout", "1", "--name", "wolne", "--", "sleep 5"],
+        &[
+            "queue",
+            "add",
+            "--timeout",
+            "1",
+            "--name",
+            "wolne",
+            "--",
+            "sleep 5",
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let started = std::time::Instant::now();
     let out = zlom_home(&home, &["queue", "run", "--once"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(started.elapsed() < std::time::Duration::from_secs(4), "timeout nie zadziałał");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "timeout nie zadziałał"
+    );
     let list = stdout(&zlom_home(&home, &["queue", "list"]));
     assert!(list.contains("[failed]"), "{list}");
     assert!(list.contains("status_wyjścia=124"), "{list}");
@@ -2155,7 +2237,9 @@ fn notify_opt_in_run_wrapper_and_job_errors() {
     let home = automation_home("notify");
     // Ustaw kanały bez pulpitu, potem wyłącz: opt-in domyślnie off.
     assert_eq!(
-        zlom_home(&home, &["notify", "on", "--no-desktop"]).status.code(),
+        zlom_home(&home, &["notify", "on", "--no-desktop"])
+            .status
+            .code(),
         Some(0)
     );
     assert_eq!(zlom_home(&home, &["notify", "off"]).status.code(), Some(0));
@@ -2174,11 +2258,15 @@ fn notify_opt_in_run_wrapper_and_job_errors() {
     assert!(log.contains("notify run"), "{log}");
     // Po notify on błąd zadania kolejki też trafia do logu.
     assert_eq!(
-        zlom_home(&home, &["notify", "on", "--no-desktop"]).status.code(),
+        zlom_home(&home, &["notify", "on", "--no-desktop"])
+            .status
+            .code(),
         Some(0)
     );
     assert_eq!(
-        zlom_home(&home, &["queue", "add", "--name", "zle", "--", "false"]).status.code(),
+        zlom_home(&home, &["queue", "add", "--name", "zle", "--", "false"])
+            .status
+            .code(),
         Some(0)
     );
     assert_eq!(zlom_home(&home, &["queue", "run"]).status.code(), Some(1));
@@ -2228,7 +2316,14 @@ fn cron_daemon_detach_executes_and_stops() {
     let home = automation_home("daemon");
     let out = zlom_home(
         &home,
-        &["cron", "add", "--every", "1h", "--", "echo daemon >> $HOME/wynik.txt"],
+        &[
+            "cron",
+            "add",
+            "--every",
+            "1h",
+            "--",
+            "echo daemon >> $HOME/wynik.txt",
+        ],
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     // Zadanie wymagalne od razu.
@@ -2244,14 +2339,21 @@ fn cron_daemon_detach_executes_and_stops() {
     }
     let out = zlom_home(&home, &["cron", "daemon", "--detach", "--interval", "1"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
-    assert!(stdout(&out).contains("daemon działa w tle"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("daemon działa w tle"),
+        "{}",
+        stdout(&out)
+    );
     // Czekamy na wykonanie zadania przez daemon.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if home.join("wynik.txt").exists() {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "daemon nie wykonał zadania");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon nie wykonał zadania"
+        );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let out = zlom_home(&home, &["cron", "status"]);
@@ -2259,7 +2361,11 @@ fn cron_daemon_detach_executes_and_stops() {
     let out = zlom_home(&home, &["cron", "daemon", "--stop"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let out = zlom_home(&home, &["cron", "status"]);
-    assert!(stdout(&out).contains("daemon: nie działa"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("daemon: nie działa"),
+        "{}",
+        stdout(&out)
+    );
     assert_eq!(
         std::fs::read_to_string(home.join("wynik.txt")).unwrap(),
         "daemon\n"
@@ -2294,7 +2400,9 @@ fn watch_notify_on_error_logs() {
     let home = automation_home("watch");
     // Kanały bez pulpitu (test nie zależy od notify-send).
     assert_eq!(
-        zlom_home(&home, &["notify", "on", "--no-desktop"]).status.code(),
+        zlom_home(&home, &["notify", "on", "--no-desktop"])
+            .status
+            .code(),
         Some(0)
     );
     let watched = home.join("plik.txt");
@@ -2342,8 +2450,169 @@ fn automation_readonly_does_not_create_state() {
         vec!["queue", "status"],
     ] {
         let out = zlom_home(&home, &args);
-        assert_eq!(out.status.code(), Some(0), "{args:?} stderr: {}", stderr(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
     }
-    assert!(!home.join(".zlom").exists(), "odczyt utworzył katalog stanu");
+    assert!(
+        !home.join(".zlom").exists(),
+        "odczyt utworzył katalog stanu"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// --- Powłoka logowania: Termux woła domyślną powłokę z `-l` ---
+
+fn zlom_args(home: &std::path::Path, args: &[&str], stdin: Option<&str>) -> Output {
+    use std::io::Write;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zlom"));
+    cmd.args(args)
+        .env("HOME", home)
+        .env("SWAPSRV_AUTOSTART", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("nie udało się uruchomić zlom");
+    if let Some(input) = stdin {
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+    }
+    drop(child.stdin.take());
+    child.wait_with_output().expect("zlom wait")
+}
+
+#[test]
+fn login_shell_flag_l() {
+    let home = temp_dir("login");
+    // Tak Termux uruchamia sesję: zlom -l (stdin = terminal/potok).
+    let out = zlom_args(&home, &["-l"], Some("echo witaj\nexit\n"));
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("witaj"), "{}", stdout(&out));
+    let out = zlom_args(&home, &["--login", "-c", "echo dziala"], None);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "dziala\n");
+    let out = zlom_args(&home, &["-l", "-c", "echo dziala"], None);
+    assert_eq!(stdout(&out), "dziala\n");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn login_interactive_combinations() {
+    let home = temp_dir("login-combo");
+    for args in [
+        vec!["-li", "-c", "echo combo"],
+        vec!["-il", "-c", "echo combo"],
+        vec!["-lic", "echo combo"],
+        vec!["--login", "--interactive", "-c", "echo combo"],
+        vec!["-i", "-c", "echo combo"],
+    ] {
+        let out = zlom_args(&home, &args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "combo\n", "{args:?}");
+    }
+    // -c z nazwą $0 i argumentami pozycyjnymi, także po -l.
+    let out = zlom_args(
+        &home,
+        &["-lic", "echo $0 $1 $2", "nazwa", "jeden", "dwa"],
+        None,
+    );
+    assert_eq!(stdout(&out), "nazwa jeden dwa\n");
+    // -i z potokiem: tryb interaktywny bez TTY nie może paść.
+    let out = zlom_args(&home, &["-i"], Some("echo inter\nexit\n"));
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("inter"), "{}", stdout(&out));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn login_shell_argv0_dash() {
+    use std::os::unix::process::CommandExt;
+    let home = temp_dir("login-argv0");
+    let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .arg0("-zlom")
+        .args(["-c", "echo argv0"])
+        .env("HOME", &home)
+        .env("SWAPSRV_AUTOSTART", "0")
+        .output()
+        .expect("nie udało się uruchomić zlom");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "argv0\n");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn login_shell_loads_profile_then_rc() {
+    let home = temp_dir("login-profile");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, body) in [(".zlom_profile", "echo profil\n"), (".zlomrc", "echo rc\n")] {
+            let path = home.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let out = zlom_args(&home, &["-l", "-c", "echo komenda"], None);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "profil\nrc\nkomenda\n");
+    // Zwykłe -c nie wczytuje plików startowych.
+    let out = zlom_args(&home, &["-c", "echo komenda"], None);
+    assert_eq!(stdout(&out), "komenda\n");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn login_shell_script_and_dashdash() {
+    let home = temp_dir("login-script");
+    let script = home.join("skrypt.zlom");
+    std::fs::write(&script, "echo skrypt $1\n").unwrap();
+    let script = script.to_str().unwrap().to_string();
+    for args in [
+        vec!["--", script.as_str(), "arg"],
+        vec!["-l", "--", script.as_str(), "arg"],
+        vec!["-l", script.as_str(), "arg"],
+        vec![script.as_str(), "arg"],
+    ] {
+        let out = zlom_args(&home, &args, None);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?} stderr: {}",
+            stderr(&out)
+        );
+        assert_eq!(stdout(&out), "skrypt arg\n", "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn unknown_option_still_code_2() {
+    let home = temp_dir("login-unknown");
+    for args in [vec!["-x"], vec!["-lx"], vec!["--nie-ma-takiej"]] {
+        let out = zlom_args(&home, &args, None);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(stderr(&out).contains("opcja"), "{args:?} {}", stderr(&out));
+    }
+    // -c bez komendy dalej błąd użycia.
+    let out = zlom_args(&home, &["-lc"], None);
+    assert_eq!(out.status.code(), Some(2));
+    // Podkomendy CLI dalej działają, także po -l.
+    let out = zlom_args(&home, &["-l", "--version"], None);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).starts_with("zlom "), "{}", stdout(&out));
     let _ = std::fs::remove_dir_all(&home);
 }
