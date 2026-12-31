@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- CX80 0.2.0 silnikiem z 8 rdzeniami języków
+  (src/cores/{rust,mould,python,kotlin,node,c,cpp,ruby}.rs:
+  reguły składni, wykrywanie, parse/emit/check, snippet 42),
+  Engine API do osadzania (pipeline, hooki, translate
+  rdzeń->IR->rdzeń), komendy cores/core/engine/engine test,
+  przykład examples/engine.rs, docs/cx80-silnik.md (+EN).
+  Rdzenie to frontendy/backendy nad IR, nie natywne VM.
+  Skrypty język2język i translate bez zmian.
+
+- ZLOM-AI 0.2.0: testy offline modułów ekosystemu i projektów
+  (test modules/run/all/report, cola albo cargo --offline),
+  aplikacje testowe (buggy-rust, mould-ok, cx80-mix,
+  translations-smoke) w kopii roboczej, fixer kodu regułami
+  (dry-run domyślnie, --apply z backupem, pętla test fix)
+  oraz samonauka offline: epizody i wagi reguł, indeks BM25
+  z repo, learn teach/forget/unknown/good/bad/stats/
+  export/import (nie trening modelu, nie omija zgody).
+  Docs: docs/zlom-ai-testy.md (+EN), wrapper testing/fixing/
+  learning.
+
 - CX80 — język x8: kuma wszystko, pisze wszystko. Nowy program
   Programs/cx80: składnia wymieszana między 8 językami (rust,
   mould, python, kotlin, node, c, cpp, ruby) w jednym programie

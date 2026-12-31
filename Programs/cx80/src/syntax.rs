@@ -2237,6 +2237,28 @@ impl Parser {
                 self.err("++/-- wewnątrz wyrażenia poza podzbiorem CX80 (użyj jako instrukcji)")
             );
         }
+        // rzutowanie C/C++: (long long)(x), (int)x — rdzenie c/cpp
+        // emitują je z Translations; we wspólnym IR rzutowanie znika
+        if self.is_sym("(") {
+            let mut i = 1;
+            let mut saw_type = false;
+            loop {
+                match &self.peek_at(i).tok {
+                    Tok::Ident(w) if TYPE_WORDS.contains(&w.as_str()) => {
+                        saw_type = true;
+                        i += 1;
+                    }
+                    Tok::Sym(x) if x == "*" => i += 1,
+                    _ => break,
+                }
+            }
+            if saw_type && matches!(&self.peek_at(i).tok, Tok::Sym(x) if x == ")") {
+                for _ in 0..=i {
+                    self.bump();
+                }
+                return self.parse_unary();
+            }
+        }
         self.parse_postfix()
     }
 
@@ -2528,45 +2550,19 @@ fn split_sections(
                     .all(|c| c.is_ascii_alphabetic() || c == '+' || c == '#' || c == '.');
             if header_like {
                 let lang_word = parts[0].to_ascii_lowercase();
-                let known = matches!(
-                    lang_word.as_str(),
-                    "rust"
-                        | "rs"
-                        | "python"
-                        | "py"
-                        | "kotlin"
-                        | "kt"
-                        | "javascript"
-                        | "js"
-                        | "node"
-                        | "nodejs"
-                        | "c"
-                        | "cpp"
-                        | "c++"
-                        | "cxx"
-                        | "ruby"
-                        | "rb"
-                        | "mould"
-                );
-                if !known {
+                // sekcja @jezyk rozstrzygana przez rejestr 8 rdzeni silnika
+                let Some(core) = crate::cores::core_for_name(&lang_word) else {
                     return Err(format!(
-                        "{src_name}:{lineno}: nieznany język '@{}' (znane: rust, mould, python, kotlin, node, c, cpp, ruby)",
-                        parts[0]
+                        "{src_name}:{lineno}: nieznany język '@{}' (znane: {})",
+                        parts[0],
+                        crate::cores::core_labels().join(", ")
                     ));
-                }
+                };
                 saw_header = true;
                 if let Some(done) = current.take() {
                     sections.push(done);
                 }
-                let label = match lang_word.as_str() {
-                    "javascript" | "js" | "nodejs" => "node".to_string(),
-                    "py" => "python".to_string(),
-                    "rs" => "rust".to_string(),
-                    "kt" => "kotlin".to_string(),
-                    "rb" => "ruby".to_string(),
-                    "c++" | "cxx" => "cpp".to_string(),
-                    other => other.to_string(),
-                };
+                let label = core.label().to_string();
                 current = Some((Some(label), Vec::new(), lineno + 1));
                 continue;
             }

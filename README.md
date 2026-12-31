@@ -33,15 +33,19 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   historia operacji, rejestr usług, dane aplikacji.
 - `Programs/zlom-dev` — ZLOM-DEV, centrum programistyczne: git,
   kompilacja i testy Rust, diagnostyka, integracja RDZA/COLA.
-- `Programs/zlom-ai` — ZLOM-AI, offline lokalny asystent,
-  opcjonalna lokalna ollama tylko loopback.
+- `Programs/zlom-ai` — ZLOM-AI 0.2.0, offline lokalny asystent,
+  opcjonalna lokalna ollama tylko loopback; testy offline modułów
+  i aplikacji testowych, poprawki kodu regułami (dry-run/--apply
+  z backupem) oraz samonauka na doświadczeniach i indeksie BM25
+  (nie trening modelu). Docs: docs/zlom-ai-testy.md (+EN).
 - `Programs/zlom-usb` — ZLOM-USB, zarządzanie urządzeniami USB,
   mount/eject/modeswitch, wykrywanie adb/fastboot/heimdall.
-- `Programs/cx80` — CX80, język x8: kuma wszystko, pisze
-  wszystko. Składnia wymieszana między 8 językami w jednym
-  programie i jednej przestrzeni nazw, strażnik zlom-ai
-  (check/guard), emit do każdego języka, mapa składni.
-  Docs: docs/cx80.md (+EN). Skrypty język2język Translations
+- `Programs/cx80` — CX80 0.2.0, silnik język x8: kuma wszystko,
+  pisze wszystko. 8 rdzeni języków nad wspólnym AST/IR, składnia
+  wymieszana w jednym programie i jednej przestrzeni nazw,
+  strażnik zlom-ai (check/guard), emit do każdego języka, mapa
+  składni, self-test rdzeni. Docs: docs/cx80.md,
+  docs/cx80-silnik.md (+EN). Skrypty język2język Translations
   i translate zostają bez zmian.
 - Automatyzacja ZLOM: `cron` zadania cykliczne, `queue` kolejki
   zadań, `notify` powiadomienia o błędach (opt-in).

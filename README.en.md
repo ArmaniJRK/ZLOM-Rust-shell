@@ -35,12 +35,17 @@ offline anywhere cargo runs (Linux, Termux).
   service registry, app data.
 - `Programs/zlom-dev` — ZLOM-DEV dev center: git, Rust build/tests,
   diagnostics, RDZA/COLA integration.
-- `Programs/zlom-ai` — ZLOM-AI offline local assistant.
+- `Programs/zlom-ai` — ZLOM-AI 0.2.0 offline local assistant;
+  offline module/test-app tests, rule-based code fixing
+  (dry-run/--apply with backup) and self-learning from
+  experience and a BM25 index (not model training).
+  Docs: docs/zlom-ai-testy.en.md.
 - `Programs/zlom-usb` — ZLOM-USB USB device management.
-- `Programs/cx80` — CX80, the x8 language: gets everything,
-  writes everything. Syntax mixed between 8 languages in one
-  program and one namespace, zlom-ai guardian (check/guard),
-  emit to every language, syntax map. Docs: docs/cx80.en.md.
+- `Programs/cx80` — CX80 0.2.0, the x8 engine: gets everything,
+  writes everything. 8 language cores over a shared AST/IR,
+  syntax mixed in one program and one namespace, zlom-ai
+  guardian (check/guard), emit to every language, syntax map,
+  core self-test. Docs: docs/cx80.en.md, docs/cx80-silnik.en.md.
   Translations language2language scripts and translate stay
   unchanged.
 - ZLOM automation: `cron`, `queue`, `notify` error notifications.

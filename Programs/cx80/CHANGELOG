@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.0
+
+- CX80 jest silnikiem z 8 rdzeniami języków: osobne moduły
+  src/cores/{rust,mould,python,kotlin,node,c,cpp,ruby}.rs, każdy
+  z regułami składni (print/przypisania/funkcje/komentarze/
+  literały), wykrywaniem scoringiem, parse do wspólnego AST/IR,
+  emit, check i snippetem dowodowym 42. Parser pomieszanej
+  składni i moduły pakietu idą przez rejestr rdzeni.
+- Silnik src/engine.rs + API biblioteki (Engine::new, cores,
+  parse_mixed/parse_as, emit, translate rdzeń->IR->rdzeń,
+  pipeline parse->check->emit z raportem i hookami, check
+  strażnika zlom-ai, build/run, self_test); CLI przez silnik.
+- Nowe komendy: cores/rdzenie, core <jezyk> info|check|emit,
+  engine/silnik, engine test (parse + emit do 7 rdzeni + reparse
+  + dowód 42, --json). Przykład osadzania examples/engine.rs,
+  docs/cx80-silnik.md (+EN), wrapper capabilities engine/cores.
+- Parser: rzutowanie C/C++ (long long)(x) w podzbiorze.
+- Limity: rdzenie to frontendy/backendy nad IR podzbioru
+  Translations, nie natywne runtime'y/VM; wykonanie przez Rust.
+  Skrypty język2język i translate bez zmian.
+
 ## 0.1.0
 
 - CX80 — język x8: kuma wszystko, pisze wszystko. Nowy program

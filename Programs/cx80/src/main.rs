@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cx80::{
-    build_package, check_loaded, check_package, emit_program, guard_watch, init_project,
-    lang_label, load_package, pack_package, report_json, report_text, run_binary, syntax,
-    unpack_pack, verify_pack, Language, Verdict, TAGLINE, VERSION,
+    guard_watch, init_project, lang_label, pack_package, report_json, report_text, syntax,
+    unpack_pack, verify_pack, Engine, Language, Verdict, TAGLINE, VERSION,
 };
 
 const HELP: &str = "\
 cx80 — CX80, język x8: kuma wszystko, pisze wszystko
+Silnik z 8 rdzeniami języków (cx80 cores / cx80 engine).
 
 Jeden program ze składnią wymieszaną między 8 językami ZLOM
 (rust, mould, python, kotlin, node, c, cpp, ruby), jedna przestrzeń
@@ -53,6 +53,14 @@ UŻYCIE:
   cx80 verify plik.cx80.rdza       sumy SHA-256 i spójność (alias: zweryfikuj)
   cx80 list [sciezka]              moduły pakietu (alias: lista)
   cx80 languages                   8 języków CX80 (alias: jezyki)
+  cx80 cores [--json]              8 rdzeni silnika CX80 (alias: rdzenie)
+  cx80 core <jezyk> info           reguły rdzenia języka
+  cx80 core <jezyk> check <plik>   check fragmentu rdzeniem (bez wykonywania)
+  cx80 core <jezyk> emit <plik>    plik pomieszany czystą składnią rdzenia
+  cx80 engine                      silnik CX80: architektura 8 rdzeni
+                                   (alias: silnik)
+  cx80 engine test [--json]        self-test rdzeni: parse, emit do 7
+                                   pozostałych, reparse, dowód 42
   cx80 mould check|info|emit|run plik.mould
                                    rdzeń MOULD obok rdzenia Rust
   cx80 -h | --help                 ta pomoc
@@ -144,6 +152,7 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
+    let engine = Engine::new();
     match cmd {
         "-h" | "--help" | "help" => {
             println!("{HELP}");
@@ -174,7 +183,7 @@ fn main() -> ExitCode {
         "check" | "sprawdz" => {
             let (positional, flags) = split_args(rest);
             let path = path_or_dot(&positional, 0);
-            let report = check_package(&path, has_flag(&flags, "--require-ai"));
+            let report = engine.check_package(&path, has_flag(&flags, "--require-ai"));
             if has_flag(&flags, "--json") {
                 print!("{}", report_json(&report));
             } else {
@@ -200,7 +209,7 @@ fn main() -> ExitCode {
                     Err(e) => fail(&e),
                 }
             } else {
-                let report = check_package(&path, has_flag(&flags, "--require-ai"));
+                let report = engine.check_package(&path, has_flag(&flags, "--require-ai"));
                 if has_flag(&flags, "--json") {
                     print!("{}", report_json(&report));
                 } else {
@@ -212,7 +221,7 @@ fn main() -> ExitCode {
         "syntax" | "skladnia" => {
             let (positional, _flags) = split_args(rest);
             let path = path_or_dot(&positional, 0);
-            match load_package(&path) {
+            match engine.load_package(&path) {
                 Ok(pkg) => match pkg.program() {
                     Ok(program) => {
                         println!("mapa składni {} (linia: składnia — rodzaj):", pkg.name);
@@ -241,9 +250,11 @@ fn main() -> ExitCode {
             let (positional, flags) = split_args(rest);
             let path = path_or_dot(&positional, 0);
             let out = flag_value(&flags, "-o").map(PathBuf::from);
-            match load_package(&path).and_then(|pkg| {
+            match engine.load_package(&path).and_then(|pkg| {
                 let name = pkg.name.clone();
-                build_package(&pkg, out.as_deref()).map(|b| (name, b))
+                engine
+                    .build_package(&pkg, out.as_deref())
+                    .map(|b| (name, b))
             }) {
                 Ok((name, built)) => {
                     println!("CX80 build: {name} (jeden program, składnia x8)");
@@ -264,11 +275,11 @@ fn main() -> ExitCode {
                 };
             let (positional, flags) = split_args(&before);
             let path = path_or_dot(&positional, 0);
-            let pkg = match load_package(&path) {
+            let pkg = match engine.load_package(&path) {
                 Ok(pkg) => pkg,
                 Err(e) => return fail(&e),
             };
-            let report = check_loaded(&pkg, has_flag(&flags, "--require-ai"));
+            let report = engine.check_loaded(&pkg, has_flag(&flags, "--require-ai"));
             if report.verdict == Verdict::Block && !has_flag(&flags, "--force") {
                 eprint!("{}", report_text(&report));
                 eprintln!("cx80: strażnik zlom-ai zablokował start (BLOCK). Świadome ominięcie: cx80 run --force");
@@ -277,8 +288,8 @@ fn main() -> ExitCode {
             if report.verdict == Verdict::Block {
                 eprintln!("cx80: UWAGA --force omija BLOCK strażnika zlom-ai");
             }
-            match build_package(&pkg, None) {
-                Ok(built) => match run_binary(&built.binary, &program_args) {
+            match engine.build_package(&pkg, None) {
+                Ok(built) => match engine.run_binary(&built.binary, &program_args) {
                     Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
                     Err(e) => fail(&e),
                 },
@@ -296,7 +307,10 @@ fn main() -> ExitCode {
                 ));
             };
             let path = path_or_dot(&positional, 1);
-            match load_package(&path).and_then(|pkg| emit_program(&pkg, target)) {
+            match engine
+                .load_package(&path)
+                .and_then(|pkg| engine.emit_package(&pkg, target))
+            {
                 Ok(text) => {
                     print!("{text}");
                     if !text.ends_with('\n') {
@@ -319,8 +333,8 @@ fn main() -> ExitCode {
                 return usage_err("translate-all wymaga -o katalog");
             };
             let path = path_or_dot(&positional, 1);
-            let result = load_package(&path).and_then(|pkg| {
-                let text = emit_program(&pkg, target)?;
+            let result = engine.load_package(&path).and_then(|pkg| {
+                let text = engine.emit_package(&pkg, target)?;
                 std::fs::create_dir_all(&out_dir).map_err(|e| format!("{out_dir}: {e}"))?;
                 let file = Path::new(&out_dir).join(format!("{}.{}", pkg.name, target.extension()));
                 std::fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -341,7 +355,7 @@ fn main() -> ExitCode {
         "pack" | "spakuj" => {
             let (positional, flags) = split_args(rest);
             let path = path_or_dot(&positional, 0);
-            let result = load_package(&path).and_then(|pkg| {
+            let result = engine.load_package(&path).and_then(|pkg| {
                 let out = flag_value(&flags, "-o")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(format!("{}.cx80.rdza", pkg.name)));
@@ -400,7 +414,7 @@ fn main() -> ExitCode {
         "list" | "lista" => {
             let (positional, _flags) = split_args(rest);
             let path = path_or_dot(&positional, 0);
-            match load_package(&path) {
+            match engine.load_package(&path) {
                 Ok(pkg) => {
                     println!(
                         "pakiet {} {} ({} modułów, jeden program)",
@@ -453,6 +467,183 @@ fn main() -> ExitCode {
             }
             println!("Skrypty język2język Translations i translate zostają bez zmian.");
             ExitCode::SUCCESS
+        }
+
+        "cores" | "rdzenie" => {
+            let (_positional, flags) = split_args(rest);
+            if has_flag(&flags, "--json") {
+                println!("{{");
+                println!("  \"engine\": \"cx80\", \"version\": \"{VERSION}\",");
+                println!("  \"cores\": [");
+                for (i, core) in engine.cores().iter().enumerate() {
+                    let r = core.rules();
+                    println!(
+                        "    {{\"core\": \"{}\", \"language\": \"{}\", \"extensions\": [{}], \"version\": \"{}\", \"parse\": true, \"emit\": true, \"check\": true}}{}",
+                        r.label,
+                        r.language.name(),
+                        r.extensions
+                            .iter()
+                            .map(|e| format!("\"{e}\""))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        r.version,
+                        if i + 1 < engine.cores().len() { "," } else { "" }
+                    );
+                }
+                println!("  ]");
+                println!("}}");
+            } else {
+                println!(
+                    "CX80 silnik: {} rdzeni języków (parse/emit/check każdy)",
+                    engine.cores().len()
+                );
+                for core in engine.cores() {
+                    let r = core.rules();
+                    println!(
+                        "  {:8} .{:<6} rdzeń {} | parse emit check | print: {} | bloki: {}",
+                        r.label, r.extensions[0], r.version, r.print_forms[0], r.block_style
+                    );
+                }
+                println!("Szczegóły: cx80 core <jezyk> info; self-test: cx80 engine test");
+            }
+            ExitCode::SUCCESS
+        }
+        "core" | "rdzen" => {
+            let (positional, _flags) = split_args(rest);
+            let Some(lang_word) = positional.first() else {
+                return usage_err(
+                    "core wymaga języka: cx80 core <jezyk> info|check <plik>|emit <plik>",
+                );
+            };
+            let Some(core) = engine.core_named(lang_word) else {
+                return usage_err(&format!(
+                    "nieznany rdzeń '{lang_word}' (rust, mould, python, kotlin, node, c, cpp, ruby)"
+                ));
+            };
+            let action = positional.get(1).map(|s| s.as_str()).unwrap_or("info");
+            match action {
+                "info" => {
+                    let r = core.rules();
+                    println!(
+                        "rdzeń {} silnika CX80 (wersja rdzenia {})",
+                        r.label, r.version
+                    );
+                    println!(
+                        "  język: {} (aliasy: {})",
+                        r.language.name(),
+                        if r.aliases.is_empty() {
+                            "-".to_string()
+                        } else {
+                            r.aliases.join(", ")
+                        }
+                    );
+                    println!(
+                        "  rozszerzenia: {}",
+                        r.extensions
+                            .iter()
+                            .map(|e| format!(".{e}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    println!("  możliwości: parse, emit, check, wykrywanie składni (score)");
+                    println!("  print: {}", r.print_forms.join(" | "));
+                    println!("  przypisania: {}", r.assign_forms.join(" | "));
+                    println!("  funkcje: {}", r.function_forms.join(" | "));
+                    println!("  komentarze: {}", r.comment_forms.join(" | "));
+                    println!("  literały: {}", r.literals.join(" | "));
+                    println!("  bloki: {}", r.block_style);
+                    println!("  snippet dowodowy (wypisuje 42):");
+                    for line in r.snippet.lines() {
+                        println!("    {line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                "check" => {
+                    let Some(file) = positional.get(2) else {
+                        return usage_err(
+                            "core check wymaga pliku: cx80 core <jezyk> check <plik>",
+                        );
+                    };
+                    match std::fs::read_to_string(file) {
+                        Ok(source) => {
+                            let check = engine.check_as(core.language(), &source, file);
+                            println!(
+                                "rdzeń {} check {}: {} (score składni {})",
+                                check.label,
+                                file,
+                                if check.ok { "OK" } else { "FAIL" },
+                                check.score
+                            );
+                            if let Some(error) = &check.error {
+                                eprintln!("cx80: {error}");
+                            }
+                            if check.ok {
+                                ExitCode::SUCCESS
+                            } else {
+                                ExitCode::from(2)
+                            }
+                        }
+                        Err(e) => fail(&format!("{file}: {e}")),
+                    }
+                }
+                "emit" => {
+                    let Some(file) = positional.get(2) else {
+                        return usage_err("core emit wymaga pliku: cx80 core <jezyk> emit <plik>");
+                    };
+                    match std::fs::read_to_string(file)
+                        .map_err(|e| format!("{file}: {e}"))
+                        .and_then(|source| engine.parse_mixed(&source, file))
+                        .and_then(|program| engine.emit(core.language(), &program))
+                    {
+                        Ok(text) => {
+                            print!("{text}");
+                            if !text.ends_with('\n') {
+                                println!();
+                            }
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => fail(&e),
+                    }
+                }
+                other => usage_err(&format!(
+                    "nieznana akcja rdzenia '{other}' (info|check|emit)"
+                )),
+            }
+        }
+        "engine" | "silnik" => {
+            let (positional, flags) = split_args(rest);
+            match positional.first().map(|s| s.as_str()) {
+                None | Some("info") => {
+                    println!("CX80 silnik {VERSION} — {TAGLINE}");
+                    println!("Architektura: 8 rdzeni języków -> wspólne AST/IR CX80 -> emit/build");
+                    for core in engine.cores() {
+                        let r = core.rules();
+                        println!(
+                            "  rdzeń {:8} .{:<6} parse/emit/check, snippet dowodowy 42",
+                            r.label, r.extensions[0]
+                        );
+                    }
+                    println!("Pipeline: parse (pomieszany albo rdzeń) -> check (strażnik zlom-ai) -> emit/build (Rust + rustc)");
+                    println!("Osadzanie: biblioteka cx80, Engine::new() (examples/engine.rs, docs/cx80-silnik.md)");
+                    println!("Self-test: cx80 engine test");
+                    println!("Skrypty język2język Translations i translate zostają bez zmian.");
+                    ExitCode::SUCCESS
+                }
+                Some("test") => {
+                    let report = engine.self_test();
+                    if has_flag(&flags, "--json") {
+                        print!("{}", report.to_json());
+                    } else {
+                        print!("{}", report.to_text());
+                    }
+                    if report.ok() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Some(other) => usage_err(&format!("nieznana akcja silnika '{other}' (info|test)")),
+            }
         }
         "mould" => match cx80::mould_core::mould_command(rest) {
             Ok(text) => {

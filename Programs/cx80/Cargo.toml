@@ -1,9 +1,9 @@
 [package]
 name = "cx80"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
-description = "CX80, the x8 language: syntax mixed between all 8 ZLOM languages in one program and one namespace, guarded by zlom-ai; Rust core + MOULD core"
+description = "CX80 engine, the x8 language: 8 language cores over a shared AST/IR, syntax mixed between all 8 ZLOM languages in one program and one namespace, guarded by zlom-ai"
 license = "MIT"
 
 [lib]

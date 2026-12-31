@@ -5,10 +5,10 @@
 # pilnuje pakietów (cx80 guard --watch).
 wrapper {
     name = "cx80"
-    version = "0.1.0"
-    description = "CX80 język x8: składnia 8 języków w jednym programie, strażnik zlom-ai"
+    version = "0.2.0"
+    description = "CX80 silnik język x8: 8 rdzeni języków, składnia w jednym programie, strażnik zlom-ai"
     command = ["cx80", "guard", "--watch"]
-    capabilities = ["cx80", "guard", "syntax", "emit"]
+    capabilities = ["cx80", "guard", "syntax", "emit", "engine", "cores"]
     publish = ["cx80.events"]
     subscribe = ["cx80.check"]
     autonomous = true

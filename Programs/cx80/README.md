@@ -24,6 +24,17 @@ std::cout << y << std::endl;
 println!("{}", dodaj(3, 39))
 ```
 
+Od 0.2.0 CX80 jest **silnikiem z 8 rdzeniami języków** (po jednym
+na język: `src/cores/rust.rs`, `mould.rs`, `python.rs`, `kotlin.rs`,
+`node.rs`, `c.rs`, `cpp.rs`, `ruby.rs`): każdy rdzeń ma reguły
+swojej składni, wykrywanie, parse do wspólnego AST/IR, emit
+i check. `cx80 cores`, `cx80 core <jezyk> info|check|emit`,
+`cx80 engine`, `cx80 engine test` (self-test rdzeni z dowodem 42).
+Osadzanie: biblioteka `cx80`, `Engine::new()` — przykład
+`examples/engine.rs`, architektura w `docs/cx80-silnik.md`.
+Rdzenie to frontendy/backendy nad wspólnym IR podzbioru
+Translations, nie natywne runtime'y/VM języków.
+
 Strażnikiem pakietu jest **zlom-ai** (`cx80 check` / `cx80 guard`).
 Rdzeń Rust plus rdzeń MOULD obok niego (wzorzec swapsrv):
 `cx80 mould check|info|emit|run plik.mould`. Zależności tylko
@@ -44,6 +55,8 @@ Translations — niczego w niej nie usuwa ani nie zastępuje.
     cx80 syntax demo/przyklad.cx80
     cx80 emit rust demo       # cały program czystym Rustem
     cx80 emit python demo/przyklad.cx80
+    cx80 cores                # 8 rdzeni silnika
+    cx80 engine test          # self-test rdzeni, dowód 42
     cx80 pack demo -o demo.cx80.rdza
     cx80 verify demo.cx80.rdza
     cx80 unpack demo.cx80.rdza

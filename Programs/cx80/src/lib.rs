@@ -20,9 +20,17 @@
 //! wbudowane reguły; `--require-ai` albo `guard.ai = "required"`
 //! blokuje pakiet, gdy strażnika nie ma. Check niczego nie wykonuje.
 //!
-//! Rdzeń MOULD obok rdzenia Rust (`mould_core`, wzorzec swapsrv):
-//! komenda `cx80 mould check|info|emit|run plik.mould`.
+//! Od 0.2.0 CX80 jest silnikiem z 8 rdzeniami języków (`cores`:
+//! rust, mould, python, kotlin, node, c, cpp, ruby — reguły
+//! składni, wykrywanie, parse/emit/check, snippet dowodowy 42)
+//! nad wspólnym AST/IR; `engine::Engine` jest API osadzania
+//! (pipeline, hooki, translate rdzeń -> IR -> rdzeń, self-test).
+//! Rdzenie to frontendy/backendy nad IR podzbioru Translations,
+//! nie natywne runtime'y/VM języków. Rdzeń MOULD obok rdzenia Rust
+//! (`mould_core`, wzorzec swapsrv): `cx80 mould check|info|emit|run`.
 
+pub mod cores;
+pub mod engine;
 pub mod mould_core;
 pub mod syntax;
 
@@ -31,10 +39,14 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub use cores::{CoreCheck, CoreRules, LanguageCore};
+pub use engine::{
+    CoreTestResult, Engine, EngineEvent, EngineTestReport, PipelineReport, Stage, StageReport,
+};
 pub use syntax::{Program, SyntaxEntry};
 pub use translations::Language;
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 pub const TAGLINE: &str = "CX80 — język x8: kuma wszystko, pisze wszystko";
 /// Znane capability manifestu CX80. `env` to czytanie zmiennych
 /// środowiskowych (potencjalnych sekretów) — osobna, jawna zgoda
@@ -466,9 +478,15 @@ fn build_program(modules: &[Module]) -> Result<Program, String> {
             .as_ref()
             .map(|f| f.display().to_string())
             .unwrap_or_else(|| format!("{}.cx80", m.name));
-        let hint = m.language.map(lang_label);
-        let program = syntax::parse_program(&m.source, &src_name, hint)
-            .map_err(|e| format!("moduł '{}': {e}", m.name))?;
+        // fragment modułu parsuje rdzeń jego języka (silnik CX80);
+        // plik pomieszany bez języka idzie frontendem x8
+        let program = match m.language {
+            Some(language) => {
+                cores::core_for_language(language).parse_fragment(&m.source, &src_name)
+            }
+            None => syntax::parse_program(&m.source, &src_name, None),
+        }
+        .map_err(|e| format!("moduł '{}': {e}", m.name))?;
         parts.push((Some(m.name.clone()), program));
     }
     let mut merged = syntax::merge_programs(parts)?;
@@ -1433,23 +1451,7 @@ pub fn report_text(report: &Report) -> String {
 /// Skrypty język2język Translations zostają bez zmian; CX80 tylko
 /// korzysta z tej samej biblioteki.
 pub fn emit_program(pkg: &Package, target: Language) -> Result<String, String> {
-    let program = pkg.program()?;
-    let canonical = syntax::to_canonical_python(program);
-    let body = if target == Language::Python {
-        canonical
-    } else {
-        translations::translate(&canonical, Language::Python, target)
-            .map_err(|e| format!("emit {}: {e}", lang_label(target)))?
-    };
-    let comment = match target {
-        Language::Python | Language::Ruby | Language::Mould => "#",
-        _ => "//",
-    };
-    Ok(format!(
-        "{comment} CX80 emit: program '{}' przetłumaczony z pomieszanej składni x8 na {}\n{body}",
-        pkg.name,
-        lang_label(target)
-    ))
+    Engine::new().emit_package(pkg, target)
 }
 
 fn rustc_path() -> String {

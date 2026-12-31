@@ -475,3 +475,70 @@ fn unknown_syntax_and_undefined_var_clear_errors() {
         check.stdout
     );
 }
+
+#[test]
+fn engine_cores_cli_and_self_test() {
+    let dir = tempdir("silnik");
+    let cores = run(&dir, &["cores"]);
+    assert_eq!(cores.code, 0, "{}", cores.stderr);
+    assert!(cores.stdout.contains("8 rdzeni"), "{}", cores.stdout);
+    for lang in [
+        "rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby",
+    ] {
+        assert!(cores.stdout.contains(lang), "{}", cores.stdout);
+    }
+    let alias = run(&dir, &["rdzenie", "--json"]);
+    assert_eq!(alias.code, 0);
+    assert!(
+        alias.stdout.contains("\"core\": \"mould\""),
+        "{}",
+        alias.stdout
+    );
+
+    let info = run(&dir, &["core", "mould", "info"]);
+    assert_eq!(info.code, 0, "{}", info.stderr);
+    assert!(info.stdout.contains("print[x]"), "{}", info.stdout);
+    assert!(info.stdout.contains("snippet dowodowy"), "{}", info.stdout);
+
+    std::fs::write(dir.join("frag.py"), "x = 20\nprint(x + 22)\n").unwrap();
+    let check = run(&dir, &["core", "python", "check", "frag.py"]);
+    assert_eq!(check.code, 0, "{}{}", check.stdout, check.stderr);
+    assert!(check.stdout.contains("OK"), "{}", check.stdout);
+
+    std::fs::write(dir.join("mix.cx80"), "x = 20\nprint[x + 22]\n").unwrap();
+    let emit = run(&dir, &["core", "ruby", "emit", "mix.cx80"]);
+    assert_eq!(emit.code, 0, "{}", emit.stderr);
+    assert!(emit.stdout.contains("puts"), "{}", emit.stdout);
+
+    let engine = run(&dir, &["silnik"]);
+    assert_eq!(engine.code, 0, "{}", engine.stderr);
+    assert!(engine.stdout.contains("8 rdzeni"), "{}", engine.stdout);
+    assert!(engine.stdout.contains("język2język"), "{}", engine.stdout);
+
+    let test = run(&dir, &["engine", "test", "--json"]);
+    assert_eq!(test.code, 0, "{}{}", test.stdout, test.stderr);
+    assert!(test.stdout.contains("\"ok\": true"), "{}", test.stdout);
+    assert_eq!(test.stdout.matches("\"proof_ok\": true").count(), 8);
+}
+
+#[test]
+fn engine_library_embedding_api() {
+    let engine = cx80::Engine::new();
+    assert_eq!(engine.cores().len(), 8);
+    let program = engine
+        .parse_mixed("x = 20\nlet y = x + 22;\nprint[y]\n", "mix.cx80")
+        .unwrap();
+    let python = engine.emit(cx80::Language::Python, &program).unwrap();
+    assert!(python.contains("print(y)"), "{python}");
+    let rust = engine
+        .translate(
+            cx80::Language::Python,
+            cx80::Language::Rust,
+            "x = 20 + 22\nprint(x)\n",
+        )
+        .unwrap();
+    assert!(rust.contains("println!"), "{rust}");
+    let report = engine.pipeline("x = 42\nputs x\n", Some(cx80::Language::Mould));
+    assert!(report.ok(), "{:?}", report.stages);
+    assert!(report.output.unwrap().contains("print[x]"));
+}

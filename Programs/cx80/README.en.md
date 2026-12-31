@@ -24,6 +24,18 @@ std::cout << y << std::endl;
 println!("{}", dodaj(3, 39))
 ```
 
+Since 0.2.0 CX80 is an **engine with 8 language cores** (one per
+language: `src/cores/rust.rs`, `mould.rs`, `python.rs`,
+`kotlin.rs`, `node.rs`, `c.rs`, `cpp.rs`, `ruby.rs`): each core
+carries its syntax rules, detection, parsing into the shared
+AST/IR, emit and check. `cx80 cores`, `cx80 core <language>
+info|check|emit`, `cx80 engine`, `cx80 engine test` (core
+self-test with a 42 proof). Embedding: the `cx80` library,
+`Engine::new()` — example `examples/engine.rs`, architecture in
+`docs/cx80-silnik.en.md`. The cores are frontends/backends over
+the shared Translations IR subset, not native language
+runtimes/VMs.
+
 The package guardian is **zlom-ai** (`cx80 check` / `cx80 guard`).
 Rust core with a MOULD core beside it (the swapsrv pattern):
 `cx80 mould check|info|emit|run file.mould`. Dependencies are
