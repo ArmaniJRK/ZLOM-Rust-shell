@@ -18,8 +18,19 @@ constructor, methods, static methods. Closures `|x: int| expr`.
 Stdlib: print, len, math functions, string/list methods.
 Integration: COLA builds main.mould, RDZA language = "mould",
 ZLOM auto-runs .mould scripts.
-Honest limits: subset language, no inheritance/generics/async/modules;
+Honest limits: subset language, no inheritance/async; generics without bounds or per-method type parameters;
 basic static type checks, rustc verifies the rest.
+
+## Modules and generics
+
+`import geo;` loads `geo.mould`/`geo/mod.mould` next to the entry
+file (only inside its directory tree); members live in the `geo.*`
+namespace, `use geo.Punkt;` / `use geo.{...};` / `use geo.*;` bring
+them in unqualified. Generics like `list[T]`: functions and
+shapes/classes with type parameters, inference or explicit
+`ident[int][42]`, type checking and monomorphization to Rust
+(`ident__int`, `Pudelko__int`). Examples: `examples/generyki.mould`,
+`examples/moduly/`. Details: `docs/spec.en.md`.
 
 ## Formatter and suggestions
 

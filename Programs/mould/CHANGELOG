@@ -1,5 +1,22 @@
 # Changelog MOULD
 
+## Unreleased
+- Moduły plikowe: import geo; / import geo.punkt as p; ładuje
+  geo.mould albo geo/mod.mould względem pliku importującego (tylko
+  drzewo katalogu pliku głównego), przestrzeń nazw geo.*, use
+  geo.Punkt; / use geo.{...}; / use geo.*; bez kwalifikatora, stałe
+  modułowe let, cykle i brakujące członki jako błędy kompilacji.
+  mouldc kompiluje z pliku, API: compile_file_to_rust,
+  compile_to_rust_with_modules, parse_file_with_info.
+- Generyki użytkownika jak list[T]: fn ident[T][x: T] -> T,
+  mould Pudelko[T] { wartosc: T; }, wnioskowanie i jawne argumenty
+  typu ident[int][42], sprawdzanie typów (konflikty wnioskowania,
+  zgodność argumentów/pól/adnotacji/zwrotów, nieznane typy) i
+  monomorfizacja przed IR (ident__int, Pudelko__int, geo__ident__int),
+  limit 512 instancji. Translations: frontend monomorfizuje dla
+  każdego języka docelowego, mould2rust/mould2py z pliku rozwiązują
+  importy, backend MOULD emituje formę zmonomorfizowaną.
+
 ## 0.1.1
 - Nawiasy kwadratowe zamiast okrągłych: fn main[] { }, print[x],
   Punkt[20, 22]; legacy () przyjmowane, formatter zamienia na [].

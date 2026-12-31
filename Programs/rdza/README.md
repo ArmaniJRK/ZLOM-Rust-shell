@@ -48,6 +48,7 @@ język, target, aplikację, zależności i wymagania środowiska.
     rdza refresh
     rdza plan <PAKIET[@WERSJA]>
     rdza repo list|add|remove|enable|disable  # zestaw: main/swapsrv/testing/mirror, docs/repositories.md
+    rdza repo keygen|sign|verify  # podpis indeksu Ed25519, klucz w ~/.rdza/keys
     rdza key list|add|remove
     rdza profile list|show|install <PLIK>
     rdza doctor
@@ -81,7 +82,9 @@ razie błędu nowe instalacje są wycofywane.
 - Indeks z wersjami semver, URL archiwum i SHA-256.
 - Weryfikacja SHA-256 archiwum przed ekstrakcją oraz walidacja ścieżek
 archiwum.
-- Opcjonalne podpisy indeksu Ed25519 i zarządzanie zaufanymi kluczami.
+- Podpisy indeksu Ed25519: `rdza repo keygen|sign|verify` (klucz prywatny
+  w `~/.rdza/keys`, nigdy w repo), weryfikacja przy update dla repo `--signed`
+  i zarządzanie zaufanymi kluczami (docs/repositories.md).
 - Wymuszanie podpisów przez require_signatures = true w bloku rdza w ~/.rdza/config.rdza.
 - Wykrywanie cykli zależności, kontrola reverse dependencies i transakcyjny
 rollback.

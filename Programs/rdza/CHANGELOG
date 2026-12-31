@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Podpisywanie indeksu repo Ed25519: `rdza repo keygen` (para do
+  `~/.rdza/keys`, prywatny 0600, odmowa zapisu w drzewie git),
+  `rdza repo sign|verify` (pole `signature`, wiązanie z nazwą repo
+  i terminem ważności, payload v2 współdzielony z weryfikacją przy
+  update dla repo `--signed`; docs/repositories.md).
+
 - COLA native: ścieżki zależności `path:` rozwiązywane względem katalogu manifestu do ścieżek kanonicznych bezwzględnych przed rustc (fix `cola build` z katalogu projektu, np. Programs/swapsrv -> ../../Translations). Manifesty Cargo.rdza zlom/swapsrv/rdza uzupełnione o brakujące zależności. COLA: env CARGO_PKG_*/CARGO_MANIFEST_DIR dla rustc, przemianowane zależności rejestrowe (package=), preferencje wersji z Cargo.lock, token no-default. Limit: jedna wersja crate'a w grafie (rdza sama: base64 0.22 kontra 0.23 z reqwest).
 
 - COLA rejestr crates.io: resolver semver z backtrackingiem i unifikacją features, pobieranie .crate z weryfikacją SHA-256, proc-macro z rejestru, build scripty zgodne z cargo (env i dyrektywy), bench, testy integracyjne, fmt --check, clippy z zależnościami. Manifest .rdza, bez Cargo.toml.

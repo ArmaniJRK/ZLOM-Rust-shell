@@ -886,19 +886,17 @@ fn cmd_man(shell: &Shell, args: &[String], out: &mut dyn Write, err: &mut dyn Wr
             0
         }
         Some(name) => {
-            // Strona z dysku ma pierwszeństwo: $ZLOM_MAN_DIR, ./man,
+            // Strona z dysku ma pierwszeństwo; katalogi wspólne
+            // z dopełnianiem ze stron man (suggest::man_dirs):
+            // $ZLOM_MAN_DIR, ./man, względem binarki,
             // ~/.local/share/man/man1, $PREFIX/share/man/man1.
-            let mut dirs: Vec<PathBuf> = Vec::new();
-            if let Some(d) = shell.get_var("ZLOM_MAN_DIR") {
-                dirs.push(PathBuf::from(d));
-            }
-            dirs.push(PathBuf::from("man"));
-            if let Some(home) = shell.get_var("HOME") {
-                dirs.push(Path::new(home).join(".local/share/man/man1"));
-            }
-            if let Some(prefix) = shell.get_var("PREFIX") {
-                dirs.push(Path::new(prefix).join("share/man/man1"));
-            }
+            let exe = std::env::current_exe().ok();
+            let dirs = crate::suggest::man_dirs(
+                shell.get_var("ZLOM_MAN_DIR"),
+                shell.get_var("HOME"),
+                shell.get_var("PREFIX"),
+                exe.as_deref(),
+            );
             for dir in &dirs {
                 let file = dir.join(format!("{name}.1"));
                 if let Ok(text) = std::fs::read_to_string(&file) {

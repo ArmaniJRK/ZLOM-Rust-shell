@@ -7,10 +7,17 @@
 //!   `~/.cola/registry/index`, nadpisywalny `COLA_REGISTRY_INDEX`
 //!   (też `file://` dla fixture/offline mirror), pobieranie
 //!   `COLA_REGISTRY_DL` (szablon `{crate}`/`{version}`).
-//! - Resolver semver z backtrackingiem: jedna wersja na crate
-//!   spełniająca wszystkie wymagania, unifikacja features,
-//!   zależności opcjonalne aktywowane przez features (`dep:x`,
-//!   goła nazwa, `crate/feature`), default features, yanked pomijane.
+//! - Resolver semver z backtrackingiem: jedna wersja na klasę
+//!   zgodności semver (jak cargo: `base64 0.22` i `0.23` mogą
+//!   współistnieć w jednym grafie, `0.22.0` z `0.22.1` już nie —
+//!   wymagania w tej samej klasie unifikują się do jednej wersji),
+//!   unifikacja features per wersja, zależności opcjonalne
+//!   aktywowane przez features (`dep:x`, goła nazwa,
+//!   `crate/feature`), default features, yanked pomijane.
+//! - Dev-dependencies korzenia projektu (`dev-dependencies` w
+//!   manifeście .rdza) trafiają tu z flagą `dev` tylko dla
+//!   test/bench (patrz `native`); dev-dependencies pobranych
+//!   crate'ów są pomijane, jak w cargo.
 //! - Pobieranie `.crate`, weryfikacja SHA-256 z indeksu, bezpieczne
 //!   rozpakowanie (bez `../`/symlinków) do cache źródeł.
 //! - Budowa grafu przez rustc: build.rs zgodne z cargo (patrz
@@ -18,10 +25,9 @@
 //!   `--crate-type proc-macro` przekazywane przez `--extern`,
 //!   rlib dla zwykłych crate'ów, `--cfg feature=...`.
 //!
-//! Limity uczciwie: jedna wersja na crate (cargo dopuszcza kilka
-//! niekompatybilnych semver naraz), zależności target-specyficzne
+//! Limity uczciwie: zależności target-specyficzne
 //! filtrujemy po bieżącym targetcie uproszczonym dopasowaniem,
-//! dev-dependencies pomijamy, build-dependencies budujemy jak
+//! build-dependencies budujemy jak
 //! zwykłe i dajemy build.rs przez `--extern` przy jego kompilacji
 //! tylko gdy są rlib (proc-macro build-dep też), linkowanie
 //! natywne z build.rs honorowane w argach rustc projektu.
@@ -39,10 +45,30 @@ use crate::native::{run_build_script, SemVer, VersionReq};
 
 #[derive(Debug, Clone, Default)]
 pub struct RegistryDep {
+    /// Prawdziwa nazwa crate'a w rejestrze.
     pub name: String,
+    /// Lokalna nazwa w projekcie (`--extern <local>=...`); pozwala
+    /// mieć dwie wersje tego samego crate'a pod dwiema nazwami,
+    /// np. `base64 = "^0.22"` i `base64_new = "crates:base64@^0.23"`.
+    /// Pusta = jak `name`.
+    pub local: String,
     pub req: String,
     pub features: Vec<String>,
     pub default_features: bool,
+    /// Dev-dependency korzenia: budowana tylko dla test/bench,
+    /// extern trafia do osobnej mapy (nadpisuje zwykłą o tej samej
+    /// lokalnej nazwie przy kompilacji testów/benchy).
+    pub dev: bool,
+}
+
+impl RegistryDep {
+    pub fn local_name(&self) -> &str {
+        if self.local.is_empty() {
+            &self.name
+        } else {
+            &self.local
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +286,7 @@ fn cfg_matches(expr: &str, triple: &str) -> bool {
     }
     let parts: Vec<&str> = triple.split('-').collect();
     let arch = parts.first().copied().unwrap_or("");
+    let vendor = parts.get(1).copied().unwrap_or("");
     let os = parts.get(2).copied().unwrap_or("");
     let env = parts.get(3).copied().unwrap_or("");
     let (key, val) = match expr.split_once('=') {
@@ -269,7 +296,28 @@ fn cfg_matches(expr: &str, triple: &str) -> bool {
     match key {
         "target_os" => os == val || (val == "macos" && os == "darwin"),
         "target_arch" => arch == val,
-        "target_env" => env == val,
+        "target_vendor" => vendor == val,
+        "target_env" | "target_abi" => env == val,
+        "target_pointer_width" => {
+            val == if arch.contains("64") || arch == "aarch64" {
+                "64"
+            } else {
+                "32"
+            }
+        }
+        "target_endian" => {
+            val == if matches!(arch, "s390x" | "powerpc" | "powerpc64" | "sparc64") {
+                "big"
+            } else {
+                "little"
+            }
+        }
+        // Bazowe target_feature jak w rustc dla typowych architektur
+        // (np. ml-kem: cpufeatures tylko przy sse2 na x86_64).
+        "target_feature" => matches!(
+            (arch, val),
+            ("x86_64" | "i686", "sse" | "sse2") | ("aarch64", "neon" | "fp" | "asimd")
+        ),
         "target_family" => {
             (val == "unix" && os != "windows") || (val == "windows" && os == "windows")
         }
@@ -311,22 +359,41 @@ pub fn host_triple() -> String {
     })
 }
 
+/// Identyfikator węzła grafu: (nazwa crate'a, wersja). Ten sam
+/// crate może wystąpić kilka razy w niezgodnych klasach semver.
+pub type NodeId = (String, String);
+
 #[derive(Debug, Clone)]
 pub struct Resolved {
     pub entry: IndexEntry,
     pub features: BTreeSet<String>,
-    /// Nazwy zależności (klucze w mapie resolved) aktywne po features.
-    pub dep_names: Vec<String>,
-    /// (lokalna nazwa extern, nazwa crate'a) — przemianowane
-    /// zależności: `common = { package = "crypto-common" }`.
-    pub dep_externs: Vec<(String, String)>,
+    /// Węzły zależności aktywne po features.
+    pub dep_ids: Vec<NodeId>,
+    /// (lokalna nazwa extern, węzeł) — przemianowane zależności
+    /// i zależności na konkretną z kilku wersji crate'a.
+    pub dep_externs: Vec<(String, NodeId)>,
 }
 
-struct Req {
-    name: String,
-    req: String,
-    features: Vec<String>,
-    default_features: bool,
+/// Wynik resolvera: węzły grafu + przypisanie korzeni (w kolejności
+/// wejścia `roots`, więc dev/zwykłe i przemianowane korzenie
+/// wskazują właściwą wersję).
+#[derive(Debug, Clone)]
+pub struct Resolution {
+    pub nodes: BTreeMap<NodeId, Resolved>,
+    pub roots: Vec<NodeId>,
+}
+
+/// Klasa zgodności semver jak w cargo: `^1.x` zgodne w obrębie
+/// major, `^0.22.x` w obrębie minor, `^0.0.x` tylko dokładny patch.
+/// Dwie wersje mogą współistnieć tylko z różnych klas.
+pub fn compat_key(v: &SemVer) -> (u64, u64, u64) {
+    if v.major > 0 {
+        (v.major, 0, 0)
+    } else if v.minor > 0 {
+        (0, v.minor, 0)
+    } else {
+        (0, 0, v.patch)
+    }
 }
 
 /// Rozwinięcie features: zwraca (aktywne features, aktywowane opcjonalne
@@ -342,241 +409,342 @@ fn expand_features(
     let mut active: BTreeSet<String> = BTreeSet::new();
     let mut activated: BTreeSet<String> = BTreeSet::new();
     let mut dep_features: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Słabe zależności `dep?/feat`: feature zależności tylko gdy
+    // zależność aktywuje coś innego; sama jej nie aktywuje.
+    let mut weak_dep_features: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut queue: Vec<String> = wanted.iter().cloned().collect();
     while let Some(f) = queue.pop() {
         if !active.insert(f.clone()) {
             continue;
         }
-        if let Some(values) = entry.features.get(&f) {
-            for v in values {
-                let v = v.trim_end_matches('?');
-                if let Some(dep) = v.strip_prefix("dep:") {
-                    activated.insert(dep.to_string());
-                } else if let Some((dep, feat)) = v.split_once('/') {
-                    activated.insert(dep.to_string());
-                    dep_features
-                        .entry(dep.to_string())
-                        .or_default()
-                        .push(feat.to_string());
-                } else if entry.features.contains_key(v) {
-                    queue.push(v.to_string());
-                } else {
-                    // Goła nazwa opcjonalnej zależności (styl cargo <1.60).
-                    activated.insert(v.to_string());
-                }
+        let Some(values) = entry.features.get(&f) else {
+            // Implicit feature opcjonalnej zależności: indeks nie
+            // wymienia jej w `features` (np. hybrid-array/ctutils),
+            // a włączenie feature o nazwie zależności aktywuje ją.
+            if entry.deps.iter().any(|d| d.optional && d.name == f) {
+                activated.insert(f);
             }
+            continue;
+        };
+        for v in values {
+            if let Some(dep) = v.strip_prefix("dep:") {
+                activated.insert(dep.to_string());
+            } else if let Some((dep, feat)) = v.split_once("?/") {
+                weak_dep_features
+                    .entry(dep.to_string())
+                    .or_default()
+                    .push(feat.to_string());
+            } else if let Some((dep, feat)) = v.split_once('/') {
+                activated.insert(dep.to_string());
+                dep_features
+                    .entry(dep.to_string())
+                    .or_default()
+                    .push(feat.to_string());
+            } else if entry.features.contains_key(v) {
+                queue.push(v.to_string());
+            } else {
+                // Goła nazwa opcjonalnej zależności (styl cargo <1.60).
+                activated.insert(v.to_string());
+            }
+        }
+    }
+    for (dep, feats) in weak_dep_features {
+        if activated.contains(&dep) {
+            dep_features.entry(dep).or_default().extend(feats);
         }
     }
     (active, activated, dep_features)
 }
 
-/// Resolver z backtrackingiem. `index` dostarcza wpisy (testowalny).
-pub fn resolve<F>(
-    roots: &[RegistryDep],
-    triple: &str,
-    index: F,
-) -> Result<BTreeMap<String, Resolved>, String>
-where
-    F: FnMut(&str) -> Result<Vec<IndexEntry>, String>,
-{
-    resolve_pref(roots, triple, index, &BTreeMap::new())
+type SlotKey = (String, (u64, u64, u64));
+
+#[derive(Debug, Clone)]
+struct Slot {
+    entry: IndexEntry,
+    wanted: BTreeSet<String>,
 }
 
-/// Resolver z preferowanymi wersjami (z istniejącego Cargo.lock):
-/// kandydat z locka próbowany pierwszy, co ucina wykładniczy
-/// backtracking na dużych grafach (reqwest/age), gdzie najwyższe
-/// wersje kolidują ze sobą nawzajem.
-pub fn resolve_pref<F>(
-    roots: &[RegistryDep],
-    triple: &str,
-    mut index: F,
-    preferred: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, Resolved>, String>
-where
-    F: FnMut(&str) -> Result<Vec<IndexEntry>, String>,
-{
-    let mut cache: BTreeMap<String, Vec<IndexEntry>> = BTreeMap::new();
-    let mut get = |name: &str,
-                   cache: &mut BTreeMap<String, Vec<IndexEntry>>|
-     -> Result<Vec<IndexEntry>, String> {
-        if let Some(v) = cache.get(name) {
-            return Ok(v.clone());
-        }
-        let v = index(name)?;
-        cache.insert(name.to_string(), v.clone());
-        Ok(v)
-    };
-    let initial: Vec<Req> = roots
+/// Skąd pochodzi wymaganie: korzeń projektu albo zależność węzła
+/// (indeks w `entry.deps`, stabilny przy rozszerzaniu features).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    Root(usize),
+    Dep(SlotKey, usize),
+}
+
+#[derive(Debug, Clone)]
+struct Req {
+    origin: Origin,
+    name: String,
+    req: String,
+    features: Vec<String>,
+    default_features: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct State {
+    /// Jedna wybrana wersja na (crate, klasa zgodności).
+    slots: BTreeMap<SlotKey, Slot>,
+    assigned: BTreeMap<Origin, SlotKey>,
+}
+
+/// Wszystkie bieżące wymagania: korzenie + aktywne zależności
+/// wybranych węzłów (bez dev-deps pobranych crate'ów, jak cargo).
+fn collect_reqs(roots: &[RegistryDep], state: &State, triple: &str) -> Vec<Req> {
+    let mut reqs: Vec<Req> = roots
         .iter()
-        .map(|d| Req {
+        .enumerate()
+        .map(|(i, d)| Req {
+            origin: Origin::Root(i),
             name: d.name.clone(),
             req: d.req.clone(),
             features: d.features.clone(),
             default_features: d.default_features,
         })
         .collect();
+    for (key, slot) in &state.slots {
+        let (_, activated, dep_features) = expand_features(&slot.entry, &slot.wanted);
+        for (i, d) in slot.entry.deps.iter().enumerate() {
+            if d.kind.as_deref() == Some("dev") || !target_matches(&d.target, triple) {
+                continue;
+            }
+            if d.optional && !activated.contains(&d.name) {
+                continue;
+            }
+            let mut feats = d.features.clone();
+            if let Some(extra) = dep_features.get(&d.name) {
+                feats.extend(extra.iter().cloned());
+            }
+            reqs.push(Req {
+                origin: Origin::Dep(key.clone(), i),
+                name: d.crate_name().to_string(),
+                req: d.req.clone(),
+                features: feats,
+                default_features: d.default_features,
+            });
+        }
+    }
+    reqs
+}
+
+/// Resolver z backtrackingiem. `index` dostarcza wpisy (testowalny).
+pub fn resolve<F>(roots: &[RegistryDep], triple: &str, index: F) -> Result<Resolution, String>
+where
+    F: FnMut(&str) -> Result<Vec<IndexEntry>, String>,
+{
+    resolve_pref(roots, triple, index, &BTreeMap::new())
+}
+
+/// Resolver z preferowanymi wersjami (z istniejącego Cargo.lock,
+/// kilka wersji na crate): kandydat z locka próbowany jako jedyny
+/// w swojej klasie, co ucina wykładniczy backtracking na dużych
+/// grafach (reqwest/age), gdzie najwyższe wersje kolidują.
+pub fn resolve_pref<F>(
+    roots: &[RegistryDep],
+    triple: &str,
+    mut index: F,
+    preferred: &BTreeMap<String, Vec<String>>,
+) -> Result<Resolution, String>
+where
+    F: FnMut(&str) -> Result<Vec<IndexEntry>, String>,
+{
+    let mut cache: BTreeMap<String, Vec<IndexEntry>> = BTreeMap::new();
     fn solve<F>(
-        reqs: Vec<Req>,
-        chosen: BTreeMap<String, (IndexEntry, BTreeSet<String>)>,
+        roots: &[RegistryDep],
+        mut state: State,
         triple: &str,
         cache: &mut BTreeMap<String, Vec<IndexEntry>>,
-        get: &mut F,
+        index: &mut F,
+        preferred: &BTreeMap<String, Vec<String>>,
         depth: usize,
-        preferred: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, Resolved>, String>
+    ) -> Result<Resolution, String>
     where
-        F: FnMut(&str, &mut BTreeMap<String, Vec<IndexEntry>>) -> Result<Vec<IndexEntry>, String>,
+        F: FnMut(&str) -> Result<Vec<IndexEntry>, String>,
     {
         if depth > 8192 {
             return Err("cola registry: za głęboki graf zależności".into());
         }
-        // Zbierz wymagania per nazwa; sprawdź zgodność z wybranymi.
-        let mut by_name: BTreeMap<String, Vec<&Req>> = BTreeMap::new();
-        for r in &reqs {
-            by_name.entry(r.name.clone()).or_default().push(r);
-        }
-        for (name, rs) in &by_name {
-            if let Some((entry, feats)) = chosen.get(name) {
-                let v = SemVer::parse(&entry.vers).unwrap();
-                let mut wanted: BTreeSet<String> = feats.clone();
-                for r in rs {
-                    if !VersionReq::parse(&r.req)?.matches(&v) {
-                        return Err(format!(
-                            "cola registry: konflikt wersji {name}: wybrano {}, wymaganie {:?}",
-                            entry.vers, r.req
-                        ));
-                    }
-                    wanted.extend(r.features.iter().cloned());
-                    if r.default_features {
-                        wanted.insert("default".into());
-                    }
+        // Unifikacja features: wymagania przypisane do węzła dokładają
+        // mu features; nowe features mogą aktywować opcjonalne
+        // zależności, więc przeliczamy wymagania do skutku.
+        let reqs = loop {
+            let reqs = collect_reqs(roots, &state, triple);
+            let mut changed = false;
+            for r in &reqs {
+                let Some(key) = state.assigned.get(&r.origin) else {
+                    continue;
+                };
+                let slot = state
+                    .slots
+                    .get_mut(key)
+                    .ok_or("cola registry: przypisanie do nieistniejącego węzła")?;
+                for f in &r.features {
+                    changed |= slot.wanted.insert(f.clone());
                 }
-                if wanted != *feats {
-                    // Nowe features mogą aktywować zależności: przelicz.
-                    let mut chosen2 = chosen.clone();
-                    chosen2.insert(name.clone(), (entry.clone(), wanted));
-                    return solve(reqs, chosen2, triple, cache, get, depth + 1, preferred);
+                if r.default_features {
+                    changed |= slot.wanted.insert("default".into());
                 }
             }
-        }
-        // Pierwsza niewybrana nazwa: próbuj wersje od najwyższej.
-        let Some((name, rs)) = by_name.iter().find(|(n, _)| !chosen.contains_key(*n)) else {
-            // Wszystko wybrane: zbuduj wynik z aktywnymi zależnościami.
-            let mut out = BTreeMap::new();
-            for (name, (entry, wanted)) in &chosen {
-                let (mut active, activated, _) = expand_features(entry, wanted);
+            if !changed {
+                break reqs;
+            }
+        };
+        let Some(req) = reqs
+            .iter()
+            .find(|r| !state.assigned.contains_key(&r.origin))
+        else {
+            // Wszystko przypisane: zbuduj wynik.
+            let node_of = |key: &SlotKey| -> NodeId {
+                let e = &state.slots[key].entry;
+                (e.name.clone(), e.vers.clone())
+            };
+            let mut nodes = BTreeMap::new();
+            for (key, slot) in &state.slots {
+                let (mut active, activated, _) = expand_features(&slot.entry, &slot.wanted);
                 // Cargo ustawia też cfg feature="<opcjonalna zależność>".
                 active.extend(activated.iter().cloned());
-                let active_deps: Vec<&IndexDep> = entry
-                    .deps
-                    .iter()
-                    .filter(|d| d.kind.as_deref() != Some("dev"))
-                    .filter(|d| target_matches(&d.target, triple))
-                    .filter(|d| !d.optional || activated.contains(&d.name))
-                    .collect();
-                let dep_names = active_deps
-                    .iter()
-                    .map(|d| d.crate_name().to_string())
-                    .collect();
-                let dep_externs = active_deps
-                    .iter()
-                    .map(|d| (d.name.clone(), d.crate_name().to_string()))
-                    .collect();
-                out.insert(
-                    name.clone(),
+                let mut dep_ids: Vec<NodeId> = Vec::new();
+                let mut dep_externs: Vec<(String, NodeId)> = Vec::new();
+                for r in &reqs {
+                    if let Origin::Dep(owner, dep_idx) = &r.origin {
+                        if owner == key {
+                            let node = node_of(&state.assigned[&r.origin]);
+                            if !dep_ids.contains(&node) {
+                                dep_ids.push(node.clone());
+                            }
+                            let local = slot.entry.deps[*dep_idx].name.clone();
+                            if !dep_externs.contains(&(local.clone(), node.clone())) {
+                                dep_externs.push((local, node));
+                            }
+                        }
+                    }
+                }
+                nodes.insert(
+                    node_of(key),
                     Resolved {
-                        entry: entry.clone(),
+                        entry: slot.entry.clone(),
                         features: active,
-                        dep_names,
+                        dep_ids,
                         dep_externs,
                     },
                 );
             }
-            return Ok(out);
+            let root_nodes = (0..roots.len())
+                .map(|i| node_of(&state.assigned[&Origin::Root(i)]))
+                .collect();
+            return Ok(Resolution {
+                nodes,
+                roots: root_nodes,
+            });
         };
-        let entries = get(name, cache)?;
-        let mut candidates: Vec<&IndexEntry> = entries
+        let req = req.clone();
+        let parsed_req = VersionReq::parse(&req.req)?;
+        // Opcje generowane leniwie w kolejności prób: klonowanie
+        // stanu dla wszystkich kandydatów z góry i pobieranie
+        // indeksu przy udanej unifikacji zabijało duże grafy.
+        let mut last_err: Option<String> = None;
+        // 1) Unifikacja: istniejąca wersja spełniająca wymaganie
+        //    (najwyższa pierwsza), jak cargo.
+        let mut existing: Vec<SlotKey> = state
+            .slots
+            .iter()
+            .filter(|((name, _), slot)| {
+                name == &req.name
+                    && SemVer::parse(&slot.entry.vers).is_some_and(|v| parsed_req.matches(&v))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        existing.sort_by(|a, b| {
+            SemVer::parse(&state.slots[b].entry.vers)
+                .cmp(&SemVer::parse(&state.slots[a].entry.vers))
+        });
+        for key in existing {
+            let mut st = state.clone();
+            st.assigned.insert(req.origin.clone(), key);
+            match solve(roots, st, triple, cache, index, preferred, depth + 1) {
+                Ok(done) => return Ok(done),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        // 2) Nowa wersja w wolnej klasie zgodności (to daje kilka
+        //    wersji tego samego crate'a w jednym grafie).
+        if !cache.contains_key(&req.name) {
+            let entries = index(&req.name)?;
+            cache.insert(req.name.clone(), entries);
+        }
+        let mut candidates: Vec<IndexEntry> = cache[&req.name]
             .iter()
             .filter(|e| !e.yanked)
             .filter(|e| {
                 SemVer::parse(&e.vers).is_some_and(|v| {
-                    rs.iter()
-                        .all(|r| VersionReq::parse(&r.req).is_ok_and(|q| q.matches(&v)))
+                    parsed_req.matches(&v)
+                        && !state
+                            .slots
+                            .contains_key(&(req.name.clone(), compat_key(&v)))
                 })
             })
+            .cloned()
             .collect();
         candidates.sort_by_key(|e| SemVer::parse(&e.vers).unwrap());
         candidates.reverse();
-        if let Some(pref) = preferred.get(name) {
-            // Wersja z locka spełnia wymagania: tylko ona, bez
-            // backtrackingu po pozostałych (duży graf).
-            if candidates.iter().any(|e| &e.vers == pref) {
-                candidates.retain(|e| &e.vers == pref);
+        if let Some(pref) = preferred.get(&req.name) {
+            // Wersja z locka spełnia wymagania: tylko ona (w swojej
+            // klasie), bez backtrackingu po pozostałych.
+            if candidates.iter().any(|e| pref.contains(&e.vers)) {
+                candidates.retain(|e| pref.contains(&e.vers));
             }
         }
-        if candidates.is_empty() {
-            return Err(format!(
-                "cola registry: żadna wersja {name} nie spełnia wymagań {}",
-                rs.iter()
-                    .map(|r| r.req.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        let mut last_err = String::new();
         for cand in candidates {
-            let mut wanted: BTreeSet<String> = BTreeSet::new();
-            for r in rs {
-                wanted.extend(r.features.iter().cloned());
-                if r.default_features {
-                    wanted.insert("default".into());
-                }
+            let v = SemVer::parse(&cand.vers).unwrap();
+            let key: SlotKey = (req.name.clone(), compat_key(&v));
+            let mut wanted: BTreeSet<String> = req.features.iter().cloned().collect();
+            if req.default_features {
+                wanted.insert("default".into());
             }
-            let (_, activated, dep_features) = expand_features(cand, &wanted);
-            let mut reqs2: Vec<Req> = reqs
-                .iter()
-                .map(|r| Req {
-                    name: r.name.clone(),
-                    req: r.req.clone(),
-                    features: r.features.clone(),
-                    default_features: r.default_features,
-                })
-                .collect();
-            for d in &cand.deps {
-                if d.kind.as_deref() == Some("dev") || !target_matches(&d.target, triple) {
-                    continue;
-                }
-                if d.optional && !activated.contains(&d.name) {
-                    continue;
-                }
-                let mut feats = d.features.clone();
-                if let Some(extra) = dep_features.get(&d.name) {
-                    feats.extend(extra.iter().cloned());
-                }
-                reqs2.push(Req {
-                    name: d.crate_name().to_string(),
-                    req: d.req.clone(),
-                    features: feats,
-                    default_features: d.default_features,
-                });
-            }
-            let mut chosen2 = chosen.clone();
-            chosen2.insert(name.clone(), (cand.clone(), wanted));
-            match solve(reqs2, chosen2, triple, cache, get, depth + 1, preferred) {
+            let mut st = state.clone();
+            st.slots.insert(
+                key.clone(),
+                Slot {
+                    entry: cand,
+                    wanted,
+                },
+            );
+            st.assigned.insert(req.origin.clone(), key);
+            match solve(roots, st, triple, cache, index, preferred, depth + 1) {
                 Ok(done) => return Ok(done),
-                Err(e) => last_err = e,
+                Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err)
+        match last_err {
+            Some(e) => Err(e),
+            None => {
+                let chosen: Vec<String> = state
+                    .slots
+                    .iter()
+                    .filter(|((name, _), _)| name == &req.name)
+                    .map(|(_, slot)| slot.entry.vers.clone())
+                    .collect();
+                Err(format!(
+                    "cola registry: żadna wersja {} nie spełnia wymagania {:?}{}",
+                    req.name,
+                    req.req,
+                    if chosen.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (wybrane w grafie: {})", chosen.join(", "))
+                    }
+                ))
+            }
+        }
     }
     solve(
-        initial,
-        BTreeMap::new(),
+        roots,
+        State::default(),
         triple,
         &mut cache,
-        &mut get,
-        0,
+        &mut index,
         preferred,
+        0,
     )
 }
 
@@ -684,6 +852,7 @@ pub struct CrateToml {
     pub lib_name: Option<String>,
     pub proc_macro: bool,
     pub crate_types: Vec<String>,
+    pub links: Option<String>,
 }
 
 pub fn parse_crate_toml(text: &str) -> CrateToml {
@@ -706,6 +875,7 @@ pub fn parse_crate_toml(text: &str) -> CrateToml {
         let sval = val.trim_matches('"').to_string();
         match (section.as_str(), key) {
             ("package", "edition") => out.edition = sval,
+            ("package", "links") => out.links = Some(sval),
             ("package", "build") => {
                 if val != "false" {
                     out.build_script = Some(sval);
@@ -729,69 +899,86 @@ pub fn parse_crate_toml(text: &str) -> CrateToml {
 }
 
 pub struct BuiltCrates {
+    /// Externy zwykłych zależności korzenia: lokalna nazwa -> artefakt.
     pub externs: BTreeMap<String, PathBuf>,
+    /// Externy dev-dependencies korzenia (tylko test/bench).
+    pub dev_externs: BTreeMap<String, PathBuf>,
+    /// Katalogi wszystkich artefaktów grafu (`-L dependency=`):
+    /// rustc szuka przechodnich zależności po metadanych, ale
+    /// przechodnie crate'y NIE są externami korzenia.
+    pub dependency_dirs: Vec<PathBuf>,
     pub lock: Vec<(String, String, String)>,
     pub link_args: Vec<String>,
 }
 
 /// Buduje rozwiązane crate'y w kolejności zależności przez rustc.
 /// `out_root`: katalog artefaktów (target/cola/deps-registry).
+/// Artefakty i `-C metadata` są per (crate, wersja, features), więc
+/// dwie wersje tego samego crate'a linkują się w jeden graf bez
+/// kolizji nazw plików ani metadanych rlib.
 pub fn build_resolved(
-    resolved: &BTreeMap<String, Resolved>,
+    resolution: &Resolution,
+    roots: &[RegistryDep],
     out_root: &Path,
     release: bool,
     offline: bool,
     target: Option<&str>,
 ) -> Result<BuiltCrates, String> {
+    let resolved = &resolution.nodes;
     // Kolejność topologiczna.
-    let mut order: Vec<String> = Vec::new();
-    let mut state: BTreeMap<String, u8> = BTreeMap::new();
+    let mut order: Vec<NodeId> = Vec::new();
+    let mut state: BTreeMap<NodeId, u8> = BTreeMap::new();
     fn visit(
-        name: &str,
-        resolved: &BTreeMap<String, Resolved>,
-        state: &mut BTreeMap<String, u8>,
-        order: &mut Vec<String>,
+        id: &NodeId,
+        resolved: &BTreeMap<NodeId, Resolved>,
+        state: &mut BTreeMap<NodeId, u8>,
+        order: &mut Vec<NodeId>,
     ) -> Result<(), String> {
-        match state.get(name).copied().unwrap_or(0) {
+        match state.get(id).copied().unwrap_or(0) {
             2 => return Ok(()),
-            1 => return Err(format!("cola registry: cykl zależności przy {name}")),
+            1 => {
+                return Err(format!(
+                    "cola registry: cykl zależności przy {} {}",
+                    id.0, id.1
+                ))
+            }
             _ => {}
         }
-        state.insert(name.into(), 1);
-        if let Some(r) = resolved.get(name) {
-            for dep in &r.dep_names {
+        state.insert(id.clone(), 1);
+        if let Some(r) = resolved.get(id) {
+            for dep in &r.dep_ids {
                 if resolved.contains_key(dep) {
                     visit(dep, resolved, state, order)?;
                 }
             }
         }
-        state.insert(name.into(), 2);
-        order.push(name.to_string());
+        state.insert(id.clone(), 2);
+        order.push(id.clone());
         Ok(())
     }
-    for name in resolved.keys() {
-        visit(name, resolved, &mut state, &mut order)?;
+    for id in resolved.keys() {
+        visit(id, resolved, &mut state, &mut order)?;
     }
     fs::create_dir_all(out_root).map_err(|e| e.to_string())?;
     let out_root_owned = out_root
         .canonicalize()
         .unwrap_or_else(|_| out_root.to_path_buf());
     let out_root = &out_root_owned;
-    let mut artifacts: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut artifacts: BTreeMap<NodeId, PathBuf> = BTreeMap::new();
     let mut lock = Vec::new();
     let mut link_args = Vec::new();
-    for name in &order {
-        let r = &resolved[name];
+    for id in &order {
+        let (name, vers) = id;
+        let r = &resolved[id];
         let src = download_crate(&r.entry, offline)?;
         let toml_text = fs::read_to_string(src.join("Cargo.toml"))
-            .map_err(|e| format!("cola registry: {}: brak Cargo.toml: {e}", name))?;
+            .map_err(|e| format!("cola registry: {name}: brak Cargo.toml: {e}"))?;
         let toml = parse_crate_toml(&toml_text);
         let lib_rel = toml.lib_path.clone().unwrap_or_else(|| "src/lib.rs".into());
         let lib_src = src.join(&lib_rel);
         if !lib_src.is_file() {
             return Err(format!(
-                "cola registry: {name} {}: brak lib {} (crate tylko bin?)",
-                r.entry.vers, lib_rel
+                "cola registry: {name} {vers}: brak lib {lib_rel} (crate tylko bin?)"
             ));
         }
         let crate_name = toml
@@ -799,25 +986,26 @@ pub fn build_resolved(
             .clone()
             .unwrap_or_else(|| name.replace('-', "_"));
         let artifact = if toml.proc_macro {
-            out_root.join(format!("lib{crate_name}.so"))
+            out_root.join(format!("lib{crate_name}-{vers}.so"))
         } else {
-            out_root.join(format!("lib{crate_name}.rlib"))
+            out_root.join(format!("lib{crate_name}-{vers}.rlib"))
         };
         // Build script zgodny z cargo (env + dyrektywy).
-        let build_out = out_root.join(format!("{name}-build-out"));
+        let build_out = out_root.join(format!("{name}-{vers}-build-out"));
         fs::create_dir_all(&build_out).map_err(|e| e.to_string())?;
         let script_path = toml.build_script.as_ref().map(|b| src.join(b)).or_else(|| {
             let p = src.join("build.rs");
             p.is_file().then_some(p)
         });
         let mut script_args: Vec<String> = Vec::new();
+        let mut script_env: Vec<(String, String)> = Vec::new();
         if let Some(script) = script_path {
             let dep_externs: BTreeMap<String, PathBuf> = r
                 .dep_externs
                 .iter()
-                .filter_map(|(local, krate)| {
+                .filter_map(|(local, node)| {
                     artifacts
-                        .get(krate)
+                        .get(node)
                         .map(|p| (local.replace('-', "_"), p.clone()))
                 })
                 .collect();
@@ -825,17 +1013,31 @@ pub fn build_resolved(
                 &script,
                 &src,
                 name,
-                &r.entry.vers,
+                vers,
                 &toml.edition,
                 &build_out,
                 release,
                 target,
                 &r.features,
                 &dep_externs,
+                toml.links.as_deref(),
             )?;
             script_args = output.rustc_args;
+            // cargo:rustc-env z build.rs (np. mime_guess:
+            // MIME_TYPES_GENERATED_PATH dla include!(env!(...))).
+            script_env = output.env;
             link_args.extend(output.link_args);
         }
+        // Metadane rozróżniające wersje (i zestawy features) tego
+        // samego crate'a w jednym grafie linkowania.
+        let metadata = sha256_hex(
+            format!(
+                "{name}@{vers}:{}",
+                r.features.iter().cloned().collect::<Vec<_>>().join(",")
+            )
+            .as_bytes(),
+        )[..16]
+            .to_string();
         let mut args: Vec<String> = vec![
             "--edition".into(),
             toml.edition.clone(),
@@ -849,6 +1051,8 @@ pub fn build_resolved(
             },
             "-C".into(),
             format!("opt-level={}", if release { 3 } else { 0 }),
+            "-C".into(),
+            format!("metadata={metadata}"),
             "--cap-lints".into(),
             "allow".into(),
         ];
@@ -864,8 +1068,14 @@ pub fn build_resolved(
                 args.push(format!("feature=\"{f}\""));
             }
         }
-        for (local, krate) in &r.dep_externs {
-            if let Some(p) = artifacts.get(krate) {
+        if toml.proc_macro {
+            // Jak cargo: gołe `--extern proc_macro` (bez ścieżki)
+            // wpuszcza crate proc_macro do extern prelude.
+            args.push("--extern".into());
+            args.push("proc_macro".into());
+        }
+        for (local, node) in &r.dep_externs {
+            if let Some(p) = artifacts.get(node) {
                 args.push("--extern".into());
                 args.push(format!("{}={}", local.replace('-', "_"), p.display()));
                 if let Some(dir) = p.parent() {
@@ -879,8 +1089,7 @@ pub fn build_resolved(
         args.push("-o".into());
         args.push(artifact.to_string_lossy().into_owned());
         eprintln!(
-            "[cola:registry] rustc {name} {} ({})",
-            r.entry.vers,
+            "[cola:registry] rustc {name} {vers} ({})",
             if toml.proc_macro {
                 "proc-macro"
             } else {
@@ -892,58 +1101,75 @@ pub fn build_resolved(
         )
         .args(&args)
         .current_dir(&src)
+        .envs(script_env.iter().cloned())
         .env("OUT_DIR", &build_out)
         .env("CARGO_PKG_NAME", name)
-        .env("CARGO_PKG_VERSION", &r.entry.vers)
+        .env("CARGO_PKG_VERSION", vers)
         .env(
             "CARGO_PKG_VERSION_MAJOR",
-            r.entry.vers.split('.').next().unwrap_or("0"),
+            vers.split('.').next().unwrap_or("0"),
         )
         .env(
             "CARGO_PKG_VERSION_MINOR",
-            r.entry.vers.split('.').nth(1).unwrap_or("0"),
+            vers.split('.').nth(1).unwrap_or("0"),
         )
         .env(
             "CARGO_PKG_VERSION_PATCH",
-            r.entry
-                .vers
-                .split('.')
+            vers.split('.')
                 .nth(2)
                 .unwrap_or("0")
                 .split('-')
                 .next()
                 .unwrap_or("0"),
         )
+        .env(
+            "CARGO_PKG_VERSION_PRE",
+            vers.split_once('-').map(|(_, pre)| pre).unwrap_or(""),
+        )
         .env("CARGO_MANIFEST_DIR", &src)
         .status()
         .map_err(|e| format!("cola registry: rustc {name}: {e}"))?;
         if !status.success() {
             return Err(format!(
-                "cola registry: crate {name} {} nie kompiluje się natywnie",
-                r.entry.vers
+                "cola registry: crate {name} {vers} nie kompiluje się natywnie"
             ));
         }
-        artifacts.insert(name.clone(), artifact);
+        artifacts.insert(id.clone(), artifact);
         lock.push((
             name.clone(),
-            r.entry.vers.clone(),
+            vers.clone(),
             format!("crates.io:{}", r.entry.cksum),
         ));
     }
-    let externs = artifacts
-        .iter()
-        .map(|(n, p)| (n.replace('-', "_"), p.clone()))
-        .collect();
+    let mut externs = BTreeMap::new();
+    let mut dev_externs = BTreeMap::new();
+    for (dep, node) in roots.iter().zip(&resolution.roots) {
+        if let Some(p) = artifacts.get(node) {
+            let map = if dep.dev {
+                &mut dev_externs
+            } else {
+                &mut externs
+            };
+            map.insert(dep.local_name().replace('-', "_"), p.clone());
+        }
+    }
     Ok(BuiltCrates {
         externs,
+        dev_externs,
+        dependency_dirs: if artifacts.is_empty() {
+            Vec::new()
+        } else {
+            vec![out_root.to_path_buf()]
+        },
         lock,
         link_args,
     })
 }
 
-/// Wersje z Cargo.lock (preferencje resolvera, nie źródło prawdy).
-pub fn parse_lock_versions(text: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+/// Wersje z Cargo.lock (preferencje resolvera, nie źródło prawdy);
+/// kilka wersji na crate, jak w locku przy zdublowanych crate'ach.
+pub fn parse_lock_versions(text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut name: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
@@ -953,7 +1179,11 @@ pub fn parse_lock_versions(text: &str) -> BTreeMap<String, String> {
             name = Some(v.trim_matches('"').to_string());
         } else if let Some(v) = line.strip_prefix("version = ") {
             if let Some(n) = &name {
-                out.insert(n.clone(), v.trim_matches('"').to_string());
+                let vers = v.trim_matches('"').to_string();
+                let list = out.entry(n.clone()).or_default();
+                if !list.contains(&vers) {
+                    list.push(vers);
+                }
             }
         }
     }
@@ -961,6 +1191,9 @@ pub fn parse_lock_versions(text: &str) -> BTreeMap<String, String> {
 }
 
 /// Pełny tor: rozwiąż + zbuduj zależności rejestrowe projektu.
+/// Korzenie z flagą `dev` (dev-dependencies) są rozwiązywane w tym
+/// samym grafie co zwykłe (unifikacja jak w cargo), ale ich externy
+/// wracają osobno; wywołujący dokłada je tylko dla test/bench.
 pub fn build_registry_deps(
     deps: &[RegistryDep],
     project_root: &Path,
@@ -971,6 +1204,8 @@ pub fn build_registry_deps(
     if deps.is_empty() {
         return Ok(BuiltCrates {
             externs: BTreeMap::new(),
+            dev_externs: BTreeMap::new(),
+            dependency_dirs: Vec::new(),
             lock: Vec::new(),
             link_args: Vec::new(),
         });
@@ -979,16 +1214,15 @@ pub fn build_registry_deps(
     let preferred = fs::read_to_string(project_root.join("Cargo.lock"))
         .map(|t| parse_lock_versions(&t))
         .unwrap_or_default();
-    let resolved = resolve_pref(deps, &triple, |name| fetch_index(name, offline), &preferred)?;
-    for (name, r) in &resolved {
+    let resolution = resolve_pref(deps, &triple, |name| fetch_index(name, offline), &preferred)?;
+    for ((name, vers), r) in &resolution.nodes {
         eprintln!(
-            "[cola:registry] {name} {} features=[{}]",
-            r.entry.vers,
+            "[cola:registry] {name} {vers} features=[{}]",
             r.features.iter().cloned().collect::<Vec<_>>().join(",")
         );
     }
     let out = project_root.join("target/cola/deps-registry");
-    build_resolved(&resolved, &out, release, offline, target)
+    build_resolved(&resolution, deps, &out, release, offline, target)
 }
 
 #[cfg(test)]
@@ -1031,47 +1265,176 @@ mod tests {
         assert_eq!(v[0].vers, "1.0.0");
     }
 
+    fn root(name: &str, req: &str) -> RegistryDep {
+        RegistryDep {
+            name: name.into(),
+            local: name.into(),
+            req: req.into(),
+            features: vec![],
+            default_features: true,
+            dev: false,
+        }
+    }
+
     #[test]
-    fn resolver_backtracks_and_unifies_features() {
-        // a 2.0 wymaga c ^2, a 1.0 wymaga c ^1; root chce b (c ^1)
-        // i a ^1..=2 przez >=1,<3: resolver musi zejść do a 1.0.
-        let mut a2 = entry("a", "2.0.0", vec![idep("c", "^2")]);
-        let mut a1 = entry("a", "1.0.0", vec![idep("c", "^1")]);
-        let mut b = entry("b", "1.0.0", vec![idep("c", "^1")]);
+    fn resolver_multiple_versions_and_feature_unification() {
+        // base64 0.22 i 0.23 w jednym grafie (jak rdza: rdza/reqwest
+        // na 0.22, age/hyper-util na 0.23), a do tego przemianowany
+        // korzeń dev na 0.23 i feature aktywujący opcjonalną zależność.
+        let mut a = entry("a", "1.0.0", vec![idep("base64", "^0.22")]);
         let mut opt = idep("opt", "^1");
         opt.optional = true;
-        a1.deps.push(opt);
-        a1.features.insert("extra".into(), vec!["dep:opt".into()]);
-        a1.features.insert("default".into(), vec![]);
-        let _ = (&mut a2, &mut b);
+        a.deps.push(opt);
+        a.features.insert("extra".into(), vec!["dep:opt".into()]);
+        a.features.insert("default".into(), vec![]);
+        let b = entry("b", "1.0.0", vec![idep("base64", "^0.23"), idep("a", "^1")]);
+        // b dokłada a feature extra już po wybraniu a przez korzeń:
+        // resolver musi aktywować opt mimo późnej unifikacji.
+        let mut b = b;
+        b.deps[1].features = vec!["extra".into()];
         let index = move |name: &str| -> Result<Vec<IndexEntry>, String> {
             Ok(match name {
-                "a" => vec![a1.clone(), a2.clone()],
+                "a" => vec![a.clone()],
                 "b" => vec![b.clone()],
-                "c" => vec![entry("c", "1.5.0", vec![]), entry("c", "2.0.0", vec![])],
+                "base64" => vec![
+                    entry("base64", "0.22.1", vec![]),
+                    entry("base64", "0.22.0", vec![]),
+                    entry("base64", "0.23.1", vec![]),
+                ],
                 "opt" => vec![entry("opt", "1.0.0", vec![])],
                 _ => vec![],
             })
         };
-        let roots = vec![
-            RegistryDep {
-                name: "a".into(),
-                req: ">=1,<3".into(),
-                features: vec!["extra".into()],
-                default_features: true,
-            },
-            RegistryDep {
-                name: "b".into(),
-                req: "^1".into(),
-                features: vec![],
-                default_features: true,
-            },
-        ];
-        let resolved = resolve(&roots, "x86_64-unknown-linux-gnu", index).unwrap();
-        assert_eq!(resolved["a"].entry.vers, "1.0.0");
-        assert_eq!(resolved["c"].entry.vers, "1.5.0");
-        assert!(resolved.contains_key("opt"), "feature extra aktywuje opt");
-        assert!(resolved["a"].features.contains("extra"));
+        let mut dev_root = root("base64", "^0.23");
+        dev_root.local = "base64_new".into();
+        dev_root.dev = true;
+        let roots = vec![root("a", "^1"), root("b", "^1"), dev_root];
+        let res = resolve(&roots, "x86_64-unknown-linux-gnu", index).unwrap();
+        let b64: Vec<&String> = res
+            .nodes
+            .keys()
+            .filter(|(n, _)| n == "base64")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(b64, ["0.22.1", "0.23.1"], "obie wersje base64 w grafie");
+        assert_eq!(res.roots[2], ("base64".into(), "0.23.1".into()));
+        // a wskazuje 0.22, b wskazuje 0.23 — externy per węzeł.
+        let a_node = &res.nodes[&("a".into(), "1.0.0".into())];
+        assert!(a_node
+            .dep_externs
+            .contains(&("base64".into(), ("base64".into(), "0.22.1".into()))));
+        let b_node = &res.nodes[&("b".into(), "1.0.0".into())];
+        assert!(b_node
+            .dep_externs
+            .contains(&("base64".into(), ("base64".into(), "0.23.1".into()))));
+        // Późna unifikacja features aktywowała opt.
+        assert!(res.nodes.contains_key(&("opt".into(), "1.0.0".into())));
+        assert!(a_node.features.contains("extra"));
+        assert!(a_node
+            .dep_externs
+            .contains(&("opt".into(), ("opt".into(), "1.0.0".into()))));
+    }
+
+    #[test]
+    fn resolver_unifies_same_compat_class_and_backtracks() {
+        // Ta sama klasa zgodności = jedna wersja; konflikt dokładnej
+        // wersji wymusza backtracking z 1.5.0 do 1.0.0.
+        let x = entry("x", "1.0.0", vec![idep("c", "=1.0.0")]);
+        let index = move |name: &str| -> Result<Vec<IndexEntry>, String> {
+            Ok(match name {
+                "x" => vec![x.clone()],
+                "c" => vec![entry("c", "1.0.0", vec![]), entry("c", "1.5.0", vec![])],
+                _ => vec![],
+            })
+        };
+        let roots = vec![root("x", "^1"), root("c", "^1")];
+        let res = resolve(&roots, "x86_64-unknown-linux-gnu", index).unwrap();
+        let cs: Vec<&String> = res
+            .nodes
+            .keys()
+            .filter(|(n, _)| n == "c")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(cs, ["1.0.0"], "jedna wersja c po backtrackingu");
+        assert_eq!(res.roots[1], ("c".into(), "1.0.0".into()));
+    }
+
+    #[test]
+    fn resolver_preferred_lock_versions_multiple() {
+        // Cargo.lock z dwiema wersjami base64 wygrywa z wyższymi
+        // patchami z indeksu, osobno w każdej klasie.
+        let index = |name: &str| -> Result<Vec<IndexEntry>, String> {
+            Ok(match name {
+                "base64" => vec![
+                    entry("base64", "0.22.1", vec![]),
+                    entry("base64", "0.22.9", vec![]),
+                    entry("base64", "0.23.1", vec![]),
+                    entry("base64", "0.23.9", vec![]),
+                ],
+                _ => vec![],
+            })
+        };
+        let preferred = parse_lock_versions(
+            "[[package]]\nname = \"base64\"\nversion = \"0.22.1\"\n\n\
+             [[package]]\nname = \"base64\"\nversion = \"0.23.1\"\n",
+        );
+        assert_eq!(preferred["base64"], ["0.22.1", "0.23.1"]);
+        let roots = vec![root("base64", "^0.22"), root("base64", "^0.23")];
+        let res = resolve_pref(&roots, "x86_64-unknown-linux-gnu", index, &preferred).unwrap();
+        assert_eq!(res.roots[0].1, "0.22.1");
+        assert_eq!(res.roots[1].1, "0.23.1");
+        // Klasy zgodności: 0.22.x razem, 0.23 osobno, 1.x razem.
+        let v = |s: &str| compat_key(&SemVer::parse(s).unwrap());
+        assert_eq!(v("0.22.0"), v("0.22.9"));
+        assert_ne!(v("0.22.1"), v("0.23.1"));
+        assert_eq!(v("1.0.0"), v("1.9.9"));
+        assert_ne!(v("0.0.3"), v("0.0.4"));
+    }
+
+    #[test]
+    fn resolver_implicit_feature_and_weak_dep() {
+        // hybrid-array: feature ctutils nie ma w indeksie, jest
+        // implicit feature opcjonalnej zależności. Słaba zależność
+        // opt?/extra nie aktywuje opt, dokłada mu feature dopiero
+        // gdy opt włączy coś innego.
+        let mut a = entry("a", "1.0.0", vec![]);
+        for name in ["ctutils", "opt", "realdep"] {
+            let mut d = idep(name, "^1");
+            d.optional = true;
+            a.deps.push(d);
+        }
+        a.features.insert(
+            "default".into(),
+            vec!["opt?/extra".into(), "dep:realdep".into()],
+        );
+        let index = move |name: &str| -> Result<Vec<IndexEntry>, String> {
+            Ok(match name {
+                "a" => vec![a.clone()],
+                _ => vec![entry(name, "1.0.0", vec![])],
+            })
+        };
+        let mut r = root("a", "^1");
+        r.features = vec!["ctutils".into()];
+        let res = resolve(&[r], "x86_64-unknown-linux-gnu", index.clone()).unwrap();
+        assert!(
+            res.nodes.contains_key(&("ctutils".into(), "1.0.0".into())),
+            "implicit feature aktywuje ctutils"
+        );
+        assert!(
+            !res.nodes.contains_key(&("opt".into(), "1.0.0".into())),
+            "słaba zależność nie aktywuje opt"
+        );
+        assert!(res.nodes.contains_key(&("realdep".into(), "1.0.0".into())));
+        // Z opt włączonym wprost słaba zależność dokłada mu extra.
+        let mut r = root("a", "^1");
+        r.features = vec!["opt".into()];
+        let res = resolve(&[r], "x86_64-unknown-linux-gnu", index).unwrap();
+        let opt = &res.nodes[&("opt".into(), "1.0.0".into())];
+        assert!(
+            opt.features.contains("extra"),
+            "opt?/extra: {:?}",
+            opt.features
+        );
     }
 
     #[test]
@@ -1087,6 +1450,17 @@ mod tests {
         ));
         assert!(target_matches(
             &Some("cfg(all(unix, target_arch = \"x86_64\"))".into()),
+            "x86_64-unknown-linux-gnu"
+        ));
+        assert!(target_matches(
+            &Some(
+                "cfg(all(any(target_arch = \"x86\", target_arch = \"x86_64\"), target_feature = \"sse2\"))"
+                    .into()
+            ),
+            "x86_64-unknown-linux-gnu"
+        ));
+        assert!(!target_matches(
+            &Some("cfg(target_feature = \"avx2\")".into()),
             "x86_64-unknown-linux-gnu"
         ));
     }

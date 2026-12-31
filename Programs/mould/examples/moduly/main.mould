@@ -1,0 +1,12 @@
+# Moduły plikowe: import daje przestrzeń nazw geo.*, use wnosi
+# pojedynczy członek bez kwalifikatora.
+import geo;
+use geo.suma;
+fn main[] {
+    let punkt = geo.Punkt[20, 22];
+    print[suma[punkt.x, punkt.y]];
+    let pudelko: geo.Pudelko[int] = geo.Pudelko[42];
+    print[pudelko.pokaz[]];
+    print[geo.ident[42]];
+    print[geo.BAZA + 2];
+}

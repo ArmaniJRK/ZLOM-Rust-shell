@@ -99,7 +99,10 @@ Gołe wymaganie semver albo `crates:nazwa@wymaganie[+feature,...]`.
 COLA pobiera indeks sparse crates.io, rozwiązuje wersje
 z backtrackingiem i unifikacją features, pobiera `.crate`,
 weryfikuje SHA-256 z indeksu i buduje graf przez rustc:
-proc-macro jako dylib przez `--extern`, build scripty zgodne
+proc-macro jako dylib przez `--extern` (z jawnym
+`--extern proc_macro` jak w cargo), implicit features
+opcjonalnych zależności i słabe zależności `dep?/feat`,
+build scripty zgodne
 z cargo (env CARGO_*/OUT_DIR/TARGET/HOST/PROFILE/CARGO_FEATURE_*/
 CARGO_CFG_*, dyrektywy cargo:rustc-cfg/link-lib/link-search/env,
 rerun-if-changed, warning). Cache `~/.cola/registry`,
@@ -112,6 +115,55 @@ Narzędzia ekosystemu: test (unit + tests/*.rs), bench
 (benches/*.rs), fmt [--check] na src/tests/benches/examples,
 clippy z zależnościami i flagami po `--`, doc, doctor.
 
-Limity uczciwie: jedna wersja na crate (cargo dopuszcza kilka
-niekompatybilnych), dev-dependencies pomijane, target cfg
-oceniane uproszczonym dopasowaniem triple'a.
+## Kilka wersji tego samego crate'a
+
+Jak w cargo: resolver trzyma jedną wersję na klasę zgodności
+semver (`^1.x` w obrębie major, `^0.22.x` w obrębie minor,
+`^0.0.x` tylko dokładny patch), więc niezgodne klasy
+współistnieją w jednym grafie — np. `base64 0.22` (rdza,
+reqwest) i `base64 0.23` (age, hyper-util) naraz. Wymagania
+w tej samej klasie unifikują się do jednej wersji (features
+też, per wersja), a konflikt w klasie wymusza backtracking.
+Artefakty i metadane rlib są per (crate, wersja, features):
+`target/cola/deps-registry/libbase64-0.22.1.rlib` i
+`libbase64-0.23.1.rlib` linkują się w jeden graf bez kolizji.
+Dwie wersje wprost w projekcie: przemianuj jedną, np.
+`base64 = "^0.22"` i `base64_new = "crates:base64@^0.23"`.
+Wersje z istniejącego `Cargo.lock` (też zdublowane) są
+preferowane przez resolver.
+
+## Dev-dependencies
+
+dependencies {
+    pomoc = "path:../pomoc"
+}
+dev-dependencies {
+    tempfile = "^3"
+    pomoc = "path:../pomoc-dev"
+}
+
+Blok `dev-dependencies` (te same specyfikacje co
+`dependencies`: path/workspace/swapsrv/crates/goły semver)
+budowany jest tylko dla `cola test` i `cola bench` — także
+w workspace, per członek i pakiet główny. `build`, `run`,
+`check`, `doc` i `clippy` dev-dependencies nie rozwiązują
+ani nie budują, więc zepsuta/brakująca dev-zależność nie
+blokuje builda. Zależności rejestrowe zwykłe i dev
+rozwiązywane są w jednym grafie (unifikacja jak w cargo),
+ale externy dev dokładane są tylko do kompilacji testów
+(unit w lib, `tests/*.rs`) i benchy (`benches/*.rs`); lib
+i binarki budowane są bez nich. Dev o tej samej lokalnej
+nazwie co zwykła zależność nadpisuje ją w testach (np. dev
+`base64 ^0.23` ponad zwykłym `^0.22`), a lib dalej linkuje
+zwykłą. Dev-dependencies zależności (path i pobranych
+crate'ów) są ignorowane, jak w cargo — liczą się tylko
+dev-dependencies korzenia budowanego projektu. Lockfile
+po `test`/`bench` zawiera też dev-zależności, po `build`
+tylko zwykłe.
+
+Limity uczciwie: target cfg oceniane uproszczonym
+dopasowaniem triple'a; ta sama wersja crate'a jako zwykła
+i build-dependency dzieli jeden zestaw features (cargo
+buduje osobne jednostki); przykłady (`examples/`) nie mają
+osobnej komendy budowania, więc dev-dependencies ich nie
+obsługują.

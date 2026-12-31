@@ -9,7 +9,7 @@ mouldc \- kompilator języka MOULD do Rusta
 .B mouldc suggest [prefiks] [--file plik.mould]
 .br
 .SH OPIS
-MOULD to język z blokami mould definiującymi kształty danych formowane w structy Rusta, uprawnieniami deklarowanymi w kodzie i manifestem .rdza w źródle. Składnia używa nawiasów kwadratowych: fn main[] { print[42]; }. Kompilacja przez IR Translations do Rusta i rustc.
+MOULD to język z blokami mould definiującymi kształty danych formowane w structy Rusta, uprawnieniami deklarowanymi w kodzie i manifestem .rdza w źródle. Składnia używa nawiasów kwadratowych: fn main[] { print[42]; }. Moduły plikowe: import geo; ładuje geo.mould obok pliku głównego, członkowie w przestrzeni nazw geo.*, use geo.Punkt; wnosi bez kwalifikatora. Generyki jak list[T]: fn ident[T][x: T] -> T, mould Pudelko[T] { wartosc: T; }, monomorfizowane do Rusta. Kompilacja przez IR Translations do Rusta i rustc.
 .SH OPCJE
 .TP
 .B \-h, \-\-help

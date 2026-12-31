@@ -1,5 +1,3 @@
-Polish [README.md](https://github.com/ArmaniJRK/ZLOM-Rust-shell/blob/main/README.md)
-
 # ZLOM — a shell in Rust
 
 ZLOM is a bash/sh-like shell written entirely in Rust.
@@ -113,8 +111,13 @@ Modes:
 
 The exit code is the last command's status.
 REPL history is saved to `~/.zlom_history` (0600, `ZLOM_HISTSIZE`
-cap, default 1000) and loaded at startup; `history`, `!!`, `!n`
-work like in bash.
+cap, default 1000) and shared across mux panes/sessions and
+separate shells: appends and trimming run under an `flock` lock
+(`~/.zlom_history.lock`), consecutive identical commands are
+deduplicated (also across panes), and before each prompt the
+shell picks up entries from other panes without a restart
+(`history -c` is not undone). `history`, `!!`, `!n` work like
+in bash.
 
 Tests:
 
@@ -169,7 +172,14 @@ cargo test
   (git, cargo, rdza, cola, swapsrv), RDZA packages, history words;
   ghost text from history or the single candidate; typo recognition
   via Damerau-Levenshtein distance ("did you mean `git`?").
-  Disable with `ZLOM_NO_SUGGEST=1`.
+  Disable with `ZLOM_NO_SUGGEST=1`. Candidates are also generated
+  from the `man/*.1` pages (commands, subcommands and nested
+  subcommands from the synopsis, flags from the synopsis and the
+  OPTIONS section; directories as for the `man` builtin:
+  `$ZLOM_MAN_DIR`, `./man`, relative to the binary,
+  `~/.local/share/man/man1`, `$PREFIX/share/man/man1`, cache
+  refreshed when a page changes) and merged with the hand-written
+  tables, which remain the fallback when no man pages exist.
 - Multiplexer (Unreleased, `src/mux.rs`): `zlom mux new|attach|
   list|kill`, a session is a project/directory, PTY panes, detach
   and reattach without losing processes, Ctrl-B prefix (`%`
@@ -413,6 +423,7 @@ a token. Details: `Programs/swapsrv/README.en.md`,
 | termux-arm | android termux (arm) | armv7-linux-androideabi | declared |
 | termux-aarch64 | android termux | aarch64-linux-android | tested (Armani's phone, Moto G54) |
 | linux-x86_64 | Linux amd64 | x86_64-unknown-linux-gnu | tested |
+| linux-aarch64 | Linux arm64 | aarch64-unknown-linux-gnu | prepared (ARM64 release script, cross/native) |
 | linux-i386 | i686 | i686-unknown-linux-gnu | declared |
 | windows-x86_64 | win64 | x86_64-pc-windows-gnu | prepared (compile-only, ZLOM) |
 | macos-aarch64 | macos-arm64 | aarch64-apple-darwin | prepared (compile-only, ZLOM) |
@@ -423,6 +434,13 @@ program. `zlom --platform` shows the detected platform,
 `cola build --target android-arm64` maps the name to a triple,
 an RDZA package declares `platforms = [...]` in `rdza.rdza`,
 a SWAPSRV module the `platform` field in `module.rdza`.
+
+ARM64 release assets (`zlom-<version>-termux-aarch64.tar.gz`
+built natively on the phone and
+`zlom-<version>-linux-aarch64.tar.gz` cross from x86_64 or
+natively, with SHA256 checksums and install.sh):
+`scripts/build-arm64-release.sh`, described in
+[docs/arm64-release.en.md](docs/arm64-release.en.md).
 
 
 ## Two cores: Rust and MOULD

@@ -168,6 +168,8 @@ pub struct Editor {
     pub suggest_enabled: bool,
     /// Komendy do inteligentnego ducha (subkomendy/flagi/literówki).
     pub suggest_commands: Vec<String>,
+    /// Dopełnienia ze stron man/*.1 dla ducha (puste = same tabele).
+    pub man_completions: crate::suggest::ManCompletions,
     /// Aktywny tryb Ctrl-R, jeśli trwa.
     pub reverse: Option<ReverseSearch>,
 }
@@ -182,6 +184,7 @@ impl Editor {
             tab_pending: false,
             suggest_enabled: true,
             suggest_commands: Vec::new(),
+            man_completions: crate::suggest::ManCompletions::default(),
             reverse: None,
         }
     }
@@ -193,8 +196,13 @@ impl Editor {
         if !self.suggest_enabled || self.reverse.is_some() || self.pos != self.buf.len() {
             return None;
         }
-        compute_suggestion(&self.line(), history)
-            .or_else(|| crate::suggest::smart_ghost(&self.line(), &self.suggest_commands))
+        compute_suggestion(&self.line(), history).or_else(|| {
+            crate::suggest::smart_ghost_with_man(
+                &self.line(),
+                &self.suggest_commands,
+                &self.man_completions,
+            )
+        })
     }
 
     /// Przyjmuje podpowiedź (cała linia z historii). True, gdy była.
@@ -493,6 +501,9 @@ pub struct CompletionContext {
     pub history: Vec<String>,
     /// Zainstalowane pakiety RDZA (dopełnianie argumentów rdza).
     pub packages: Vec<String>,
+    /// Komendy/subkomendy/flagi wygenerowane ze stron man/*.1
+    /// (cache procesu w suggest.rs; puste = ręczne tabele).
+    pub man: crate::suggest::ManCompletions,
 }
 
 impl CompletionContext {
@@ -528,6 +539,17 @@ impl CompletionContext {
             .and_then(|home| std::fs::read_to_string(format!("{home}/.rdza/status.rdza")).ok())
             .map(|text| crate::suggest::package_names_from_status(&text))
             .unwrap_or_default();
+        // Strony man: te same katalogi co builtin `man`
+        // ($ZLOM_MAN_DIR, ./man, względem binarki, ~/.local/share/man,
+        // $PREFIX/share/man). Cache w suggest.rs, więc koszt przy
+        // każdym prompcie to listing katalogów, nie parsowanie.
+        let exe = std::env::current_exe().ok();
+        let man = crate::suggest::man_completions_cached(&crate::suggest::man_dirs(
+            shell.get_var("ZLOM_MAN_DIR"),
+            shell.get_var("HOME"),
+            shell.get_var("PREFIX"),
+            exe.as_deref(),
+        ));
         CompletionContext {
             commands,
             path_dirs,
@@ -535,6 +557,7 @@ impl CompletionContext {
             home: shell.get_var("HOME").map(|s| s.to_string()),
             history: shell.history.clone(),
             packages,
+            man,
         }
     }
 }
@@ -625,9 +648,20 @@ pub fn complete(line: &str, pos: usize, ctx: &CompletionContext) -> Completion {
                 candidates.push(name.clone());
             }
         }
+        // Komendy ze stron man/*.1 (zlom, rdza, cola, py2rust...)
+        // dopełniają się też, gdy nie ma ich w PATH/builtinach.
+        for name in &ctx.man.commands {
+            if name.starts_with(&word) {
+                candidates.push(name.clone());
+            }
+        }
         if candidates.is_empty() {
             // Literówka komendy: Tab proponuje poprawkę.
-            let names: Vec<&str> = ctx.commands.iter().map(|c| c.as_str()).collect();
+            let mut all: Vec<String> = ctx.commands.clone();
+            all.extend(ctx.man.commands.iter().cloned());
+            all.sort();
+            all.dedup();
+            let names: Vec<&str> = all.iter().map(|c| c.as_str()).collect();
             if let Some(fix) = crate::suggest::did_you_mean(&word, &names) {
                 candidates.push(fix.to_string());
             }
@@ -652,13 +686,14 @@ pub fn complete(line: &str, pos: usize, ctx: &CompletionContext) -> Completion {
         } else {
             None
         };
-        candidates = crate::suggest::argument_candidates(
+        candidates = crate::suggest::argument_candidates_with_man(
             command,
             sub,
             &word,
             segment_words.len() == 1,
             &ctx.packages,
             &ctx.history,
+            &ctx.man,
         );
         if candidates.is_empty() && !word.starts_with('-') {
             candidates = complete_path(&word, ctx.home.as_deref());
@@ -1234,6 +1269,7 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
     let mut editor = Editor::new();
     editor.suggest_enabled = shell.get_var("ZLOM_NO_SUGGEST") != Some("1");
     editor.suggest_commands = ctx.commands.clone();
+    editor.man_completions = ctx.man.clone();
     let color = colors_enabled(shell.get_var("ZLOM_NO_COLOR"), shell.get_var("NO_COLOR"));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -1430,6 +1466,7 @@ mod tests {
             home: Some(dir.to_string_lossy().to_string()),
             history: vec!["cat raport.txt".to_string()],
             packages: vec!["zlom".to_string()],
+            man: crate::suggest::ManCompletions::default(),
         }
     }
 
@@ -1470,6 +1507,37 @@ mod tests {
         // Zmienne.
         let c = complete("echo $HO", 8, &ctx);
         assert_eq!(c.candidates, vec!["$HOME", "$HOSTNAME"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_from_man_pages() {
+        let dir = std::env::temp_dir().join(format!("zlom-comp-man-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = test_ctx(&dir);
+        ctx.man = crate::suggest::parse_man_page(
+            "zlom",
+            ".SH NAZWA\nzlom \\- powłoka\n.SH SKŁADNIA\n\
+             .B zlom mux new|attach nazwa\n.br\n\
+             .B zlom doctor\n.SH OPCJE\n.TP\n.B \\-\\-sandbox\nopis\n",
+        )
+        .unwrap();
+        // Komenda tylko ze strony man (nie builtin, nie PATH).
+        let c = complete("zlo", 3, &ctx);
+        assert_eq!(c.candidates, vec!["zlom"]);
+        // Subkomenda i podkomenda z man.
+        let c = complete("zlom mu", 7, &ctx);
+        assert_eq!(c.candidates, vec!["mux"]);
+        let c = complete("zlom mux att", 12, &ctx);
+        assert_eq!(c.candidates, vec!["attach"]);
+        // Flaga tylko z man.
+        let c = complete("zlom --sand", 11, &ctx);
+        assert_eq!(c.candidates, vec!["--sandbox"]);
+        // Duch edytora też korzysta z man.
+        let mut ed = Editor::new();
+        ed.man_completions = ctx.man.clone();
+        type_text(&mut ed, "zlom mux attac");
+        assert_eq!(ed.suggestion(&[]).as_deref(), Some("h"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

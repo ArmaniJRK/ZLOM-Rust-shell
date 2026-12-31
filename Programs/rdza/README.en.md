@@ -51,6 +51,7 @@ host requirements.
     rdza refresh
     rdza plan <PACKAGE[@VERSION]>
     rdza repo list|add|remove|enable|disable  # set: main/swapsrv/testing/mirror, docs/repositories.en.md
+    rdza repo keygen|sign|verify  # Ed25519 index signing, key in ~/.rdza/keys
     rdza key list|add|remove
     rdza profile list|show|install <FILE>
     rdza doctor
@@ -85,7 +86,9 @@ packages are rolled back if the transaction fails.
 - Multiple named HTTPS registries.
 - Index entries with semver versions, archive URLs and SHA-256 digests.
 - Archive SHA-256 verification before extraction and archive-path validation.
-- Optional Ed25519 index signatures and trusted-key management.
+- Ed25519 index signatures: `rdza repo keygen|sign|verify` (private key
+  in `~/.rdza/keys`, never in a repo), verification on update for `--signed`
+  repositories, and trusted-key management (docs/repositories.en.md).
 - Signature enforcement through require_signatures = true in
 ~/.rdza/config.rdza.
 - Dependency-cycle detection, reverse-dependency protection and transactional

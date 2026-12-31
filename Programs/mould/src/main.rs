@@ -7,8 +7,7 @@ fn usage() -> ExitCode {
 }
 
 fn usage_to(err: bool) {
-    let text = format!(
-        "mouldc — kompilator języka MOULD do Rusta\n\
+    let text = ("mouldc — kompilator języka MOULD do Rusta\n\
         mouldc build plik.mould [-o binarka] [--release]\n\
         mouldc run plik.mould [argumenty...]\n\
         mouldc check plik.mould\n\
@@ -16,8 +15,8 @@ fn usage_to(err: bool) {
         mouldc fmt plik.mould [--check] [-o plik.mould]\n\
         mouldc suggest [prefiks] [--file plik.mould] [--json]\n\
         mouldc -h | --help\n\
-        mouldc --version\n"
-    );
+        mouldc --version\n")
+        .to_string();
     if err {
         eprint!("{text}");
     } else {
@@ -79,14 +78,9 @@ fn main() -> ExitCode {
         return usage();
     };
     let path = Path::new(file);
-    let source = match read(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("mouldc: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let rust = match mould::compile_to_rust(&source) {
+    // Kompilacja z pliku: import/use ładuje moduły względem katalogu
+    // pliku głównego (geo.mould / geo/mod.mould).
+    let rust = match mould::compile_file_to_rust(path) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("mouldc: {file}: {e}");

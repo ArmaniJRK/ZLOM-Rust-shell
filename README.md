@@ -1,5 +1,3 @@
-English [README.en.md](https://github.com/ArmaniJRK/ZLOM-Rust-shell/blob/main/README.en.md)
-
 # ZLOM — powłoka w Rust
 
 ZLOM to powłoka w stylu bash/sh, w całości napisana w Rust.
@@ -132,8 +130,12 @@ Tryby pracy:
 
 Kod wyjścia to status ostatniej wykonanej komendy.
 Historia REPL zapisuje się do `~/.zlom_history` (0600, limit
-`ZLOM_HISTSIZE`, domyślnie 1000) i wczytuje przy starcie;
-`history`, `!!`, `!n` działają jak w bashu.
+`ZLOM_HISTSIZE`, domyślnie 1000) i jest wspólna dla paneli/sesji
+mux i osobnych powłok: dopisywanie i przycinanie pod blokadą
+`flock` (`~/.zlom_history.lock`), kolejne identyczne komendy
+deduplikowane (też między panelami), a przed każdym promptem
+powłoka dokłada wpisy z innych paneli bez restartu (`history -c`
+nie jest cofane). `history`, `!!`, `!n` działają jak w bashu.
 
 Testy:
 
@@ -190,7 +192,13 @@ cargo test
   (git, cargo, rdza, cola, swapsrv), pakiety RDZA, słowa z historii;
   duch podpowiedzi z historii albo jedynego kandydata; literówki
   rozpoznawane odległością Damerau–Levenshteina („czy chodziło
-  o `git`?”). Wyłączenie `ZLOM_NO_SUGGEST=1`.
+  o `git`?”). Wyłączenie `ZLOM_NO_SUGGEST=1`. Kandydaci są też
+  generowani ze stron man `man/*.1` (komendy, subkomendy i
+  podkomendy ze składni, flagi ze składni i sekcji OPCJE; katalogi
+  jak builtin `man`: `$ZLOM_MAN_DIR`, `./man`, względem binarki,
+  `~/.local/share/man/man1`, `$PREFIX/share/man/man1`, cache
+  odświeżany po edycji strony) i łączone z ręcznymi tabelami,
+  które zostają fallbackiem, gdy stron man nie ma.
 - Multiplekser (Unreleased, `src/mux.rs`): `zlom mux new|attach|
   list|kill`, sesja = projekt/katalog, panele na PTY, detach
   i reattach bez utraty procesów, prefix Ctrl-B (`%` pionowy,
@@ -452,6 +460,7 @@ wymaga tokenu. Szczegóły: `Programs/swapsrv/README.md`,
 | termux-arm | android termux (arm) | armv7-linux-androideabi | deklarowana |
 | termux-aarch64 | android termux | aarch64-linux-android | testowana (telefon Armaniego, Moto G54) |
 | linux-x86_64 | Linux amd64 | x86_64-unknown-linux-gnu | testowana |
+| linux-aarch64 | Linux arm64 | aarch64-unknown-linux-gnu | przygotowana (skrypt release ARM64, cross/natywnie) |
 | linux-i386 | i686 | i686-unknown-linux-gnu | deklarowana |
 | windows-x86_64 | win64 | x86_64-pc-windows-gnu | przygotowana (compile-only, ZLOM) |
 | macos-aarch64 | macos-arm64 | aarch64-apple-darwin | przygotowana (compile-only, ZLOM) |
@@ -462,6 +471,13 @@ programie. `zlom --platform` pokazuje wykrytą platformę,
 `cola build --target android-arm64` mapuje nazwę na triple,
 pakiet RDZA deklaruje `platforms = [...]` w `rdza.rdza`,
 moduł SWAPSRV pole `platform` w `module.rdza`.
+
+Assety release ARM64 (`zlom-<wersja>-termux-aarch64.tar.gz`
+budowany natywnie na telefonie i
+`zlom-<wersja>-linux-aarch64.tar.gz` cross z x86_64 albo
+natywnie, z sumami SHA256 i install.sh):
+`scripts/build-arm64-release.sh`, opis w
+[docs/arm64-release.md](docs/arm64-release.md).
 
 
 ## Dwa rdzenie: Rust i MOULD
@@ -474,6 +490,3 @@ ZLOM builtin `mould check|info|emit|run`, RDZA/COLA komenda
 `swapsrv mould ...` (walidacja modułów .mould przed publikacją),
 Translations frontend/backend MOULD i 14 programów język2język
 z MOULD (razem 56).
-
-# ZLOM-Rust-shell
- 04232bfc5136f47dcd694861290a112922cbeb73cc7661d4a4180ea0145dfb87

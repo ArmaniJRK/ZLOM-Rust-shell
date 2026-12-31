@@ -13,7 +13,7 @@ zlom \- powłoka w stylu bash/sh, w całości w Rust
 .B zlom doctor|watch|session|sysmon
 .br
 .SH OPIS
-ZLOM to powłoka z inteligentnymi podpowiedziami, multiplekserem sesji i paneli, Plugin API 2.0, sandboxem full|limits|off, narzędziami doctor/watch/session/sysmon/backup oraz auto\-tłumaczeniem skryptów obcych języków na Rust. Konfiguracja: ~/.zlom/config.rdza. W powłoce: help, man <program>.
+ZLOM to powłoka z inteligentnymi podpowiedziami, multiplekserem sesji i paneli, Plugin API 2.0, sandboxem full|limits|off, narzędziami doctor/watch/session/sysmon/backup oraz auto\-tłumaczeniem skryptów obcych języków na Rust. Konfiguracja: ~/.zlom/config.rdza. W powłoce: help, man <program>. Historia ~/.zlom_history (0600) jest wspólna dla paneli/sesji mux: zapis pod blokadą flock, dedup kolejnych komend, wpisy z innych paneli pojawiają się przed promptem bez restartu. Dopełnianie Tab i podpowiedzi biorą komendy, subkomendy i flagi też ze stron man/*.1 (katalogi jak builtin man), łączone z wbudowanymi tabelami.
 .SH OPCJE
 .TP
 .B \-h, \-\-help
@@ -31,7 +31,7 @@ piaskownica skryptu
 .B \-\-unsafe
 wyłącz strażnika destrukcyjnych komend
 .SH ŚRODOWISKO
-ZLOM_THEME, ZLOM_NO_SUGGEST, ZLOM_NO_AUTOTRANSLATE, ZLOM_SANDBOX_MODE, NO_COLOR
+ZLOM_THEME, ZLOM_NO_SUGGEST, ZLOM_NO_AUTOTRANSLATE, ZLOM_SANDBOX_MODE, ZLOM_HISTSIZE (limit wspólnej historii, domyślnie 1000), ZLOM_MAN_DIR (katalog stron man do dopełniania i builtin man), NO_COLOR
 .SH KODY WYJŚCIA
 0 sukces, 1 błąd, 2 błąd użycia.
 .SH ZOBACZ TAKŻE

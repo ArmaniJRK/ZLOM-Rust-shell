@@ -226,6 +226,9 @@ fn space_between(
                 | "throw"
                 | "raise"
                 | "capabilities"
+                | "import"
+                | "use"
+                | "as"
                 | "and"
                 | "or"
                 | "not"
@@ -263,7 +266,7 @@ fn space_between(
 /// Formatuje źródło MOULD. Błąd, gdy źródło się nie parsuje.
 pub fn format_source(source: &str) -> Result<String, String> {
     // Walidacja parserem: nie formatujemy zepsutych programów.
-    super::parse(source)?;
+    super::parse_unresolved(source)?;
     let (shebang, body) = match source.strip_prefix("#!") {
         Some(rest) => match rest.split_once('\n') {
             Some((line, tail)) => (Some(format!("#!{line}")), tail),
@@ -569,7 +572,15 @@ mod tests {
 
     #[test]
     fn examples_are_formatted() {
-        for name in ["klasy", "ksztalt", "skrypt", "witaj"] {
+        for name in [
+            "klasy",
+            "ksztalt",
+            "skrypt",
+            "witaj",
+            "generyki",
+            "moduly/geo",
+            "moduly/main",
+        ] {
             let path = format!("{}/examples/{name}.mould", env!("CARGO_MANIFEST_DIR"));
             let source = std::fs::read_to_string(&path).unwrap();
             assert_eq!(

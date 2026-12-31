@@ -413,7 +413,9 @@ MODUŁY:
 
 Natywny projekt Cola.rdza (blok package/workspace) buduje COLA
 native przez rustc: zależności path/workspace/swapsrv:nazwa@^1.2
-(semver ze SWAPSRV), workspace members z -p/--workspace/--exclude,
+(semver ze SWAPSRV) i crates.io, kilka wersji tego samego crate'a
+w niezgodnych klasach semver naraz, dev-dependencies budowane
+tylko dla test/bench, workspace members z -p/--workspace/--exclude,
 cola doc z indeksem (--document-private-items, --open, --no-deps).
 Priorytet poza native: flagi cargo idą do cargo; bez flag deskryptor,
 Cargo.toml cargo, Makefile make.";
@@ -458,7 +460,9 @@ MODULES:
 
 A native Cola.rdza project (package/workspace block) builds via
 COLA native on rustc: path/workspace/swapsrv:name@^1.2 deps (semver
-from SWAPSRV), workspace members with -p/--workspace/--exclude,
+from SWAPSRV) and crates.io deps, several versions of one crate in
+incompatible semver classes at once, dev-dependencies built only
+for test/bench, workspace members with -p/--workspace/--exclude,
 cola doc with an index (--document-private-items, --open, --no-deps).
 Outside native: cargo flags go to cargo; without flags descriptor,
 Cargo.toml cargo, Makefile make.";

@@ -797,12 +797,12 @@ fn trap_exit_and_int_listing() {
 }
 
 #[test]
-fn version_is_0_5_1() {
+fn version_is_0_6_0_alpha_1() {
     let out = Command::new(env!("CARGO_BIN_EXE_zlom"))
         .arg("--version")
         .output()
         .unwrap();
-    assert_eq!(stdout(&out), "zlom 0.5.1\n");
+    assert_eq!(stdout(&out), "zlom 0.6.0-alpha.1\n");
 }
 
 fn zlom_in(dir: &std::path::Path, command: &str, envs: &[(&str, &str)]) -> Output {

@@ -311,7 +311,19 @@ pub fn run_pair_args_os(name: &str, from: Language, to: Language, args: &[OsStri
         }
     };
 
-    let result = match translate(&source, from, to) {
+    // MOULD z pliku: import/use rozwiązuje względem katalogu pliku.
+    let translated = match (from, &input) {
+        (Language::Mould, Some(path)) => {
+            let base = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            crate::translate_mould_at(&source, &base, to)
+        }
+        _ => translate(&source, from, to),
+    };
+    let result = match translated {
         Ok(result) => result,
         Err(e) => {
             err_line(&format!("{name}: {from} -> {to}: {e}"));

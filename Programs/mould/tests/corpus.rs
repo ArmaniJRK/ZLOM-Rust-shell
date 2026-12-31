@@ -329,3 +329,283 @@ fn help_flags_exit_zero_on_stdout() {
         );
     }
 }
+
+#[test]
+fn corpus_generics_monomorphized() {
+    let out = run_mould(
+        "generyki",
+        "fn ident[T][x: T] -> T { return x; }\n\
+         fn pierwszy[T][xs: list[T]] -> T { return xs[0]; }\n\
+         fn para[A, B][a: A, b: B] -> A { return a; }\n\
+         mould Pudelko[T] { wartosc: T; fn pokaz[] -> T { return self.wartosc; } }\n\
+         mould Para[A, B] { lewa: A; prawa: B; }\n\
+         fn main[] { print[ident[42]]; print[ident[int][42]]; \
+         print[pierwszy[[40, 2]]]; print[para[42, \"x\"]]; \
+         let p: Pudelko[int] = Pudelko[42]; print[p.pokaz[]]; \
+         let q = Para[40, \"dwa\"]; print[q.lewa + 2]; print[q.prawa]; \
+         let zagniezdzone: Pudelko[list[int]] = Pudelko[[42,]]; \
+         print[zagniezdzone.wartosc[0]]; }",
+    );
+    assert_eq!(out, "42\n42\n40\n42\n42\n42\ndwa\n42\n");
+    // Monomorfizacja widoczna w wyemitowanym Ruście.
+    let rust = mould::compile_to_rust(
+        "fn ident[T][x: T] -> T { return x; } fn main[] { print[ident[1]]; print[ident[true]]; }",
+    )
+    .unwrap();
+    assert!(rust.contains("fn ident__int"), "{rust}");
+    assert!(rust.contains("fn ident__bool"), "{rust}");
+    // Nieużyty szablon nie trafia do kodu.
+    let rust =
+        mould::compile_to_rust("fn ident[T][x: T] -> T { return x; } fn main[] { print[1]; }")
+            .unwrap();
+    assert!(!rust.contains("ident"), "{rust}");
+    // Rekurencja generyczna tej samej instancji i generyk w generyku.
+    let out = run_mould(
+        "generyki_rekurencja",
+        "fn odlicz[T][x: T, n: int] -> T { if n <= 0 { return x; } return odlicz[x, n - 1]; }\n\
+         fn podwoj[T][x: T] -> T { return ident[x]; }\n\
+         fn ident[T][x: T] -> T { return x; }\n\
+         fn main[] { print[odlicz[42, 3]]; print[podwoj[42]]; }",
+    );
+    assert_eq!(out, "42\n42\n");
+}
+
+#[test]
+fn corpus_modules_namespacing() {
+    let dir = std::env::temp_dir().join(format!("mould-modules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("geo")).unwrap();
+    std::fs::write(
+        dir.join("geo.mould"),
+        "mould Punkt { x: int; y: int; }\n\
+         mould Pudelko[T] { wartosc: T; fn pokaz[] -> T { return self.wartosc; } }\n\
+         fn suma[a: int, b: int] -> int { return a + b; }\n\
+         fn ident[T][x: T] -> T { return x; }\n\
+         let BAZA: int = 40;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("geo").join("mod.mould"),
+        "fn podwoj[x: int] -> int { return x * 2; }\n",
+    )
+    .unwrap();
+    // geo.mould i geo/mod.mould to różne moduły; import geo.punkt
+    // szuka geo/punkt.mould albo geo/punkt/mod.mould.
+    std::fs::create_dir_all(dir.join("geo").join("punkt")).unwrap();
+    std::fs::write(
+        dir.join("geo").join("punkt").join("mod.mould"),
+        "fn jeden[] -> int { return 1; }\n",
+    )
+    .unwrap();
+    let main = dir.join("main.mould");
+    std::fs::write(
+        &main,
+        "import geo;\n\
+         import geo.punkt as p;\n\
+         use geo.suma;\n\
+         use geo.{Pudelko, ident as tozsamosc};\n\
+         fn main[] { let punkt = geo.Punkt[20, 22]; \
+         print[suma[punkt.x, punkt.y]]; \
+         let b: Pudelko[int] = Pudelko[42]; print[b.pokaz[]]; \
+         print[tozsamosc[42]]; print[geo.ident[int][42]]; \
+         print[geo.BAZA + 2]; print[p.jeden[] + 41]; }",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mouldc"))
+        .arg("run")
+        .arg(&main)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "42\n42\n42\n42\n42\n42\n"
+    );
+    // use * wnosi członków bez kwalifikatora, też generyki.
+    std::fs::write(
+        &main,
+        "use geo.*;\nfn main[] { print[suma[20, 22]]; print[ident[42]]; print[BAZA + 2]; }",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mouldc"))
+        .arg("run")
+        .arg(&main)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "42\n42\n42\n");
+    // Moduły w pamięci przez API, bez plików.
+    let rust = mould::compile_to_rust_with_modules(
+        "import geo; fn main[] { print[geo.suma[20, 22]]; }",
+        &[(
+            "geo".to_string(),
+            "fn suma[a: int, b: int] -> int { return a + b; }".to_string(),
+        )],
+    )
+    .unwrap();
+    assert!(rust.contains("fn geo__suma"), "{rust}");
+    // Informacje o załadowanych modułach i kształtach po monomorfizacji.
+    let (_, info, shapes) = mould::parse_file_with_info(&main).unwrap();
+    assert_eq!(info.modules, vec!["geo".to_string()]);
+    assert!(shapes.contains_key("geo__Punkt"), "{shapes:?}");
+}
+
+#[test]
+fn invalid_generics_and_modules_clear_errors() {
+    let cases: &[(&str, &str)] = &[
+        // konflikt wnioskowania: T raz int, raz string
+        (
+            "fn para[T][a: T, b: T] -> T { return a; } fn main[] { print[para[1, \"x\"]]; }",
+            "type parameter T is both",
+        ),
+        // jawny argument typu niezgodny z argumentem
+        (
+            "fn ident[T][x: T] -> T { return x; } fn main[] { print[ident[int][\"x\"]]; }",
+            "expected int",
+        ),
+        // zła liczba argumentów typu
+        (
+            "fn ident[T][x: T] -> T { return x; } fn main[] { print[ident[int, bool][1]]; }",
+            "type arguments",
+        ),
+        // nie można wywnioskować T
+        (
+            "fn make[T][] -> T { return make[]; } fn main[] { print[make[]]; }",
+            "cannot infer type parameter T",
+        ),
+        // nieznany typ w sygnaturze generyka i zwykłej funkcji
+        ("fn f[T][x: Nie ma] -> T { return x; }", "expected ']'"),
+        (
+            "fn f[T][x: Brak] -> T { return x; } fn main[] { print[1]; }",
+            "unknown type 'Brak'",
+        ),
+        (
+            "fn f[x: Brak] -> int { return 1; } fn main[] { print[1]; }",
+            "unknown type 'Brak'",
+        ),
+        // generyczny kształt bez argumentów typu w adnotacji
+        (
+            "mould P[T] { x: T; } fn main[] { let p: P = P[1]; }",
+            "needs type arguments",
+        ),
+        // konstrukcja generycznego kształtu ze złym typem pola
+        (
+            "mould P[T] { x: T; } fn main[] { let p: P[int] = P[\"x\"]; }",
+            "type error",
+        ),
+        (
+            "mould P[T] { x: T; } fn main[] { let p = P[int][\"x\"]; }",
+            "expected int",
+        ),
+        // duplikat parametru typu / parametr przykrywa builtin
+        (
+            "fn f[T, T][x: T] -> T { return x; }",
+            "duplicate type parameter",
+        ),
+        (
+            "fn f[int][x: int] -> int { return x; }",
+            "shadows a builtin",
+        ),
+        // metoda generyczna: jasny limit
+        (
+            "class P { x: int; fn m[T][v: T] -> T { return v; } }",
+            "generic methods are not supported",
+        ),
+        // generyk jako wartość bez wywołania
+        (
+            "fn ident[T][x: T] -> T { return x; } fn main[] { let f = ident; }",
+            "generic function 'ident'",
+        ),
+        // import w samym stringu: brak katalogu
+        ("import geo; fn main[] { print[1]; }", "requires file-based"),
+        // import wewnątrz funkcji
+        ("fn main[] { import geo; }", "only allowed at the top level"),
+        // nieznany członek modułu / alias
+        (
+            "import geo; fn main[] { print[geo.brak[1]]; }",
+            "requires file-based",
+        ),
+    ];
+    for (source, expected) in cases {
+        match mould::compile_to_rust(source) {
+            Ok(rust) => panic!("{source:?} miało dać błąd, dało: {rust}"),
+            Err(error) => assert!(
+                error.contains(expected),
+                "{source:?}: błąd {error:?} nie zawiera {expected:?}"
+            ),
+        }
+    }
+    // Błędy modułów w pamięci: brak członka, cykl, kolizja use,
+    // instrukcja najwyższego poziomu w module, przypisanie do stałej.
+    type ModuleCase = (
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        &'static str,
+    );
+    let module_cases: &[ModuleCase] = &[
+        (
+            "import geo; fn main[] { print[geo.brak[1]]; }",
+            &[("geo", "fn suma[a: int] -> int { return a; }")],
+            "has no member 'brak'",
+        ),
+        (
+            "use geo.brak; fn main[] { print[1]; }",
+            &[("geo", "fn suma[a: int] -> int { return a; }")],
+            "has no member 'brak'",
+        ),
+        (
+            "import a; fn main[] { print[1]; }",
+            &[
+                ("a", "import b; fn fa[] -> int { return 1; }"),
+                ("b", "import a; fn fb[] -> int { return 2; }"),
+            ],
+            "module cycle",
+        ),
+        (
+            "use geo.suma; fn suma[a: int] -> int { return a; } fn main[] { print[1]; }",
+            &[("geo", "fn suma[a: int] -> int { return a; }")],
+            "collides with a local definition",
+        ),
+        (
+            "import geo; fn main[] { print[1]; }",
+            &[("geo", "print[1];")],
+            "top-level statements are not allowed",
+        ),
+        (
+            "import geo; fn main[] { geo.BAZA = 1; }",
+            &[("geo", "let BAZA: int = 40;")],
+            "module constants are immutable",
+        ),
+        (
+            "import geo; fn main[] { print[geo.suma[\"x\"]]; }",
+            &[("geo", "fn suma[a: int] -> int { return a; }")],
+            "expected int",
+        ),
+        (
+            "import brak; fn main[] { print[1]; }",
+            &[],
+            "not found in in-memory modules",
+        ),
+    ];
+    for (source, modules, expected) in module_cases {
+        let modules: Vec<(String, String)> = modules
+            .iter()
+            .map(|(n, s)| (n.to_string(), s.to_string()))
+            .collect();
+        match mould::compile_to_rust_with_modules(source, &modules) {
+            Ok(rust) => panic!("{source:?} miało dać błąd, dało: {rust}"),
+            Err(error) => assert!(
+                error.contains(expected),
+                "{source:?}: błąd {error:?} nie zawiera {expected:?}"
+            ),
+        }
+    }
+}

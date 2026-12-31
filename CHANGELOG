@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- Wspólna historia mux + dopełnianie ze stron man: `~/.zlom_history`
+  współdzielona przez panele/sesje mux i osobne powłoki — zapis i
+  przycinanie pod blokadą `flock` (`~/.zlom_history.lock`, chroni
+  też rename przy limicie), dedup kolejnych identycznych komend
+  między panelami, synchronizacja przed promptem dokłada cudze
+  wpisy bez restartu i nie cofa `history -c`
+  (`history_file::SharedHistory`). Dopełnianie Tab i duch
+  podpowiedzi generują kandydatów ze stron `man/*.1` (komendy,
+  subkomendy/podkomendy ze składni, flagi ze składni i OPCJI;
+  katalogi jak builtin `man`, cache odświeżany po edycji strony)
+  łączonych z ręcznymi tabelami `suggest.rs` jako fallbackiem.
+
+- Assety release ARM64: scripts/build-arm64-release.sh buduje
+  zlom-<wersja>-termux-aarch64.tar.gz natywnie na telefonie
+  (Termux) i zlom-<wersja>-linux-aarch64.tar.gz cross z x86_64
+  albo natywnie na aarch64 (rdzeń zlom/rdza/cola/swapsrv/
+  mouldc/translate, man, install.sh pilnujący zgodności
+  assetu, BUILD-INFO, sumy .sha256 + SHA256SUMS.txt; opcja
+  --with-translations-pairs dokłada 56 programów
+  język2język). CI: macierz testy-platformy z linux-aarch64
+  oraz joby build-arm64-linux (cross, artifacts) i
+  build-arm64-termux (własny runner z Termuxa, ręcznie);
+  workflow nadal when: never. Docs PL+EN:
+  docs/arm64-release.md. Prawdziwy cross-build i build na
+  telefonie jeszcze niewykonane (brak cross toolchaina na
+  maszynie budującej; zweryfikowane bash -n/--help/--dry-run
+  i pakowanie na atrapie cargo).
 - ZLOM: dokładniejsze parsowanie i zgodność z bash. `trap` dla
   wszystkich łapalnych sygnałów + EXIT/ERR (nazwy, SIG-prefiks,
   numery; `trap ''` ignoruje, `trap -` zdejmuje, `trap -p/-l`),

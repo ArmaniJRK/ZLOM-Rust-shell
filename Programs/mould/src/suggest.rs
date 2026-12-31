@@ -42,6 +42,9 @@ pub const KEYWORDS: &[(&str, &str)] = &[
     ("manifest", "manifest .rdza w źródle"),
     ("capabilities", "deklaracja uprawnień w kodzie"),
     ("static", "metoda statyczna"),
+    ("import", "import geo; moduł plikowy geo.mould"),
+    ("use", "use geo.Punkt; członek modułu bez kwalifikatora"),
+    ("as", "alias: import geo as g; use geo.suma as dodaj;"),
     ("true", "prawda"),
     ("false", "fałsz"),
     ("and", "koniunkcja"),
@@ -193,7 +196,9 @@ fn all_names() -> Vec<&'static str> {
 /// zmienne. Parsowanie tolerancyjne: działa też na niedokończonym kodzie.
 fn source_symbols(source: &str) -> Vec<Suggestion> {
     let mut out = Vec::new();
-    if let Ok((program, info, shapes)) = super::parse_with_info(source) {
+    if let Ok((program, info, shapes, imports, generic_fns, generic_classes)) =
+        super::parse_unresolved(source)
+    {
         for shape in &info.shapes {
             let fields = shapes
                 .get(shape)
@@ -235,6 +240,32 @@ fn source_symbols(source: &str) -> Vec<Suggestion> {
                 _ => {}
             }
         }
+        for name in &generic_fns {
+            out.push(suggestion(
+                name,
+                "function",
+                &format!("fn {name}[T][...] funkcja generyczna"),
+            ));
+        }
+        for name in &generic_classes {
+            if !info.shapes.contains(name) {
+                out.push(suggestion(
+                    name,
+                    "class",
+                    &format!("mould/class {name}[T] generyczny"),
+                ));
+            }
+        }
+        for import in &imports {
+            out.push(suggestion(
+                &import.alias,
+                "module",
+                &format!("moduł {}", import.path.join(".")),
+            ));
+            for (_, alias) in &import.uses {
+                out.push(suggestion(alias, "module", "członek modułu z use"));
+            }
+        }
     }
     // Zmienne i funkcje także z niedokończonego źródła (regex-lite).
     for word in source.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
@@ -268,7 +299,7 @@ fn source_symbols(source: &str) -> Vec<Suggestion> {
 /// konstrukcja kształtu, manifest bez permissions.
 fn rule_hints(source: &str) -> Vec<Suggestion> {
     let mut hints = Vec::new();
-    let Ok((_, info, shapes)) = super::parse_with_info(source) else {
+    let Ok((_, info, shapes, _, _, _)) = super::parse_unresolved(source) else {
         return hints;
     };
     for (call, capability) in super::CAPABILITY_CALLS {
@@ -315,7 +346,7 @@ pub fn suggest(prefix: &str, source: Option<&str>) -> Vec<Suggestion> {
                 out.push(suggestion(name, "method", detail));
             }
         }
-        if let Ok((_, _, shapes)) = super::parse_with_info(source) {
+        if let Ok((_, _, shapes, _, _, _)) = super::parse_unresolved(source) {
             for fields in shapes.values() {
                 for (name, ty) in fields {
                     if name.starts_with(member) {

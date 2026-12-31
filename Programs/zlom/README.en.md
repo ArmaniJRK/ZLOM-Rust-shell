@@ -46,6 +46,21 @@ swapsrv, builtins), RDZA packages and history words; the ghost
 suggestion uses history, else the single table candidate. A
 command typo gets a correction hint ("did you mean `git`?").
 Disable with `ZLOM_NO_SUGGEST=1` or `suggest = false`.
+Candidates are also generated from the `man/*.1` pages
+(commands, subcommands/nested subcommands from the synopsis,
+flags from the synopsis and OPTIONS; directories as for the
+`man` builtin: `$ZLOM_MAN_DIR`, `./man`, relative to the binary,
+`~/.local/share/man/man1`, `$PREFIX/share/man/man1`; cache
+refreshed when a page changes, `.1.gz` files skipped) and merged
+with the hand-written tables, which remain the fallback when no
+man pages exist.
+
+History in `~/.zlom_history` (0600, `ZLOM_HISTSIZE` cap) is
+shared across mux panes/sessions and separate shells: writes
+and trimming under an `flock` lock on `~/.zlom_history.lock`,
+consecutive identical commands deduplicated (also across
+panes), and a sync before each prompt picks up entries from
+other panes without a restart and does not undo `history -c`.
 
 Atom theme: `ZLOM_THEME=atom` or `theme = "atom"` in the config
 enables an Atom One Dark style colorful interface — prompt,

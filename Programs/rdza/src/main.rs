@@ -13,7 +13,7 @@ mod translation_ir;
 mod translations;
 mod tui;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use ed25519_dalek::{Signature, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use flate2::read::GzDecoder;
 use reqwest::blocking::Client;
 use semver::{Version, VersionReq};
@@ -70,7 +70,7 @@ struct Application {
 pub(crate) struct RegistryIndex {
     pub(crate) packages: Vec<RegistryPackage>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct RegistrySignature {
     key_id: String,
     signature: String,
@@ -78,15 +78,16 @@ struct RegistrySignature {
     /// (format v2 payloadu, patrz verify_registry_index). Bez nich
     /// obowiązuje format v1 i podpis da się odtworzyć (replay starego
     /// indeksu) — ograniczenie udokumentowane w docs/audit.md.
-    #[serde(default)]
+    /// Podpisuje `rdza repo sign` (docs/repositories.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     repository: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct RegistryIndexWire {
     packages: Vec<RegistryPackage>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     signature: Option<RegistrySignature>,
 }
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -1420,6 +1421,49 @@ fn verify_registry_index_signed(
     repository: &str,
     repo_requires_signature: bool,
 ) -> Result<(), String> {
+    verify_registry_index_inner(wire, repository, repo_requires_signature, None)
+}
+
+/// Kanoniczny payload podpisu indeksu, współdzielony przez
+/// `rdza repo sign` i weryfikację przy `rdza update`, żeby obie
+/// strony liczyły dokładnie te same bajty. v1 (bez wiązania): samo
+/// JSON listy pakietów w serializacji RegistryPackage. v2 (gdy
+/// podpis niesie repository i/lub expires_at): payload wiąże
+/// podpis z nazwą repozytorium i terminem, więc stary podpis nie
+/// da się odtworzyć dla innego repo ani po terminie.
+fn index_signature_payload(
+    packages: &[RegistryPackage],
+    repository: Option<&str>,
+    expires_at: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let packages_json = serde_json::to_vec(packages)
+        .map_err(|e| format!("cannot canonicalize registry package list: {e}"))?;
+    if repository.is_none() && expires_at.is_none() {
+        return Ok(packages_json);
+    }
+    let mut payload = b"rdza-index-v2\0".to_vec();
+    payload.extend_from_slice(repository.unwrap_or_default().as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(
+        expires_at
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    payload.push(0);
+    payload.extend_from_slice(&packages_json);
+    Ok(payload)
+}
+
+/// `explicit_key`: klucz publiczny podany wprost (`rdza repo verify
+/// --key-file`); bez niego keyring (~/.rdza/keyring.rdza), potem
+/// legacy config trusted_keys — tak jak przy `rdza update`.
+fn verify_registry_index_inner(
+    wire: &RegistryIndexWire,
+    repository: &str,
+    repo_requires_signature: bool,
+    explicit_key: Option<&[u8; 32]>,
+) -> Result<(), String> {
     let Some(signature) = &wire.signature else {
         return if repo_requires_signature || require_registry_signatures() {
             Err(format!(
@@ -1430,34 +1474,38 @@ fn verify_registry_index_signed(
             Ok(())
         };
     };
-    // Keyring (~/.rdza/keyring.rdza) first, legacy config trusted_keys second.
-    let encoded = match polish::keyring_lookup(&signature.key_id) {
-        Some((encoded, trust)) => {
-            if trust == "marginal" {
-                eprintln!(
-                    "rdza: warning: index signed by marginally trusted key '{}'",
-                    signature.key_id
-                );
-            }
-            encoded
-        }
+    let public_bytes = match explicit_key {
+        Some(key) => key.to_vec(),
         None => {
-            let config = load_config()?;
-            config
-                .block("trusted_keys")
-                .and_then(|keys| keys.get_str(&signature.key_id))
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    format!(
-                        "unknown signing key '{}' for repository '{repository}' (add it: rdza key add <FILE.pub>)",
-                        signature.key_id
-                    )
-                })?
+            let encoded = match polish::keyring_lookup(&signature.key_id) {
+                Some((encoded, trust)) => {
+                    if trust == "marginal" {
+                        eprintln!(
+                            "rdza: warning: index signed by marginally trusted key '{}'",
+                            signature.key_id
+                        );
+                    }
+                    encoded
+                }
+                None => {
+                    let config = load_config()?;
+                    config
+                        .block("trusted_keys")
+                        .and_then(|keys| keys.get_str(&signature.key_id))
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            format!(
+                                "unknown signing key '{}' for repository '{repository}' (add it: rdza key add <FILE.pub>)",
+                                signature.key_id
+                            )
+                        })?
+                }
+            };
+            BASE64
+                .decode(encoded)
+                .map_err(|e| format!("invalid trusted key '{}': {e}", signature.key_id))?
         }
     };
-    let public_bytes = BASE64
-        .decode(encoded)
-        .map_err(|e| format!("invalid trusted key '{}': {e}", signature.key_id))?;
     let public_array: [u8; 32] = public_bytes
         .try_into()
         .map_err(|_| format!("trusted key '{}' must decode to 32 bytes", signature.key_id))?;
@@ -1486,34 +1534,242 @@ fn verify_registry_index_signed(
             ));
         }
     }
-    let packages_json = serde_json::to_vec(&wire.packages)
-        .map_err(|e| format!("cannot canonicalize registry package list: {e}"))?;
-    // v2 (gdy podpis niesie repository/expires_at): payload wiąże
-    // podpis z repozytorium i terminem, więc stary podpis nie da się
-    // odtworzyć dla innego repo ani po terminie. v1: samo JSON listy.
-    let payload = if signature.repository.is_some() || signature.expires_at.is_some() {
-        let mut payload = b"rdza-index-v2\0".to_vec();
-        payload.extend_from_slice(repository.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(
-            signature
-                .expires_at
-                .map(|value| value.to_string())
-                .unwrap_or_default()
-                .as_bytes(),
-        );
-        payload.push(0);
-        payload.extend_from_slice(&packages_json);
-        payload
-    } else {
-        packages_json
-    };
+    let bound = signature.repository.is_some() || signature.expires_at.is_some();
+    let payload = index_signature_payload(
+        &wire.packages,
+        bound.then_some(repository),
+        signature.expires_at,
+    )?;
     // verify_strict odrzuca słabe klucze i niekanoniczne podpisy.
     key.verify_strict(&payload, &parsed_signature)
         .map_err(|_| {
             format!("Ed25519 signature verification failed for repository '{repository}'")
         })?;
     Ok(())
+}
+
+/// Podpisuje indeks w miejscu (pole `signature`, ten sam format,
+/// który czyta weryfikacja przy update). Istniejący podpis jest
+/// zastępowany; payload obejmuje tylko listę pakietów i wiązanie,
+/// więc ponowne podpisanie tego samego indeksu jest bezpieczne.
+fn sign_registry_index(
+    wire: &mut RegistryIndexWire,
+    signing_key: &SigningKey,
+    key_id: &str,
+    repository: Option<&str>,
+    expires_at: Option<u64>,
+) -> Result<(), String> {
+    if !valid_name(key_id) {
+        return Err(format!("invalid key id: {key_id}"));
+    }
+    if let Some(repository) = repository {
+        if !repositories::valid_repo_name(repository) {
+            return Err(format!("invalid repository name: {repository}"));
+        }
+    }
+    if expires_at.is_some() && repository.is_none() {
+        // Payload v2 zawiera nazwę repozytorium; bez niej podpis
+        // z terminem nie zweryfikowałby się u klienta.
+        return Err("--expires-days/--expires-at requires --repository NAME".into());
+    }
+    if let Some(expires_at) = expires_at {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if expires_at <= now {
+            return Err(format!("expires_at {expires_at} is not in the future"));
+        }
+    }
+    if wire.packages.len() > 100_000 {
+        return Err("registry index exceeds the 100000-package limit".into());
+    }
+    for release in &wire.packages {
+        validate_registry_package(release)?;
+    }
+    let payload = index_signature_payload(&wire.packages, repository, expires_at)?;
+    let signature = signing_key.sign(&payload);
+    wire.signature = Some(RegistrySignature {
+        key_id: key_id.to_string(),
+        signature: BASE64.encode(signature.to_bytes()),
+        repository: repository.map(str::to_string),
+        expires_at,
+    });
+    Ok(())
+}
+
+/// Klucz prywatny Ed25519 z pliku: format `rdza repo keygen`
+/// (base64 32-bajtowego seeda, linie `#` ignorowane), hex 64 znaki,
+/// surowe 32 bajty albo PEM PKCS8 (`openssl genpkey -algorithm
+/// ed25519`). Zwraca seed; nigdy nie logować jego wartości.
+fn parse_signing_key_bytes(bytes: &[u8]) -> Result<[u8; 32], String> {
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut seed = [0u8; 32];
+        for (index, pair) in text.as_bytes().chunks(2).enumerate() {
+            seed[index] = u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16)
+                .map_err(|_| "invalid hex signing key".to_string())?;
+        }
+        return Ok(seed);
+    }
+    let candidate: String = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#') && !line.starts_with("-----"))
+        .collect::<Vec<_>>()
+        .join("");
+    let decoded = match BASE64.decode(candidate.trim()) {
+        Ok(decoded) => decoded,
+        Err(_) if bytes.len() == 32 => {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(bytes);
+            return Ok(seed);
+        }
+        Err(_) => return Err("signing key is not base64/hex/PEM Ed25519".into()),
+    };
+    if decoded.len() == 32 {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&decoded);
+        return Ok(seed);
+    }
+    // PKCS8 DER dla Ed25519: stały prefiks + OCTET STRING z seedem.
+    const PKCS8_PREFIX: &[u8] = &[
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    if decoded.len() == PKCS8_PREFIX.len() + 32 && decoded.starts_with(PKCS8_PREFIX) {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&decoded[PKCS8_PREFIX.len()..]);
+        return Ok(seed);
+    }
+    // Surowy 32-bajtowy seed (też gdy przypadkiem jest poprawnym
+    // UTF-8, np. same bajty sterujące).
+    if bytes.len() == 32 {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(bytes);
+        return Ok(seed);
+    }
+    Err(format!(
+        "Ed25519 signing key must decode to a 32-byte seed (got {} bytes)",
+        decoded.len()
+    ))
+}
+
+fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
+    if fs::metadata(path)
+        .map(|meta| meta.len() > 64 * 1024)
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "key file {} exceeds the 64 KiB limit",
+            path.display()
+        ));
+    }
+    let bytes = fs::read(path).map_err(|e| {
+        format!(
+            "cannot read signing key {}: {e} (generate one: rdza repo keygen)",
+            path.display()
+        )
+    })?;
+    Ok(SigningKey::from_bytes(&parse_signing_key_bytes(&bytes)?))
+}
+
+/// Seed z CSPRNG systemu. Unix/Termux/Android/macOS: /dev/urandom.
+/// Inne platformy: wygeneruj klucz openssl-em (PEM PKCS8 jest
+/// przyjmowany przez `rdza repo sign --key-file`).
+fn random_seed() -> Result<[u8; 32], String> {
+    #[cfg(unix)]
+    {
+        let mut seed = [0u8; 32];
+        let mut file =
+            fs::File::open("/dev/urandom").map_err(|e| format!("cannot open /dev/urandom: {e}"))?;
+        file.read_exact(&mut seed)
+            .map_err(|e| format!("cannot read /dev/urandom: {e}"))?;
+        Ok(seed)
+    }
+    #[cfg(not(unix))]
+    {
+        Err("rdza repo keygen needs /dev/urandom; on this platform generate a key with: openssl genpkey -algorithm ed25519 -out ~/.rdza/keys/main.key".into())
+    }
+}
+
+/// Katalog kluczy podpisujących: ~/.rdza/keys (RDZA_HOME/keys).
+/// Klucz prywatny nigdy nie trafia do repozytorium: keygen odmawia
+/// zapisu w drzewie z `.git` w katalogu nadrzędnym.
+fn keys_dir() -> PathBuf {
+    root().join("keys")
+}
+
+fn ensure_not_in_git_repo(dir: &Path) -> Result<(), String> {
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        env::current_dir().map_err(|e| e.to_string())?.join(dir)
+    };
+    // Symlink do checkoutu też jest checkoutem: kanonikalizuj
+    // najgłębszy istniejący katalog nadrzędny.
+    let mut existing = absolute.as_path();
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let absolute = fs::canonicalize(existing).unwrap_or_else(|_| absolute.clone());
+    for ancestor in absolute.ancestors() {
+        if ancestor.join(".git").exists() {
+            return Err(format!(
+                "refusing to write a private key inside a git repository ({}); use ~/.rdza/keys",
+                ancestor.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct GeneratedKey {
+    private_path: PathBuf,
+    public_path: PathBuf,
+    public_key: [u8; 32],
+}
+
+/// Generuje parę Ed25519: `<id>.key` (prywatny, 0600, katalog
+/// 0700) i `<id>.pub` (base64 klucza publicznego, format
+/// `rdza key add`). Bez `force` istniejące pliki nie są ruszane.
+fn generate_repo_key(id: &str, out_dir: &Path, force: bool) -> Result<GeneratedKey, String> {
+    if !valid_name(id) {
+        return Err(format!("invalid key id: {id}"));
+    }
+    ensure_not_in_git_repo(out_dir)?;
+    let private_path = out_dir.join(format!("{id}.key"));
+    let public_path = out_dir.join(format!("{id}.pub"));
+    if !force && (private_path.exists() || public_path.exists()) {
+        return Err(format!(
+            "key '{id}' already exists in {} (use --force to replace it; old signatures stop verifying for clients without the new public key)",
+            out_dir.display()
+        ));
+    }
+    let signing_key = SigningKey::from_bytes(&random_seed()?);
+    let public_key = signing_key.verifying_key().to_bytes();
+    ensure_private_dir(out_dir)?;
+    let private_text = format!(
+        "# RDZA Ed25519 signing key '{id}' - PRIVATE, never commit or publish this file.\n{}\n",
+        BASE64.encode(signing_key.to_bytes())
+    );
+    write_private_atomic(&private_path, private_text.as_bytes())?;
+    let public_text = format!("{}\n", BASE64.encode(public_key));
+    write_private_atomic(&public_path, public_text.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&public_path, fs::Permissions::from_mode(0o644));
+    }
+    Ok(GeneratedKey {
+        private_path,
+        public_path,
+        public_key,
+    })
 }
 
 fn lists_dir() -> PathBuf {
@@ -2558,8 +2814,253 @@ fn plan_package(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
+const REPO_SIGN_USAGE: &str = "usage: rdza repo keygen [--id ID] [--out-dir DIR] [--force]\n       rdza repo sign <INDEX.json> --key-file <ID.key> [--key-id ID] [--repository NAME] [--expires-days N | --expires-at UNIX] [-o OUT.json]\n       rdza repo verify <INDEX.json> [--repository NAME] [--key-file <ID.pub>] [--allow-unsigned]";
+
+/// Dzieli argumenty na pozycyjne i opcje `--nazwa wartosc`,
+/// `--nazwa=wartosc`, `-o wartosc` oraz flagi bez wartości.
+type CommandOptions = (Vec<String>, BTreeMap<String, String>, BTreeSet<String>);
+
+fn split_command_options(
+    args: &[String],
+    value_options: &[&str],
+    flag_options: &[&str],
+) -> Result<CommandOptions, String> {
+    let mut positional = Vec::new();
+    let mut values = BTreeMap::new();
+    let mut flags = BTreeSet::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with('-') => (name, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        if value_options.contains(&name) {
+            let value = match inline {
+                Some(value) => value,
+                None => {
+                    i += 1;
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| format!("{name} needs a value\n{REPO_SIGN_USAGE}"))?
+                }
+            };
+            values.insert(name.to_string(), value);
+        } else if flag_options.contains(&name) && inline.is_none() {
+            flags.insert(name.to_string());
+        } else if name.starts_with('-') && name.len() > 1 {
+            return Err(format!("unknown option '{arg}'\n{REPO_SIGN_USAGE}"));
+        } else {
+            positional.push(arg.clone());
+        }
+        i += 1;
+    }
+    Ok((positional, values, flags))
+}
+
+fn repo_keygen_command(args: &[String]) -> Result<(), String> {
+    let (positional, values, flags) =
+        split_command_options(args, &["--id", "--out-dir"], &["--force"])?;
+    if !positional.is_empty() {
+        return Err(REPO_SIGN_USAGE.into());
+    }
+    let id = values.get("--id").map(String::as_str).unwrap_or("main");
+    let out_dir = values
+        .get("--out-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(keys_dir);
+    let generated = generate_repo_key(id, &out_dir, flags.contains("--force"))?;
+    println!(
+        "Generated Ed25519 signing key '{id}'\n  private: {} (0600, never commit or publish)\n  public:  {}\n  public key (base64): {}\n  SHA256 {}\nClients trust it with: rdza key add {} --id {id} --trust full",
+        generated.private_path.display(),
+        generated.public_path.display(),
+        BASE64.encode(generated.public_key),
+        polish::key_fingerprint(&generated.public_key),
+        generated.public_path.display()
+    );
+    Ok(())
+}
+
+fn read_registry_index_file(path: &Path) -> Result<RegistryIndexWire, String> {
+    if fs::metadata(path)
+        .map(|meta| meta.len() > MAX_DOWNLOAD_BYTES)
+        .unwrap_or(false)
+    {
+        return Err(format!("index {} exceeds the size limit", path.display()));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("cannot read index {}: {e}", path.display()))?;
+    let wire: RegistryIndexWire = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid registry index JSON in {}: {e}", path.display()))?;
+    if wire.packages.len() > 100_000 {
+        return Err("registry index exceeds the 100000-package limit".into());
+    }
+    Ok(wire)
+}
+
+fn repo_sign_command(args: &[String]) -> Result<(), String> {
+    let (positional, values, _flags) = split_command_options(
+        args,
+        &[
+            "--key-file",
+            "--key-id",
+            "--repository",
+            "--expires-days",
+            "--expires-at",
+            "-o",
+            "--output",
+        ],
+        &[],
+    )?;
+    let index_path = positional
+        .first()
+        .ok_or_else(|| REPO_SIGN_USAGE.to_string())?;
+    if positional.len() > 1 {
+        return Err(REPO_SIGN_USAGE.into());
+    }
+    let key_file = values.get("--key-file").ok_or_else(|| {
+        format!("rdza repo sign: --key-file <ID.key> required\n{REPO_SIGN_USAGE}")
+    })?;
+    let key_path = Path::new(key_file);
+    let signing_key = load_signing_key(key_path)?;
+    let key_id = match values.get("--key-id") {
+        Some(id) => id.clone(),
+        None => key_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .filter(|stem| valid_name(stem))
+            .ok_or("rdza repo sign: --key-id ID required (key file name is not a valid id)")?,
+    };
+    let repository = values.get("--repository").map(String::as_str);
+    let expires_at = match (values.get("--expires-days"), values.get("--expires-at")) {
+        (Some(_), Some(_)) => return Err("use only one of --expires-days and --expires-at".into()),
+        (Some(days), None) => {
+            let days: u64 = days
+                .parse()
+                .map_err(|_| format!("--expires-days needs a number, got '{days}'"))?;
+            if days == 0 {
+                return Err("--expires-days must be at least 1".into());
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            Some(
+                now.checked_add(days.checked_mul(86_400).ok_or("--expires-days too large")?)
+                    .ok_or("--expires-days too large")?,
+            )
+        }
+        (None, Some(at)) => Some(
+            at.parse::<u64>()
+                .map_err(|_| format!("--expires-at needs a unix timestamp, got '{at}'"))?,
+        ),
+        (None, None) => None,
+    };
+    if repository.is_none() {
+        eprintln!(
+            "rdza: warning: signing without --repository NAME: signature is not bound to a repository and has no expiry (v1 payload, an old signed index can be replayed)"
+        );
+    }
+    let index_path = Path::new(index_path);
+    let mut wire = read_registry_index_file(index_path)?;
+    sign_registry_index(&mut wire, &signing_key, &key_id, repository, expires_at)?;
+    // Self-check before writing: what we publish must verify with
+    // the matching public key under the bound repository name.
+    let public_key = signing_key.verifying_key().to_bytes();
+    verify_registry_index_inner(&wire, repository.unwrap_or("main"), true, Some(&public_key))?;
+    let output = values
+        .get("-o")
+        .or_else(|| values.get("--output"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| index_path.to_path_buf());
+    let mut text = serde_json::to_string_pretty(&wire)
+        .map_err(|e| format!("cannot serialize signed index: {e}"))?;
+    text.push('\n');
+    write_private_atomic(&output, text.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&output, fs::Permissions::from_mode(0o644));
+    }
+    println!(
+        "Signed {} package(s) with key '{key_id}'{} -> {}",
+        wire.packages.len(),
+        match (repository, expires_at) {
+            (Some(name), Some(at)) => format!(" for repository '{name}', expires_at {at}"),
+            (Some(name), None) => format!(" for repository '{name}'"),
+            _ => String::new(),
+        },
+        output.display()
+    );
+    Ok(())
+}
+
+fn repo_verify_command(args: &[String]) -> Result<(), String> {
+    let (positional, values, flags) = split_command_options(
+        args,
+        &["--repository", "--key-file"],
+        &["--allow-unsigned", "--signed"],
+    )?;
+    let index_path = positional
+        .first()
+        .ok_or_else(|| REPO_SIGN_USAGE.to_string())?;
+    if positional.len() > 1 {
+        return Err(REPO_SIGN_USAGE.into());
+    }
+    let wire = read_registry_index_file(Path::new(index_path))?;
+    // Nazwa repozytorium: jawna, inaczej z wiązania podpisu,
+    // inaczej "main" (znaczenie tylko dla payloadu v2).
+    let repository = values
+        .get("--repository")
+        .map(String::as_str)
+        .or_else(|| {
+            wire.signature
+                .as_ref()
+                .and_then(|signature| signature.repository.as_deref())
+        })
+        .unwrap_or("main");
+    let explicit_key = match values.get("--key-file") {
+        Some(file) => {
+            let bytes =
+                fs::read(file).map_err(|e| format!("cannot read public key {file}: {e}"))?;
+            let key_bytes = polish::parse_public_key_bytes(&bytes)?;
+            let key: [u8; 32] = key_bytes
+                .try_into()
+                .map_err(|_| "public key must decode to 32 bytes".to_string())?;
+            Some(key)
+        }
+        None => None,
+    };
+    // Bez --allow-unsigned brak podpisu jest błędem, tak jak przy
+    // `rdza repo add ... --signed` + `rdza update`.
+    let require_signature = !flags.contains("--allow-unsigned");
+    verify_registry_index_inner(&wire, repository, require_signature, explicit_key.as_ref())?;
+    match &wire.signature {
+        Some(signature) => println!(
+            "Signature OK: {} package(s), repository '{repository}', key '{}'{}",
+            wire.packages.len(),
+            signature.key_id,
+            signature
+                .expires_at
+                .map(|at| format!(", expires_at {at}"))
+                .unwrap_or_default()
+        ),
+        None => println!(
+            "Index parses ({} package(s)) but is UNSIGNED (--allow-unsigned)",
+            wire.packages.len()
+        ),
+    }
+    Ok(())
+}
+
 fn repository_command(args: &[String]) -> Result<(), String> {
     let action = args.first().map(String::as_str).unwrap_or("list");
+    // Podpisywanie indeksu nie rusza configu repozytoriów klienta.
+    match action {
+        "keygen" => return repo_keygen_command(&args[1..]),
+        "sign" => return repo_sign_command(&args[1..]),
+        "verify" => return repo_verify_command(&args[1..]),
+        _ => {}
+    }
     let mut config = load_config()?;
     // Brak repozytoriów w configu: wygeneruj domyślny zestaw
     // (main/testing/swapsrv/mirror) i zapisz, żeby było co edytować.
@@ -2711,7 +3212,7 @@ fn repository_command(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown repo action '{other}' (available: list, add, remove, enable, disable)"
+            "unknown repo action '{other}' (available: list, add, remove, enable, disable, keygen, sign, verify)"
         )),
     }
 }
@@ -5656,7 +6157,7 @@ fn pack_command(args: &[String]) -> Result<(), String> {
 
 fn usage() {
     if i18n::language() == "pl" {
-        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove|enable|disable\n  rdza module search|install|update|publish|sign|verify|list|info  # Module Registry (SWAPSRV)\n  rdza release sign <PLIK> --version X [--channel stable|beta|nightly] --key-file K [-o MANIFEST]\n  rdza release verify <MANIFEST> [--key-file K] [--require-signature]\n  rdza release check <MANIFEST> [--channel K] [--current X]  # kanał aktualizacji\n  rdza ffi info|call|gen <deskryptor.rdza> [funkcja] [argumenty...]  # Universal FFI\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
+        println!("RDZA 0.7.0 — menedżer pakietów i aplikacji\n\nPAKIETY:\n  rdza init [KATALOG]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] [--allow-downgrade] <PAKIET[@WERSJA]|ŚCIEŻKA|ARCHIWUM|GIT_URL>...\n  # archiwa: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage\n  rdza remove|uninstall [-y] [-s] <PAKIET>...\n  rdza purge <PAKIET>...        # usuwa też konfigurację\n  rdza autoremove               # usuwa osierocone zależności\n  rdza update                   # odświeża listy pakietów (apt update)\n  rdza upgrade [PAKIET]         # aktualizuje pakiety (apt upgrade)\n  rdza depends|rdepends <PAKIET>\n  rdza policy [PAKIET]\n  rdza hold|unhold <PAKIET>\n  rdza pin <PAKIET> [WYMAGANIE]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PAKIET>\n  rdza build-dep <PAKIET>\n  rdza sbom                     # CycloneDX JSON\n  rdza completions [zlom|bash]\n  rdza pack [KATALOG] [--format tar.gz|deb] [-o PLIK]\n  rdza moo\n  rdza search <TEKST>\n  rdza info|show <PAKIET>\n  rdza list|ls\n  rdza refresh\n  rdza plan <PAKIET[@WERSJA]>\n  rdza tui                     # interaktywny menedżer pakietów\n  rdza download <PAKIET[@WERSJA]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <PLIK|KATALOG> [--json] | timeline <KATALOG> | hash <PLIK>  # analiza plikow/pakietow\n  rdza meth analyze <PLIK> [--json]  # metadata ELF/PE/APK, sekcje, stringi\n  rdza translate [--from LANG] [--to LANG] [PLIK] [-o WYJŚCIE]\n  rdza crypto <encrypt|decrypt> <PLIK> [--output PLIK]\n  rdza lock\n  rdza sync\n  rdza history\n  rdza profile list|show|install <FILE>\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APLIKACJA> [ARGUMENTY...]\n  rdza registry\n  rdza repo list|add|remove|enable|disable\n  rdza repo keygen [--id ID] [--out-dir DIR] [--force]  # klucz Ed25519 do ~/.rdza/keys\n  rdza repo sign <INDEX.json> --key-file <ID.key> [--repository NAME] [--expires-days N] [-o OUT]\n  rdza repo verify <INDEX.json> [--repository NAME] [--key-file <ID.pub>]\n  rdza module search|install|update|publish|sign|verify|list|info  # Module Registry (SWAPSRV)\n  rdza release sign <PLIK> --version X [--channel stable|beta|nightly] --key-file K [-o MANIFEST]\n  rdza release verify <MANIFEST> [--key-file K] [--require-signature]\n  rdza release check <MANIFEST> [--channel K] [--current X]  # kanał aktualizacji\n  rdza ffi info|call|gen <deskryptor.rdza> [funkcja] [argumenty...]  # Universal FFI\n  rdza key list|add|remove\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAZWA]|list|restore <NAZWA> [-y]|delete <NAZWA>\n  rdza why <PAKIET>\n  rdza size [PAKIET]\n  rdza bundle export <PLIK.tar.gz> [PAKIETY...] | bundle import <PLIK> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PAKIET] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFIL.rdza> [-y]\n  rdza verify [PAKIET]\n\nBUDOWANIE:\n  rdza build [--system BACKEND] [--dir KATALOG] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir KATALOG]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir KATALOG]\n  cola apk <build|check|install|run> [--dir KATALOG]\n  cola chimera [--dir KATALOG]\n  cola maltego export [-o PLIK]\n  rdza backend list|new <NAZWA> [KATALOG]|detect|run <build|test|install|clean> [--system BACKEND] [--dir KATALOG]\n\nBackend COLA czyta Cola.rdza (legacy OdRdza.rdza dla zgodności konfiguracji). Manifest pakietu jest w rdza.rdza.\nSandbox skryptów maintainerów i buildów: --sandbox=full|limits|off (domyślnie limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full nigdy nie schodzi cicho do słabszego trybu.");
     } else {
         println!("RDZA 0.7.0 — Rust package and application manager\n\nPACKAGES:\n  rdza init [DIR]\n  rdza install [-y] [-s] [--no-recommends] [--reinstall] <PACKAGE[@VERSION]|PATH|ARCHIVE|GIT_URL>...\n  rdza remove|uninstall [-y] [-s] <PACKAGE>...\n  rdza purge <PACKAGE>...\n  rdza autoremove\n  rdza update                   # refresh package lists\n  rdza upgrade [PACKAGE]\n  rdza depends|rdepends <PACKAGE>\n  rdza policy [PACKAGE]\n  rdza hold|unhold <PACKAGE>\n  rdza pin <PACKAGE> [REQ]\n  rdza list [--upgradable]\n  rdza cache-clean|autoclean\n  rdza source <PACKAGE>\n  rdza build-dep <PACKAGE>\n  rdza sbom\n  rdza completions [zlom|bash]\n  rdza pack [DIR] [--format tar.gz|deb] [-o FILE]\n  rdza moo\n  rdza search <TEXT>\n  rdza info|show <PACKAGE>\n  rdza list|ls\n  rdza tui                     # interactive package manager\n  rdza download <PACKAGE[@VERSION]>\n  rdza outdated\n  rdza check\n  rdza doctor\n  rdza audit [--json] [--strict] [--run]\n  rdza autopsy analyze <FILE|DIR> [--json] | timeline <DIR> | hash <FILE>\n  rdza translate [--from LANG] [--to LANG] [FILE] [-o OUT]\n  rdza crypto <encrypt|decrypt> <FILE> [--output FILE]\n  rdza freeze\n  rdza cache list|clean\n  rdza run <APP> [ARGS...]\n  rdza registry\n  rdza transport-tor on|off|auto|status|test [HOST:PORT]\n  rdza snapshot create [NAME]|list|restore <NAME> [-y]|delete <NAME>\n  rdza why <PACKAGE>\n  rdza size [PACKAGE]\n  rdza bundle export <FILE.tar.gz> [PACKAGES...] | bundle import <FILE> [-y]\n  rdza audit --network|--licenses\n  rdza graph [PACKAGE] [--dot]\n  rdza gc [--dry-run] [-y]\n  rdza apply <PROFILE.rdza> [-y]\n  rdza verify [PACKAGE]\n\nBUILDING:\n  rdza build [--system BACKEND] [--dir DIR] [--sandbox=full|limits|off]\n  rdza clean [--system BACKEND] [--dir DIR]\n  cola <deps|configure|build|test|check|install|package|clean|rebuild> [--dir DIR]\n  cola apk <build|check|install|run> [--dir DIR]\n  cola chimera [--dir DIR]\n  cola maltego export [-o FILE]\n  rdza backend list|new <NAME> [DIR]|detect|run <build|test|install|clean> [--system BACKEND] [--dir DIR]\n\nCOLA reads Cola.rdza (legacy OdRdza.rdza for configuration compatibility). The package manifest is rdza.rdza.\nMaintainer-script/build sandbox: --sandbox=full|limits|off (default limits; config sandbox {{ mode = \"limits\" }}, RDZA_SANDBOX). full never silently downgrades.");
     }
@@ -6166,6 +6667,211 @@ mod tests {
         let signature = Signature::from_slice(&signature).unwrap();
         assert!(key.verify(&[], &signature).is_ok());
     }
+    fn sample_index() -> RegistryIndexWire {
+        RegistryIndexWire {
+            packages: vec![RegistryPackage {
+                name: "demo".into(),
+                version: "1.0.0".into(),
+                url: "https://example.test/demo.tar.gz".into(),
+                sha256: "a".repeat(64),
+                description: "demo package".into(),
+                ..Default::default()
+            }],
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn repo_sign_verify_roundtrip_bound_and_expiring() {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let public = signing.verifying_key().to_bytes();
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let mut wire = sample_index();
+        sign_registry_index(&mut wire, &signing, "main", Some("main"), Some(expires)).unwrap();
+        let signature = wire.signature.as_ref().unwrap();
+        assert_eq!(signature.key_id, "main");
+        assert_eq!(signature.repository.as_deref(), Some("main"));
+        assert_eq!(signature.expires_at, Some(expires));
+        // Ten sam format, który czyta update: JSON roundtrip.
+        let text = serde_json::to_string_pretty(&wire).unwrap();
+        let parsed: RegistryIndexWire = serde_json::from_str(&text).unwrap();
+        verify_registry_index_inner(&parsed, "main", true, Some(&public)).unwrap();
+        // Wiązanie z repo: inny klient (inna nazwa) odrzuca.
+        assert!(verify_registry_index_inner(&parsed, "termux", true, Some(&public)).is_err());
+        // Podmiana pakietu po podpisie łamie podpis.
+        let mut tampered = parsed;
+        tampered.packages[0].version = "9.9.9".into();
+        assert!(verify_registry_index_inner(&tampered, "main", true, Some(&public)).is_err());
+        // Obcy klucz nie weryfikuje.
+        let other = SigningKey::from_bytes(&[8u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert!(verify_registry_index_inner(&wire, "main", true, Some(&other)).is_err());
+    }
+
+    #[test]
+    fn repo_sign_v1_unbound_and_expired_rejected() {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let public = signing.verifying_key().to_bytes();
+        // v1: bez repository/expires_at payload to samo JSON listy.
+        let mut wire = sample_index();
+        sign_registry_index(&mut wire, &signing, "main", None, None).unwrap();
+        assert!(wire.signature.as_ref().unwrap().repository.is_none());
+        verify_registry_index_inner(&wire, "anything", true, Some(&public)).unwrap();
+        // Termin bez nazwy repo nie da się zweryfikować: błąd przy podpisie.
+        let mut wire = sample_index();
+        assert!(sign_registry_index(&mut wire, &signing, "main", None, Some(u64::MAX)).is_err());
+        // Termin w przeszłości: błąd przy podpisie, a ręcznie
+        // spreparowany wygasły podpis odrzuca weryfikacja.
+        let mut wire = sample_index();
+        assert!(sign_registry_index(&mut wire, &signing, "main", Some("main"), Some(1)).is_err());
+        let payload = index_signature_payload(&wire.packages, Some("main"), Some(1)).unwrap();
+        wire.signature = Some(RegistrySignature {
+            key_id: "main".into(),
+            signature: BASE64.encode(signing.sign(&payload).to_bytes()),
+            repository: Some("main".into()),
+            expires_at: Some(1),
+        });
+        let error = verify_registry_index_inner(&wire, "main", true, Some(&public)).unwrap_err();
+        assert!(error.contains("expired"), "{error}");
+    }
+
+    #[test]
+    fn unsigned_index_rejected_when_signature_required() {
+        // Ścieżka `rdza repo add ... --signed` + `rdza update`:
+        // repo_requires_signature = true, brak podpisu = twardy błąd.
+        let wire = sample_index();
+        let error = verify_registry_index_signed(b"", &wire, "main", true).unwrap_err();
+        assert!(error.contains("unsigned"), "{error}");
+    }
+
+    #[test]
+    fn signing_key_formats_parse() {
+        let seed = [3u8; 32];
+        assert_eq!(parse_signing_key_bytes(&seed).unwrap(), seed);
+        let b64 = format!("# komentarz\n{}\n", BASE64.encode(seed));
+        assert_eq!(parse_signing_key_bytes(b64.as_bytes()).unwrap(), seed);
+        let hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(parse_signing_key_bytes(hex.as_bytes()).unwrap(), seed);
+        // PEM PKCS8 jak z `openssl genpkey -algorithm ed25519`.
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(&seed);
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            BASE64.encode(&der)
+        );
+        assert_eq!(parse_signing_key_bytes(pem.as_bytes()).unwrap(), seed);
+        assert!(parse_signing_key_bytes(b"not a key").is_err());
+        assert!(parse_signing_key_bytes(BASE64.encode([1u8; 16]).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn repo_keygen_writes_private_key_outside_git_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        let generated = generate_repo_key("main", &keys, false).unwrap();
+        assert!(generated.private_path.exists());
+        assert!(generated.public_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&generated.private_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            let dir_mode = fs::metadata(&keys).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+        // Klucz z keygen podpisuje, .pub weryfikuje (format key add).
+        let signing = load_signing_key(&generated.private_path).unwrap();
+        assert_eq!(signing.verifying_key().to_bytes(), generated.public_key);
+        let public_bytes =
+            polish::parse_public_key_bytes(&fs::read(&generated.public_path).unwrap()).unwrap();
+        assert_eq!(public_bytes, generated.public_key);
+        let mut wire = sample_index();
+        sign_registry_index(&mut wire, &signing, "main", Some("main"), None).unwrap();
+        let public: [u8; 32] = public_bytes.try_into().unwrap();
+        verify_registry_index_inner(&wire, "main", true, Some(&public)).unwrap();
+        // Bez --force nie nadpisuje; z --force wymienia parę.
+        assert!(generate_repo_key("main", &keys, false).is_err());
+        let replaced = generate_repo_key("main", &keys, true).unwrap();
+        assert_ne!(replaced.public_key, generated.public_key);
+        // Klucz prywatny nigdy w repozytorium git.
+        let repo = dir.path().join("checkout");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let error = generate_repo_key("main", &repo.join("keys"), false)
+            .err()
+            .unwrap();
+        assert!(error.contains("git repository"), "{error}");
+        assert!(!repo.join("keys").exists());
+    }
+
+    #[test]
+    fn repo_sign_verify_commands_roundtrip_on_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        let generated = generate_repo_key("main", &keys, false).unwrap();
+        let index = dir.path().join("index.json");
+        fs::write(
+            &index,
+            serde_json::to_string_pretty(&sample_index()).unwrap(),
+        )
+        .unwrap();
+        let args: Vec<String> = [
+            "sign",
+            index.to_str().unwrap(),
+            "--key-file",
+            generated.private_path.to_str().unwrap(),
+            "--repository",
+            "main",
+            "--expires-days",
+            "30",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        repository_command(&args).unwrap();
+        let signed_text = fs::read_to_string(&index).unwrap();
+        assert!(signed_text.contains("\"signature\""));
+        assert!(signed_text.contains("\"key_id\": \"main\""));
+        let args: Vec<String> = [
+            "verify",
+            index.to_str().unwrap(),
+            "--repository",
+            "main",
+            "--key-file",
+            generated.public_path.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        repository_command(&args).unwrap();
+        // Zła nazwa repo i brak podpisu (bez --allow-unsigned) = błąd.
+        let mut wrong = args.clone();
+        wrong[3] = "termux".into();
+        assert!(repository_command(&wrong).is_err());
+        let unsigned = dir.path().join("unsigned.json");
+        fs::write(
+            &unsigned,
+            serde_json::to_string_pretty(&sample_index()).unwrap(),
+        )
+        .unwrap();
+        let args: Vec<String> = ["verify", unsigned.to_str().unwrap()]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        assert!(repository_command(&args).is_err());
+    }
+
     #[test]
     fn manifest_defaults_and_dependencies_parse() {
         let m = parse_manifest(

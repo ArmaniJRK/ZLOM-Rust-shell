@@ -206,6 +206,37 @@ pub fn translate(source: &str, from: Language, to: Language) -> Result<String, E
     generate(&program, to)
 }
 
+/// Parsuje plik MOULD z modułami plikowymi (`import geo;` ładuje
+/// `geo.mould`/`geo/mod.mould` z drzewa katalogu pliku) i generykami
+/// monomorfizowanymi do IR.
+pub fn parse_mould_file(path: &std::path::Path) -> Result<Program, Error> {
+    mould::parse_program_file(path)
+}
+
+/// Tłumaczy plik MOULD (z modułami i generykami) na język docelowy.
+pub fn translate_mould_file(path: &std::path::Path, to: Language) -> Result<String, Error> {
+    generate(&parse_mould_file(path)?, to)
+}
+
+/// Tłumaczy źródło MOULD z modułami w pamięci (`geo` -> źródło modułu).
+pub fn translate_mould_with_modules(
+    source: &str,
+    modules: &[(String, String)],
+    to: Language,
+) -> Result<String, Error> {
+    generate(&mould::parse_program_with_modules(source, modules)?, to)
+}
+
+/// Tłumaczy źródło MOULD, rozwiązując `import` względem katalogu
+/// (np. katalogu pliku wejściowego w CLI).
+pub fn translate_mould_at(
+    source: &str,
+    base_dir: &std::path::Path,
+    to: Language,
+) -> Result<String, Error> {
+    generate(&mould::parse_program_at(source, base_dir)?, to)
+}
+
 /// Skrót: dowolny język -> Rust.
 pub fn to_rust(source: &str, from: Language) -> Result<String, Error> {
     translate(source, from, Language::Rust)

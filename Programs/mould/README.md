@@ -48,8 +48,9 @@ Pełna specyfikacja: `docs/spec.md`. Przykłady: `examples/`.
 
 ## Limity (uczciwie)
 
-Podzbiór, nie pełny język: brak dziedziczenia, interfejsów, generyków
-poza list/dict, async, modułów/importów, makr i FFI w składni.
+Podzbiór, nie pełny język: brak dziedziczenia, interfejsów, async,
+makr i FFI w składni; generyki bez ograniczeń (bounds) i bez osobnych
+parametrów typu metod.
 Analiza typów podstawowa (typy deklarowane, literały, arność funkcji,
 nieznane funkcje); resztę weryfikuje rustc na wygenerowanym kodzie.
 Nazwy metod stdlib (np. `get`, `len`) są zarezerwowane dla metod IR.
@@ -81,6 +82,28 @@ Manifest `.rdza` może być częścią źródła:
 
 Funkcje capability: `read_file` (fs_read), `write_file` (fs_write),
 `exec_cmd` (exec), `net_fetch` (network), `env_get` (env).
+
+## Moduły i generyki
+
+    import geo;
+    use geo.suma;
+    fn ident[T][x: T] -> T { return x; }
+    mould Pudelko[T] { wartosc: T; }
+    fn main[] {
+        let punkt = geo.Punkt[20, 22];
+        print[suma[punkt.x, punkt.y]];
+        let pudelko: Pudelko[int] = Pudelko[42];
+        print[ident[pudelko.wartosc]];
+    }
+
+`import geo;` ładuje `geo.mould`/`geo/mod.mould` obok pliku głównego
+(tylko z jego drzewa katalogów), członkowie są w przestrzeni nazw
+`geo.*`; `use geo.Punkt;` / `use geo.{...};` / `use geo.*;` wnoszą
+ich bez kwalifikatora. Generyki jak `list[T]`: funkcje i kształty/
+klasy z parametrami typu, wnioskowanie albo jawne `ident[int][42]`,
+sprawdzanie typów i monomorfizacja do Rusta (`ident__int`,
+`Pudelko__int`). Przykłady: `examples/generyki.mould`,
+`examples/moduly/`. Szczegóły: `docs/spec.md`.
 
 ## Formatter i podpowiedzi
 

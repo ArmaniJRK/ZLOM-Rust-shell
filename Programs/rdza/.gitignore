@@ -1,2 +1,4 @@
 /target
 /.cargo
+# Klucze podpisujące indeks (rdza repo keygen): nigdy do repo.
+*.key

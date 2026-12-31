@@ -27,7 +27,20 @@ swapsrv, builtiny), pakiety RDZA i słowa z historii; duch
 podpowiedzi bierze historię, a gdy jej brak, jedynego kandydata
 z tabel. Literówka komendy dostaje propozycję poprawki
 („czy chodziło o `git`?”). Wyłączenie: `ZLOM_NO_SUGGEST=1`
-albo `suggest = false` w configu.
+albo `suggest = false` w configu. Kandydaci są też generowani
+ze stron man `man/*.1` (komendy, subkomendy/podkomendy ze
+składni, flagi ze składni i OPCJI; katalogi jak builtin `man`:
+`$ZLOM_MAN_DIR`, `./man`, względem binarki,
+`~/.local/share/man/man1`, `$PREFIX/share/man/man1`; cache
+odświeżany po edycji strony, pliki `.1.gz` pomijane) i łączone
+z ręcznymi tabelami, które zostają fallbackiem bez stron man.
+
+Historia `~/.zlom_history` (0600, limit `ZLOM_HISTSIZE`) jest
+wspólna dla paneli/sesji mux i osobnych powłok: zapis i
+przycinanie pod blokadą `flock` na `~/.zlom_history.lock`,
+dedup kolejnych identycznych komend (też między panelami),
+synchronizacja przed promptem dokłada wpisy z innych paneli
+bez restartu i nie cofa `history -c`.
 
 Motyw Atom: `ZLOM_THEME=atom` albo `theme = "atom"` w configu
 włącza kolorowy interfejs w stylu Atom One Dark — prompt

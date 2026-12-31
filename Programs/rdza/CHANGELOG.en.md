@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Ed25519 repository index signing: `rdza repo keygen` (pair in
+  `~/.rdza/keys`, private 0600, refuses to write inside a git tree),
+  `rdza repo sign|verify` (`signature` field, repository/expiry
+  binding, v2 payload shared with update-time verification for
+  `--signed` repositories; docs/repositories.en.md).
+
 - COLA crates.io registry: semver resolver with backtracking and feature unification, .crate download with SHA-256 verification, registry proc-macros, cargo-compatible build scripts (env and directives), bench, integration tests, fmt --check, clippy with dependencies. .rdza manifest, no Cargo.toml.
 
 - COLA native: SWAPSRV dependencies with semver requirements

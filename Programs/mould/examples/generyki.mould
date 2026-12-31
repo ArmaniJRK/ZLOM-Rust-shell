@@ -1,0 +1,32 @@
+# Generyki użytkownika: parametry typu w nawiasach kwadratowych,
+# jak list[T]. Kompilator monomorfizuje: ident__int, Pudelko__int.
+fn ident[T][x: T] -> T {
+    return x;
+}
+
+fn pierwszy[T][xs: list[T]] -> T {
+    return xs[0];
+}
+
+mould Pudelko[T] {
+    wartosc: T;
+    fn pokaz[] -> T {
+        return self.wartosc;
+    }
+}
+
+mould Para[A, B] {
+    lewa: A;
+    prawa: B;
+}
+
+fn main[] {
+    print[ident[42]];
+    print[ident[int][42]];
+    print[pierwszy[[40, 2]]];
+    let pudelko: Pudelko[int] = Pudelko[42];
+    print[pudelko.pokaz[]];
+    let para = Para[40, "dwa"];
+    print[para.lewa + 2];
+    print[para.prawa];
+}

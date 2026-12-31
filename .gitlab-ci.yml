@@ -12,7 +12,7 @@ workflow:
   rules:
     - when: never
 
-stages: [test]
+stages: [test, build]
 
 .zlom-test:
   image: rust:latest
@@ -44,18 +44,81 @@ testy-swapsrv:
 
 # Macierz platform: android-arm, android-arm64/aarch64,
 # termux-aarch64/arm (ten sam triple co android), linux-x86_64/amd64,
-# linux-i386/i686 oraz przygotowane windows-x86_64 i
-# macos-aarch64/macos-x86_64. Windows/macOS to na razie tylko
-# cargo check (compile-only, bez uruchamiania na tych systemach);
-# workflow wyżej jest wyłączony (when: never, brak minut), więc
-# macierz niczego nie kosztuje do czasu włączenia CI.
+# linux-aarch64/arm64, linux-i386/i686 oraz przygotowane
+# windows-x86_64 i macos-aarch64/macos-x86_64. Windows/macOS to na
+# razie tylko cargo check (compile-only, bez uruchamiania na tych
+# systemach); workflow wyżej jest wyłączony (when: never, brak
+# minut), więc macierz niczego nie kosztuje do czasu włączenia CI.
 testy-platformy:
   extends: .zlom-test
   parallel:
     matrix:
-      - PLATFORMA: ["linux-x86_64", "linux-i386", "android-arm64", "android-arm", "windows-x86_64", "macos-aarch64", "macos-x86_64"]
+      - PLATFORMA: ["linux-x86_64", "linux-aarch64", "linux-i386", "android-arm64", "android-arm", "windows-x86_64", "macos-aarch64", "macos-x86_64"]
   script:
     - echo "platforma $PLATFORMA"
-    - TRIPLE=$(case $PLATFORMA in linux-x86_64) echo x86_64-unknown-linux-gnu;; linux-i386) echo i686-unknown-linux-gnu;; android-arm64) echo aarch64-linux-android;; android-arm) echo armv7-linux-androideabi;; windows-x86_64) echo x86_64-pc-windows-gnu;; macos-aarch64) echo aarch64-apple-darwin;; macos-x86_64) echo x86_64-apple-darwin;; esac)
+    - TRIPLE=$(case $PLATFORMA in linux-x86_64) echo x86_64-unknown-linux-gnu;; linux-aarch64) echo aarch64-unknown-linux-gnu;; linux-i386) echo i686-unknown-linux-gnu;; android-arm64) echo aarch64-linux-android;; android-arm) echo armv7-linux-androideabi;; windows-x86_64) echo x86_64-pc-windows-gnu;; macos-aarch64) echo aarch64-apple-darwin;; macos-x86_64) echo x86_64-apple-darwin;; esac)
     - rustup target add $TRIPLE
     - cd Programs/zlom && cargo check --target $TRIPLE
+
+# Assety release ARM64 (scripts/build-arm64-release.sh, docs:
+# docs/arm64-release.md). Job build-arm64-linux cross-kompiluje
+# linux-aarch64 na runnerze x86_64; macierz ma jeden wpis na cel
+# ARM64 budowalny w CI. Assety: dist/arm64/zlom-<wersja>-
+# linux-aarch64.tar.gz + .sha256 + SHA256SUMS.txt jako artifacts.
+# Start: tag (release) albo recznie z main (when: manual), zeby
+# zwykle pushy nie budowaly assetow. Workflow wyzej nadal
+# when: never, wiec do wlaczenia CI nic sie nie uruchamia.
+build-arm64-linux:
+  stage: build
+  image: rust:latest
+  interruptible: true
+  parallel:
+    matrix:
+      - CEL: ["linux-aarch64"]
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu file
+    - rustup target add aarch64-unknown-linux-gnu
+  script:
+    - bash scripts/build-arm64-release.sh --target $CEL --out dist/arm64
+    - ls -la dist/arm64 && cat dist/arm64/SHA256SUMS.txt
+  artifacts:
+    name: "zlom-arm64-$CI_COMMIT_REF_SLUG"
+    paths:
+      - dist/arm64/*.tar.gz
+      - dist/arm64/*.sha256
+      - dist/arm64/SHA256SUMS.txt
+    expire_in: 30 days
+
+# Asset termux-aarch64 buduje sie tylko natywnie w Termuxie na
+# telefonie (bionic); zadny runner GitLaba nim nie jest. Job jest
+# przygotowany pod wlasny runner zarejestrowany z Termuxa
+# (tag termux-aarch64) i startuje tylko recznie na tagu. Bez
+# takiego runnera asset robi sie na telefonie:
+#   bash scripts/build-arm64-release.sh --target termux-aarch64
+# i dolacza do release recznie razem z .sha256/SHA256SUMS.txt.
+build-arm64-termux:
+  stage: build
+  interruptible: true
+  tags: [termux-aarch64]
+  parallel:
+    matrix:
+      - CEL: ["termux-aarch64"]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: manual
+      allow_failure: true
+  script:
+    - bash scripts/build-arm64-release.sh --target $CEL --out dist/arm64
+    - ls -la dist/arm64 && cat dist/arm64/SHA256SUMS.txt
+  artifacts:
+    name: "zlom-arm64-termux-$CI_COMMIT_REF_SLUG"
+    paths:
+      - dist/arm64/*.tar.gz
+      - dist/arm64/*.sha256
+      - dist/arm64/SHA256SUMS.txt
+    expire_in: 30 days

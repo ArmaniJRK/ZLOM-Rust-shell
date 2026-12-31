@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Wspólna historia mux + dopełnianie ze stron man: `~/.zlom_history`
+  współdzielona przez panele/sesje mux i osobne powłoki — zapis i
+  przycinanie pod blokadą `flock` (`~/.zlom_history.lock`, chroni
+  też rename przy limicie), dedup kolejnych identycznych komend
+  między panelami, synchronizacja przed promptem dokłada cudze
+  wpisy bez restartu i nie cofa `history -c`
+  (`history_file::SharedHistory`). Dopełnianie Tab i duch
+  podpowiedzi generują kandydatów ze stron `man/*.1` (komendy,
+  subkomendy/podkomendy ze składni, flagi ze składni i OPCJI;
+  katalogi jak builtin `man`, cache odświeżany po edycji strony)
+  łączonych z ręcznymi tabelami `suggest.rs` jako fallbackiem.
+
 - ZLOM: dokładniejsze parsowanie i zgodność z bash. `trap` dla
   wszystkich łapalnych sygnałów + EXIT/ERR (nazwy, SIG-prefiks,
   numery; `trap ''` ignoruje, `trap -` zdejmuje, `trap -p/-l`),

@@ -231,7 +231,8 @@ fn print_help() {
     println!("W trybie interaktywnym wczytuje ~/.zlomrc (tylko własny,");
     println!("bez zapisu dla grupy/innych), potem wtyczki ~/.zlom/plugins/*.zlom");
     println!("(alfabetycznie, te same zasady zaufania; ZLOM_NO_PLUGINS=1 wyłącza),");
-    println!("historia w ~/.zlom_history (0600).");
+    println!("historia wspólna dla paneli mux w ~/.zlom_history (0600,");
+    println!("blokada flock, dedup kolejnych, limit ZLOM_HISTSIZE).");
     println!("Pluginy API 2.0: plugin list|search [zapytanie]|install <katalog|nazwa[@wersja]>");
     println!("                 plugin publish|fetch (rejestr SWAPSRV), enable|disable|info|run");
     println!("Narzędzia: zlom doctor [--json] [--fix] | watch <ścieżka> --exec KOMENDA");
@@ -242,8 +243,9 @@ fn print_help() {
     println!("  zlom mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux windows <nazwa> | mux kill <nazwa>");
     println!("                        multiplekser: sesje/okna/panele, kolory SGR, scrollback");
     println!("                        Ctrl-B %/\" podział, c/n/p/0-9 okna, [ scrollback, d detach");
-    println!("Edytor: inteligentne podpowiedzi (historia, subkomendy, flagi,");
-    println!("literówki; strzałka w prawo/End przyjmuje, Tab dopełnia,");
+    println!("Edytor: inteligentne podpowiedzi (historia, subkomendy i flagi");
+    println!("z tabel i stron man/*.1, literówki; strzałka w prawo/End");
+    println!("przyjmuje, Tab dopełnia,");
     println!("ZLOM_NO_SUGGEST=1 wyłącza), podświetlanie składni (ZLOM_NO_COLOR");
     println!("albo NO_COLOR wyłącza), Ctrl-R = szukanie w historii wstecz.");
     println!("Prompt: ZLOM_THEME=plain|color|minimal|atom, prawy prompt z godziną");
@@ -322,22 +324,16 @@ fn repl(unsafe_flag: bool) -> i32 {
         }
     }
 
-    // Trwała historia: wczytaj przy starcie REPL, dopisuj po każdej
-    // komendzie (0600, limit ZLOM_HISTSIZE).
+    // Trwała, wspólna historia: ~/.zlom_history (0600, limit
+    // ZLOM_HISTSIZE) współdzielona przez panele/sesje mux i osobne
+    // powłoki. Dopisywanie pod flockiem z dedupem kolejnych,
+    // synchronizacja przed promptem dokłada wpisy z innych paneli
+    // bez restartu (history_file::SharedHistory).
     let history_cap = history_file::histsize(shell.get_var("ZLOM_HISTSIZE"));
     let history_path = shell.get_var("HOME").map(history_file::history_path);
-    if let Some(path) = &history_path {
-        shell.history = history_file::load(path, history_cap);
-    }
-    let record_history = |shell: &mut Shell, entry: &str| {
-        shell.history.push(entry.to_string());
-        if shell.history.len() > history_cap {
-            shell.history.drain(..shell.history.len() - history_cap);
-        }
-        if let Some(path) = &history_path {
-            history_file::append(path, entry, history_cap);
-        }
-    };
+    let (mut shared_history, initial_history) =
+        history_file::SharedHistory::new(history_path, history_cap);
+    shell.history = initial_history;
 
     // REPL zbiera kontynuacje wielolinijkowe: dopóki wejście jest
     // niekompletne (parser::is_complete), dokłada linie z promptem PS2.
@@ -346,6 +342,11 @@ fn repl(unsafe_flag: bool) -> i32 {
     // dzielić stdin z REPL bez buforowania kradnącego dane.
     let mut buffer = String::new();
     loop {
+        if buffer.is_empty() {
+            // Wpisy z innych paneli mux/sesji pojawiają się w
+            // historii (góra/dół, Ctrl-R, duch, !!) bez restartu.
+            shared_history.sync(&mut shell.history);
+        }
         if let Some(code) = shell.should_exit {
             exec::run_exit_trap(&mut shell);
             return shell.should_exit.unwrap_or(code);
@@ -387,7 +388,7 @@ fn repl(unsafe_flag: bool) -> i32 {
                 if !buffer.trim().is_empty() {
                     // Urwane wejście na EOF: wykonaj, parser zgłosi błąd.
                     let line = std::mem::take(&mut buffer);
-                    record_history(&mut shell, &line.clone());
+                    shared_history.record(&mut shell.history, &line.clone());
                     audit::maybe_log(shell.get_var("ZLOM_AUDIT"), shell.get_var("HOME"), &line);
                     exec::run_line_expanded(&mut shell, &line);
                 }
@@ -412,7 +413,7 @@ fn repl(unsafe_flag: bool) -> i32 {
                 } else {
                     expand_history(&shell, &input)
                 };
-                record_history(&mut shell, &expanded.clone());
+                shared_history.record(&mut shell.history, &expanded.clone());
                 audit::maybe_log(
                     shell.get_var("ZLOM_AUDIT"),
                     shell.get_var("HOME"),

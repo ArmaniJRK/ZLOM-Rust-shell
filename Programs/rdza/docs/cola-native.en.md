@@ -52,7 +52,10 @@ Bare semver requirement or `crates:name@req[+feature,...]`.
 COLA fetches the crates.io sparse index, resolves versions with
 backtracking and feature unification, downloads `.crate` files,
 verifies SHA-256 against the index and builds the graph with
-rustc: proc-macros as dylibs via `--extern`, cargo-compatible
+rustc: proc-macros as dylibs via `--extern` (with an explicit
+`--extern proc_macro` like cargo), implicit features of
+optional dependencies and weak `dep?/feat` dependencies,
+cargo-compatible
 build scripts (CARGO_*/OUT_DIR/TARGET/HOST/PROFILE/
 CARGO_FEATURE_*/CARGO_CFG_* env, cargo:rustc-cfg/link-lib/
 link-search/env, rerun-if-changed, warning directives). Cache in
@@ -65,5 +68,52 @@ Ecosystem tools: test (unit + tests/*.rs), bench (benches/*.rs),
 fmt [--check], clippy with dependencies and flags after `--`,
 doc, doctor.
 
-Honest limits: one version per crate, dev-dependencies skipped,
-target cfg evaluated by simplified triple matching.
+## Several versions of one crate
+
+Like cargo: the resolver keeps one version per semver
+compatibility class (`^1.x` within the major, `^0.22.x`
+within the minor, `^0.0.x` exact patch only), so incompatible
+classes coexist in one graph — e.g. `base64 0.22` (rdza,
+reqwest) and `base64 0.23` (age, hyper-util) at once.
+Requirements in the same class unify to one version (features
+too, per version), and a conflict inside a class forces
+backtracking. Artifacts and rlib metadata are per (crate,
+version, features): `target/cola/deps-registry/
+libbase64-0.22.1.rlib` and `libbase64-0.23.1.rlib` link into
+one graph without collisions. Two versions directly in a
+project: rename one, e.g. `base64 = "^0.22"` and
+`base64_new = "crates:base64@^0.23"`. Versions from an
+existing `Cargo.lock` (duplicates included) are preferred.
+
+## Dev-dependencies
+
+dependencies {
+    pomoc = "path:../pomoc"
+}
+dev-dependencies {
+    tempfile = "^3"
+    pomoc = "path:../pomoc-dev"
+}
+
+The `dev-dependencies` block (same specs as `dependencies`:
+path/workspace/swapsrv/crates/bare semver) is built only for
+`cola test` and `cola bench` — in workspaces too, per member
+and for the root package. `build`, `run`, `check`, `doc` and
+`clippy` neither resolve nor build dev-dependencies, so a
+broken/missing dev dep cannot block a build. Normal and dev
+registry deps resolve in one graph (cargo-style unification),
+but dev externs are added only when compiling tests (unit
+tests in lib, `tests/*.rs`) and benches (`benches/*.rs`);
+lib and bins build without them. A dev dep with the same
+local name as a normal dep overrides it in tests (e.g. dev
+`base64 ^0.23` over normal `^0.22`) while the lib still links
+the normal one. Dependencies' own dev-dependencies (path and
+downloaded crates) are ignored, like cargo — only the built
+project root's count. The lockfile after `test`/`bench` also
+lists dev deps; after `build` only normal ones.
+
+Honest limits: target cfg evaluated by simplified triple
+matching; the same crate version as a normal and a build
+dependency shares one feature set (cargo builds separate
+units); examples (`examples/`) have no build command, so
+dev-dependencies do not cover them.

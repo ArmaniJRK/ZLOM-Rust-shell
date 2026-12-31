@@ -229,7 +229,12 @@ cargo test
 
 MOULD jest ósmym językiem Translations: frontend `.mould` -> IR
 (składnia nawiasów kwadratowych, kształty `mould`, manifest
-i capability w źródle, walidacja typów i uprawnień) oraz backend
+i capability w źródle, walidacja typów i uprawnień, moduły plikowe
+`import`/`use` z przestrzenią nazw i generyki użytkownika
+`fn ident[T][x: T]` monomorfizowane przed IR, więc działają dla
+każdego języka docelowego; programy `mould2*` z pliku rozwiązują
+importy względem katalogu pliku, API `translate_mould_file` /
+`translate_mould_with_modules`) oraz backend
 IR -> `.mould` (klasy bez metod emitowane jako kształty `mould`,
 capability wykryte z wywołań trafiają do manifestu w źródle).
 14 nowych programów: `mould2rust`, `mould2py`, `mould2kotlin`,

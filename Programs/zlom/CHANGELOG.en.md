@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Shared mux history + man-page completions: `~/.zlom_history` is
+  shared by mux panes/sessions and separate shells — writes and
+  trimming under an `flock` lock (`~/.zlom_history.lock`, also
+  covering the trim rename), consecutive identical commands
+  deduplicated across panes, and a sync before each prompt picks
+  up other panes' entries without a restart and does not undo
+  `history -c` (`history_file::SharedHistory`). Tab completion
+  and the ghost suggestion generate candidates from the
+  `man/*.1` pages (commands, subcommands/nested subcommands from
+  the synopsis, flags from the synopsis and OPTIONS; directories
+  as for the `man` builtin, cache refreshed when a page changes)
+  merged with the hand-written `suggest.rs` tables as fallback.
+
 - ZLOM: more precise parsing and bash conformance. `trap` for
   every catchable signal plus EXIT/ERR (names, SIG prefix, numbers;
   `trap ''` ignores, `trap -` removes, `trap -p/-l`), bash-style

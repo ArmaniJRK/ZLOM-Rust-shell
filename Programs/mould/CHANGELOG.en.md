@@ -1,5 +1,23 @@
 # MOULD Changelog
 
+## Unreleased
+- File modules: import geo; / import geo.punkt as p; loads
+  geo.mould or geo/mod.mould relative to the importing file (entry
+  directory tree only), geo.* namespace, use geo.Punkt; /
+  use geo.{...}; / use geo.*; unqualified, module let constants,
+  cycles and missing members as compile errors. mouldc compiles
+  from file; API: compile_file_to_rust,
+  compile_to_rust_with_modules, parse_file_with_info.
+- User generics like list[T]: fn ident[T][x: T] -> T,
+  mould Pudelko[T] { wartosc: T; }, inference and explicit type
+  arguments ident[int][42], type checking (inference conflicts,
+  argument/field/annotation/return compatibility, unknown types)
+  and monomorphization before the IR (ident__int, Pudelko__int,
+  geo__ident__int), 512-instance limit. Translations: the frontend
+  monomorphizes for every target language, mould2rust/mould2py
+  resolve imports from file, the MOULD backend emits the
+  monomorphized form.
+
 ## 0.1.1
 - Square brackets instead of parentheses: fn main[] { }, print[x],
   Punkt[20, 22]; legacy () accepted, formatter converts to [].
