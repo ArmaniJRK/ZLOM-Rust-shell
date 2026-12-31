@@ -1,10 +1,14 @@
 # ZLOM — a shell in Rust
 
 ZLOM is a bash/sh-like shell written entirely in Rust.
-Zero external dependencies — the only exception is this repository's
-own `translations` crate (`Translations/`, the `translate` builtin),
-so building `Programs/zlom` requires the `Translations/` directory
-in the repo. Signals, process groups and termios go through our own
+The shell itself has zero external dependencies — the only
+exceptions are this repository's own crates (`translations` from
+`Translations/` and `mould`), so building `Programs/zlom` requires
+those directories in the repo. That is the shell's independence,
+not the whole platform's: other components have their own
+requirements (RDZA/COLA alone uses crates.io crates, other programs
+have optional per-feature tools) — the full list is in
+[DEPENDENCIES.en.md](DEPENDENCIES.en.md). Signals, process groups and termios go through our own
 libc FFI (`Programs/zlom/src/sys.rs`), no `libc` crate — it builds
 offline anywhere cargo runs (Linux, Termux).
 
@@ -13,9 +17,9 @@ offline anywhere cargo runs (Linux, Termux).
 - `Programs/zlom` — ZLOM shell 0.6.0-alpha.2 (login shell `-l`/`--login`, as Termux after `chsh`) (smart suggestions, mux
   multiplexer, sandbox full/limits/off, Plugin API 2.0,
   Doctor/Watch/Session/Sysmon).
-- `Translations/` — code translators 0.3.0, 42 language2language
+- `Translations/` — code translators 0.4.0, 56 language2language
   programs, shared IR, type analysis, conformance tests.
-- `Programs/rdza` — RDZA 0.7.0 package manager like apt/pkg,
+- `Programs/rdza` — RDZA 0.7.0-alpha.1 package manager like apt/pkg,
   archives .deb/.tar.*/.zip/.rpm/.apk and more, autopsy and meth
   metadata analysis, COLA program in place of cargo/make.
 - `Programs/swapsrv` — SWAPSRV two-way module server (put/get),
@@ -59,8 +63,10 @@ offline anywhere cargo runs (Linux, Termux).
 - ZLOM automation: `cron`, `queue`, `notify` error notifications.
 - Wrapper modules via SWAPSRV: `zlom wrapper run <module>`,
   registration/heartbeat/IPC, local fallback. Docs: docs/wrappers.en.md.
-- `SECURITY.md` — security audit of all programs (2026-12-30),
-  `docs/audit.md` reports in each program.
+- `SECURITY.md` — security boundaries (what protects, and what
+  does not) and the audit of all programs, `docs/audit.md` reports.
+- [docs/architektura.en.md](docs/architektura.en.md) — program map,
+  responsibilities and module boundaries, CLI/index/IPC communication.
 - [DEPENDENCIES.en.md](DEPENDENCIES.en.md) — dependencies to install before building:
   Termux, Debian and Windows, optional tools per program.
   Polski: [DEPENDENCIES.md](DEPENDENCIES.md).
@@ -72,7 +78,7 @@ by rdza or cola get the `.rdza` extension by default (opt out with
 
 ## Programs/rdza — RDZA package manager
 
-`Programs/rdza/` holds RDZA 0.7.0, a package manager written
+`Programs/rdza/` holds RDZA 0.7.0-alpha.1, a package manager written
 entirely in Rust (binary `rdza`). It uses Translations
 automatically: an application package in Python, Kotlin, Node.js,
 C, C++ or Ruby is translated to Rust on install, compiled with
@@ -292,7 +298,7 @@ x=$(echo substitution); echo $((6*7))
 sleep 5 & jobs; fg
 translate --run program.py
 
-## Translations 0.3.0 — shared IR
+## Translations 0.4.0 — shared IR
 
 The translator covers a language subset, not full compatibility.
 IR 0.3.0: lists, dictionaries, indexing, for-each, IR-known
@@ -306,7 +312,7 @@ programs keep working.
 ## Auto-translation on language conflict
 
 The language-to-language commands (`py2rust`, `rust2py`, ... —
-42 programs from `Translations/`, every direction) run
+56 programs from `Translations/`, every direction) run
 automatically when a language conflict occurs, i.e. when you
 directly execute a foreign-language file:
 

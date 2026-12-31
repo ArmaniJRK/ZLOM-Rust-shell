@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Cleanup after review (documentation): security boundaries
+  stated plainly in SECURITY.md/.en.md (the guard is a brake,
+  not a sandbox; limits without system isolation; programs run
+  from the shell act with the user's privileges), INSPEKCJA.md
+  refreshed on current code with full tests of every program,
+  new docs/architektura.md/.en.md with module boundaries,
+  dependencies clarified per program in README and
+  DEPENDENCIES.md/.en.md (shell independence ≠ platform's),
+  README versions matching the manifests.
+
 - ZLOM 0.6.0-alpha.2: critical login-shell fix — `zlom -l`/
   `--login`, `-i`, `-lic` combinations, argv0 `-zlom` like
   bash/sh (Termux starts the default session shell with `-l`;

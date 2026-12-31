@@ -1,10 +1,13 @@
 # ZLOM — powłoka w Rust
 
 ZLOM to powłoka w stylu bash/sh, w całości napisana w Rust.
-Zero zależności zewnętrznych — jedyny wyjątek to własny crate
-`translations` z tego repozytorium (`Translations/`, builtin
-`translate`), więc budowanie `Programs/zlom` wymaga katalogu
-`Translations/` w repo. Sygnały, grupy procesów i termios idą przez
+Sama powłoka ma zero zależności zewnętrznych — jedyny wyjątek to
+własne crate'y z tego repozytorium (`translations` z `Translations/`
+i `mould`), więc budowanie `Programs/zlom` wymaga tych katalogów
+w repo. To niezależność samej powłoki, nie całej platformy:
+pozostałe komponenty mają własne wymagania (RDZA/COLA jako jedyna
+ma crate'y z crates.io, inne programy narzędzia opcjonalne per
+funkcja) — pełna lista w [DEPENDENCIES.md](DEPENDENCIES.md). Sygnały, grupy procesów i termios idą przez
 własne FFI do libc (`Programs/zlom/src/sys.rs`), bez crate'a `libc` —
 buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 
@@ -14,12 +17,12 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
 - `Programs/zlom` — powłoka ZLOM 0.6.0-alpha.2 (powłoka logowania `-l`/`--login`, jak Termux po `chsh`) (inteligentne podpowiedzi,
   multiplekser mux, sandbox full/limits/off, Plugin API 2.0,
   Doctor/Watch/Session/Sysmon).
-- `Translations/` — tłumacze kodu 0.3.0, 42 programy język2język,
+- `Translations/` — tłumacze kodu 0.4.0, 56 programów język2język,
   wspólny IR, analiza typów, testy zgodności wyników.
-- `Programs/rdza` — RDZA 0.7.0, menedżer pakietów jak apt/pkg,
+- `Programs/rdza` — RDZA 0.7.0-alpha.1, menedżer pakietów jak apt/pkg,
   archiwa .deb/.tar.*/.zip/.rpm/.apk i inne, autopsy i meth
   (analiza metadata), program COLA w miejscu cargo/make.
-- `Programs/mould` — MOULD 0.1.0, język programowania środowiska:
+- `Programs/mould` — MOULD 0.1.1, język programowania środowiska:
   pliki `.mould`, kompilator `mouldc` do Rusta przez IR Translations,
   kształty `mould` formowane w structy/klasy, capability deklarowane
   w kodzie, manifest `.rdza` w źródle
@@ -66,8 +69,10 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   indeksu Termuxa w RDZA, `mouldc repl`, tłumacze ze stdin
   pipe (`echo kod | py2rust --run`, `-o -` na stdout).
 
-- `SECURITY.md` — audyt bezpieczeństwa wszystkich programów
-  (2026-12-30), raporty `docs/audit.md` w każdym programie.
+- `SECURITY.md` — granice bezpieczeństwa (co chroni, a czego nie)
+  i audyt wszystkich programów, raporty `docs/audit.md` w każdym programie.
+- [docs/architektura.md](docs/architektura.md) — mapa programów,
+  odpowiedzialność i granice modułów, komunikacja przez CLI/index/IPC.
 - [DEPENDENCIES.md](DEPENDENCIES.md) — lista zależności do zainstalowania przed
   budowaniem: Termux, Debian i Windows, narzędzia opcjonalne
   per program. English: [DEPENDENCIES.en.md](DEPENDENCIES.en.md).
@@ -114,7 +119,7 @@ Kod mieszka w katalogu `Programs/zlom/`.
 
 ## Programs/rdza — menedżer pakietów RDZA
 
-W `Programs/rdza/` mieszka RDZA 0.7.0, menedżer pakietów
+W `Programs/rdza/` mieszka RDZA 0.7.0-alpha.1, menedżer pakietów
 w całości w Rust (binarka `rdza`). Korzysta automatycznie
 z Translations: pakiet aplikacji w Pythonie, Kotlinie, Node.js,
 C, C++ albo Ruby przy instalacji jest sam tłumaczony na Rust,
@@ -316,7 +321,7 @@ x=$(echo podstawienie); echo $((6*7))
 sleep 5 & jobs; fg
 translate --run program.py
 
-## Translations 0.3.0 — wspólny IR
+## Translations 0.4.0 — wspólny IR
 
 Translator to podzbiór języków, nie pełna kompatybilność. IR 0.3.0:
 listy, słowniki, indeksowanie, for-each, metody znane IR, funkcje
@@ -324,11 +329,11 @@ matematyczne, podstawowe try/except/throw; analiza typów (element
 listy, klucz/wartość słownika, promocja int+float, typy zwracane);
 błędy z linią, kolumną i nazwą konstrukcji; testy zgodności wyników
 wykonywania (`tests/conformance.rs`) i macierz kompatybilności
-w `Translations/README.md`. 42 programy język2język działają dalej.
+w `Translations/README.md`. 56 programów język2język działa dalej.
 
 ## Auto-tłumaczenie przy konflikcie języka
 
-Komendy język2język (`py2rust`, `rust2py`, ... — 42 programy
+Komendy język2język (`py2rust`, `rust2py`, ... — 56 programów
 z `Translations/`, każdą stronę) uruchamiają się automatycznie,
 gdy występuje konflikt języka, to znaczy gdy bezpośrednio
 uruchamiasz plik obcego języka:

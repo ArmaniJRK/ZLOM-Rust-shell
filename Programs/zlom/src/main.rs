@@ -407,7 +407,7 @@ fn print_help() {
     println!("                        (nigdy ciche obniżenie do limits); limits = limity");
     println!("                        zasobów/timeout; off = jawny brak piaskownicy.");
     println!("                        Domyślny tryb: config sandbox.mode / ZLOM_SANDBOX_MODE");
-    println!("                        UWAGA: to nie izolacja namespace — skrypt działa");
+    println!("                        UWAGA: limits to nie izolacja namespace — skrypt działa");
     println!("                        jako Ty, w bieżącym katalogu, z dostępem do plików");
     println!("                        i sieci; limity chronią przed zawieszeniem/zalaniem,");
     println!("                        nie przed złośliwym kodem (użyj konta/kontenera/VM)");

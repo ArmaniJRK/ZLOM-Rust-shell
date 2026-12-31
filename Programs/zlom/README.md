@@ -146,8 +146,10 @@ niedostępne `full` (np. Termux/Android) to jasny błąd i skrypt
 nie startuje — nigdy ciche obniżenie do `limits`. `limits` =
 timeout, limity zasobów i opcjonalny czysty env, bez izolacji
 plików/sieci. `off` = jawny brak piaskownicy. Strażnik
-destrukcyjnych komend jest pasem bezpieczeństwa, nie sandboxem.
-Szczegóły: [docs/audit.md](docs/audit.md).
+destrukcyjnych komend jest pasem bezpieczeństwa, nie sandboxem:
+programy uruchamiane z powłoki działają z uprawnieniami
+użytkownika i powłoka ich nie izoluje. Tabela granic:
+[../../SECURITY.md](../../SECURITY.md). Szczegóły: [docs/audit.md](docs/audit.md).
 
 Narzędzia:
 

@@ -145,8 +145,10 @@ only, only the script file visible, no network; unavailable
 does not run — never a silent downgrade to `limits`. `limits` =
 timeout, resource limits and optional clean env, no file/network
 isolation. `off` = explicit no sandbox. The destructive-command
-guard is a seatbelt, not a sandbox. Details:
-[docs/audit.md](docs/audit.md).
+guard is a seatbelt, not a sandbox: programs run from the shell
+act with the user's privileges and the shell does not isolate
+them. Boundary table: [../../SECURITY.en.md](../../SECURITY.en.md).
+Details: [docs/audit.md](docs/audit.md).
 
 Tools:
 

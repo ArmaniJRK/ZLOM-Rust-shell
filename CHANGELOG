@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Porządki po krytyce (dokumentacja): granice bezpieczeństwa
+  wprost w SECURITY.md/.en.md (strażnik to hamulec, nie sandbox;
+  limits bez izolacji systemowej; programy z powłoki działają
+  z uprawnieniami użytkownika), INSPEKCJA.md odświeżona na
+  bieżącym kodzie z pełnymi testami wszystkich programów,
+  nowy docs/architektura.md/.en.md z granicami modułów,
+  zależności doprecyzowane per program w README i
+  DEPENDENCIES.md/.en.md (niezależność powłoki ≠ platformy),
+  wersje w README zgodne z manifestami.
+
 - ZLOM 0.6.0-alpha.2: krytyczna poprawka powłoki logowania —
   `zlom -l`/`--login`, `-i`, kombinacje `-lic`, argv0 `-zlom`
   jak bash/sh (Termux woła domyślną powłokę sesji z `-l`;

@@ -1,7 +1,26 @@
-# Bezpieczeństwo — audyt 2026-12-30
+# Bezpieczeństwo — granice i audyt
 
 Pełne raporty: Programs/zlom/docs/audit.md, Programs/rdza/docs/audit.md,
 Programs/swapsrv/docs/audit.md, Translations/docs/audit.md.
+Mapa odpowiedzialności programów: [docs/architektura.md](docs/architektura.md).
+
+## Granice bezpieczeństwa — co chroni, a czego NIE
+
+| Mechanizm | Co daje | Czego NIE zapewnia |
+|---|---|---|
+| Strażnik destrukcyjnych komend (ZLOM) | hamulec przed pomyłką: pyta/ostrzega przy `rm -rf /`, `mkfs`, `dd of=/dev/...` i podobnych prostych komendach po ekspansji | NIE jest piaskownicą; nie widzi wnętrza skryptów ani cudzych programów; program uruchomiony z powłoki działa z uprawnieniami użytkownika i może zrobić wszystko, co użytkownik |
+| `--sandbox=full` | izolacja namespace/chroot/seccomp (ZLOM własna, RDZA bubblewrap), gdy platforma pozwala; niedostępna = jasny błąd, nigdy ciche obniżenie | NIE działa zwykle w Termuxie/Androidzie (SELinux); nie chroni przed błędami samego mechanizmu namespace; dotyczy tylko skryptów/buildów objętych flagą, nie całej sesji |
+| `--sandbox=limits` | rlimity zasobów, timeout, czyste środowisko na życzenie | NIE zapewnia izolacji systemowej: ten sam użytkownik, system plików i sieć; kod widzi i może zmieniać pliki użytkownika |
+| `--sandbox=off` | jawny brak ograniczeń, świadomy wybór | niczego nie ogranicza |
+| Pluginy ZLOM (uprawnienia w manifeście) | deklarowane fs_read/fs_write/network/exec/env, walidacja, `sandbox = "full\|limits\|off"` per plugin | plugin native `.so` z `--trust-native` działa bez izolacji w procesie powłoki; uprawnienia pluginów Python/Rust egzekwuje shim/sandbox, nie jądro, o ile nie wybrano `full` |
+| Wrappery SWAPSRV | manifest, capabilities, token i zgoda na publikację, index tylko z loopback | wrapper to zwykły program użytkownika; capabilities są deklaracją i kontraktem, nie wymuszeniem jądra |
+| SWAPSRV | bind localhost domyślnie, token zapisu, SHA-256 modułów, limity i rate limit | HTTP bez TLS: token czytelny w sieci lokalnej, jeśli wystawisz serwer poza localhost; indeks modułów TOFU bez podpisu kluczem zaufanym |
+| zlom-ai (audyt, strażnik CX80) | offline heurystyki: werdykty OK/WARN/BLOCK, testy modułów, metadata binarek (meth), podsumowania ClamAV/auditd/Wazuh/OpenDKIM | NIE jest antywirusem, SIEM ani sandboxem; skan wzorców da się obejść; jakość zależy od narzędzi i reguł, które podsumowuje |
+| `translate --run`, `cola run`, auto-tłumaczenie | prywatny katalog tymczasowy 0700, ostrzeżenie przed uruchomieniem | przetłumaczony/zbudowany kod działa z uprawnieniami użytkownika; to nie jest izolacja |
+
+Zasada ogólna: powłoka nie potrafi odizolować programów, które
+uruchamia. Izolację daje tylko `--sandbox=full` tam, gdzie
+platforma na nią pozwala, i tylko dla objętego nią skryptu/builda.
 
 ## Sandbox: wybór użytkownika
 `--sandbox=full|limits|off` w ZLOM-ie i RDZA/COLA (też config/env).

@@ -14,7 +14,24 @@ still run and the feature reports a clear error with an install hint.
 | Rust stable ≥ 1.85 (`rustc` + `cargo`) | every program | `rust-toolchain.toml` in the repo: `stable` channel, `rustfmt` and `clippy` components. ZLOM/SWAPSRV declare `rust-version = 1.75`, RDZA/COLA 1.85 — build the whole tree on ≥ 1.85. Once rebuilt, COLA builds and tests without cargo, but `rustc` is still required. |
 | C linker (`cc`/`clang`/`gcc`) | linking Rust binaries | `clang` on Termux, `build-essential` on Debian, MSVC Build Tools on Windows. |
 | `git` | cloning the repo, pushes, git branch in the ZLOM prompt, `cola`/`rdza` repo operations | an unpacked zip builds without git. |
-| Network on the first RDZA/COLA build | crates.io dependencies | RDZA is the only program with external dependencies: `flate2`, `reqwest` (rustls, no OpenSSL), `semver`, `serde`, `serde_json`, `sha2`, `tar`, `crossterm`, `base64`, `ed25519-dalek`, `age`, `rpassword` (+ `tempfile` for tests). ZLOM, Translations, MOULD and SWAPSRV have zero external dependencies (only this repo's own crates) and build offline. |
+| Network on the first RDZA/COLA build | crates.io dependencies | RDZA is the only program with external dependencies: `flate2`, `reqwest` (rustls, no OpenSSL), `semver`, `serde`, `serde_json`, `sha2`, `tar`, `crossterm`, `base64`, `ed25519-dalek`, `age`, `rpassword` (+ `tempfile` for tests). Every other program has zero external dependencies (only this repo's own crates: `translations`, `mould`) and builds offline — per-program table below. |
+
+## External crates per program (from Cargo.toml manifests)
+
+Freedom from external crates holds per program, not for the
+"platform" as a whole: RDZA/COLA has crates.io dependencies, the
+rest only this repo's own crates.
+
+| Program | Version | External crates | Own crates from this repo |
+|---|---|---|---|
+| ZLOM (`Programs/zlom`) | 0.6.0-alpha.2 | none | translations, mould |
+| RDZA/COLA (`Programs/rdza`) | 0.7.0-alpha.1 | flate2, reqwest (rustls), semver, serde, serde_json, sha2, tar, crossterm, base64, ed25519-dalek, age, rpassword (+ tempfile in tests) | translations, mould |
+| Translations | 0.4.0 | none | — |
+| MOULD (`Programs/mould`) | 0.1.1 | none | translations |
+| SWAPSRV (`Programs/swapsrv`) | 0.2.0 | none | translations, mould |
+| CX80 (`Programs/cx80`) | 0.3.0 | none | translations, mould |
+| ZLOM-AI (`Programs/zlom-ai`) | 0.2.2 | none | translations, mould |
+| ZLOM-EDIT/PROC/DB/DEV/USB/CLOVER | 0.1.0 | none | translations, mould |
 
 ## Termux (Android, phone)
 
@@ -98,9 +115,10 @@ sudo apt install cmake ninja-build flatpak snapd
 
 ## Windows
 
-Windows support is **compile-checked, not hardware-tested**: all 5
-projects pass `cargo check` for `x86_64-pc-windows-gnu`, but nobody
-has run them on real Windows yet. The REPL, scripts, PATH/PATHEXT and
+Windows support is **compile-checked, not hardware-tested**: the
+main programs (ZLOM, RDZA/COLA, Translations, MOULD, SWAPSRV, CX80,
+ZLOM-AI) have passed `cargo check` for `x86_64-pc-windows-gnu` in
+successive packages, but nobody has run them on real Windows yet. The REPL, scripts, PATH/PATHEXT and
 jobs go through WinAPI; **mux, TUI and the sandbox degrade with a
 clear error (126)**, never silently — an honest limit, not a hidden
 failure.
@@ -139,10 +157,7 @@ with `serial plink`.
 | ZLOM / COLA | `heimdall` | Samsung flashing (download mode, PIT) |
 | ZLOM / COLA | `usb_modeswitch`, `lsusb` (usbutils) | USB modem switching, USB listing |
 | ZLOM / COLA | `plink`/`putty`, `picocom`/`minicom`/`screen` | SSH and serial terminal |
-<<<<<<< HEAD
 | COLA | `e2fsprogs` (mke2fs/debugfs) | ext4 images only: `cola img --fs ext4`, `rdza install` of an ext4 image; FAT/ISO native |
-=======
->>>>>>> f2f7aa41d8ed64f9a58de1b1e9b3cbdf63e774ec0fa62fa945ff862e0fb3c961
 | COLA | `cargo-apk` + Android SDK/NDK | `cola apk build/check` (APK in Rust); `cola apk install/run` adds `adb` |
 | COLA | `make`, `cmake` (+ `ninja`), `npm`/`node`, `gradle`, `python3` | build backends for other people's projects |
 | RDZA | `bzip2`, `xz`, `zstd`, `lz4` | `.tar.bz2/.xz/.zst/.lz4` archives and single files |
@@ -154,6 +169,10 @@ with `serial plink`.
 | Translations | `python3`, `node`, `ruby`, `cc`, `c++` | `--run` for py/node/ruby/c/cpp targets; Rust and MOULD targets need `rustc`/`mouldc`; Kotlin `--run` reports a clear error (no runtime) |
 | MOULD | `rustc` | `mouldc build/run` compiles through Rust |
 | SWAPSRV | `rustc` | validating/compiling MOULD modules before publishing |
+| CX80 | `rustc`, `zlom-ai` in PATH | execution via compilation to Rust; the `--require-ai` guard needs zlom-ai |
+| ZLOM-AI | `cargo`/`cola`, `clamscan`, `auditctl`, Wazuh, OpenDKIM | module tests and security audit; a missing tool = SKIP, not failure; ollama optional, loopback only |
+| ZLOM-EDIT/PROC/DB/DEV/USB | `git` (dev), system tools per feature | a missing tool = clear feature error, the program still runs |
+| ZLOM-CLOVER | none | offline demo game, virtual credits |
 | repo (dev) | `gh`, `glab` | creating GitHub/GitLab releases |
 | repo (dev) | `python3` | `scripts/gen-man.py`, `scripts/termux-to-rdza-index.py` |
 

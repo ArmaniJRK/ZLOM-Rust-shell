@@ -14,7 +14,24 @@ funkcja zgłasza jasny błąd z podpowiedzią instalacji.
 | Rust stable ≥ 1.85 (`rustc` + `cargo`) | wszystkie programy | `rust-toolchain.toml` w repo: kanał `stable`, komponenty `rustfmt` i `clippy`. ZLOM/SWAPSRV deklarują `rust-version = 1.75`, RDZA/COLA 1.85 — całość buduj na ≥ 1.85. COLA po przebudowaniu buduje i testuje bez cargo, ale `rustc` nadal jest potrzebny. |
 | Linker C (`cc`/`clang`/`gcc`) | linkowanie binarek Rust | w Termuxie daje go `clang`, na Debianie `build-essential`, na Windows MSVC Build Tools. |
 | `git` | pobranie repo, pushe, gałąź w promptcie ZLOM-a, `cola`/`rdza` operacje na repo | bez gita zbudujesz z rozpakowanego zipa. |
-| Sieć przy pierwszym buildzie RDZA/COLA | crate'y z crates.io | RDZA jako jedyna ma zależności zewnętrzne: `flate2`, `reqwest` (rustls, bez OpenSSL), `semver`, `serde`, `serde_json`, `sha2`, `tar`, `crossterm`, `base64`, `ed25519-dalek`, `age`, `rpassword` (+ `tempfile` w testach). ZLOM, Translations, MOULD i SWAPSRV mają zero zależności zewnętrznych (tylko własne crate'y z repo) i budują się offline. |
+| Sieć przy pierwszym buildzie RDZA/COLA | crate'y z crates.io | RDZA jako jedyna ma zależności zewnętrzne: `flate2`, `reqwest` (rustls, bez OpenSSL), `semver`, `serde`, `serde_json`, `sha2`, `tar`, `crossterm`, `base64`, `ed25519-dalek`, `age`, `rpassword` (+ `tempfile` w testach). Wszystkie pozostałe programy mają zero zależności zewnętrznych (tylko własne crate'y z repo: `translations`, `mould`) i budują się offline — tabela per program niżej. |
+
+## Crate'y zewnętrzne per program (z manifestów Cargo.toml)
+
+Niezależność od crate'ów zewnętrznych dotyczy każdego programu
+z osobna, nie „platformy" jako całości: RDZA/COLA ma zależności
+z crates.io, reszta tylko własne crate'y z tego repo.
+
+| Program | Wersja | Crate'y zewnętrzne | Własne crate'y z repo |
+|---|---|---|---|
+| ZLOM (`Programs/zlom`) | 0.6.0-alpha.2 | brak | translations, mould |
+| RDZA/COLA (`Programs/rdza`) | 0.7.0-alpha.1 | flate2, reqwest (rustls), semver, serde, serde_json, sha2, tar, crossterm, base64, ed25519-dalek, age, rpassword (+ tempfile w testach) | translations, mould |
+| Translations | 0.4.0 | brak | — |
+| MOULD (`Programs/mould`) | 0.1.1 | brak | translations |
+| SWAPSRV (`Programs/swapsrv`) | 0.2.0 | brak | translations, mould |
+| CX80 (`Programs/cx80`) | 0.3.0 | brak | translations, mould |
+| ZLOM-AI (`Programs/zlom-ai`) | 0.2.2 | brak | translations, mould |
+| ZLOM-EDIT/PROC/DB/DEV/USB/CLOVER | 0.1.0 | brak | translations, mould |
 
 ## Termux (Android, telefon)
 
@@ -98,9 +115,10 @@ sudo apt install cmake ninja-build flatpak snapd
 ## Windows
 
 Wsparcie Windows jest **compile-checked, nie testowane na sprzęcie**:
-wszystkie 5 projektów przechodzi `cargo check` dla
-`x86_64-pc-windows-gnu`, ale nikt jeszcze nie uruchamiał ich na
-prawdziwym Windows. REPL, skrypty, PATH/PATHEXT i zadania działają
+główne programy (ZLOM, RDZA/COLA, Translations, MOULD, SWAPSRV,
+CX80, ZLOM-AI) przechodziły `cargo check` dla
+`x86_64-pc-windows-gnu` w kolejnych paczkach, ale nikt jeszcze nie
+uruchamiał ich na prawdziwym Windows. REPL, skrypty, PATH/PATHEXT i zadania działają
 przez WinAPI; **mux, TUI i sandbox degradują jasnym błędem (126)**,
 nigdy cicho — to uczciwy limit, nie ukryta awaria.
 
@@ -138,10 +156,7 @@ w `serial plink`.
 | ZLOM / COLA | `heimdall` | flash Samsung (download mode, PIT) |
 | ZLOM / COLA | `usb_modeswitch`, `lsusb` (usbutils) | przełączanie modemów USB, lista USB |
 | ZLOM / COLA | `plink`/`putty`, `picocom`/`minicom`/`screen` | SSH i terminal serial |
-<<<<<<< HEAD
 | COLA | `e2fsprogs` (mke2fs/debugfs) | tylko obrazy ext4: `cola img --fs ext4`, `rdza install` obrazu ext4; FAT/ISO natywnie |
-=======
->>>>>>> f2f7aa41d8ed64f9a58de1b1e9b3cbdf63e774ec0fa62fa945ff862e0fb3c961
 | COLA | `cargo-apk` + Android SDK/NDK | `cola apk build/check` (APK w Rust); `cola apk install/run` dokłada `adb` |
 | COLA | `make`, `cmake` (+ `ninja`), `npm`/`node`, `gradle`, `python3` | backendy budowania cudzych projektów |
 | RDZA | `bzip2`, `xz`, `zstd`, `lz4` | archiwa `.tar.bz2/.xz/.zst/.lz4` i pojedyncze pliki |
@@ -153,6 +168,10 @@ w `serial plink`.
 | Translations | `python3`, `node`, `ruby`, `cc`, `c++` | `--run` dla celu py/node/ruby/c/cpp; cel Rust i MOULD potrzebują `rustc`/`mouldc`; Kotlin `--run` zgłasza jasny błąd (brak runtime'u) |
 | MOULD | `rustc` | `mouldc build/run` kompiluje przez Rust |
 | SWAPSRV | `rustc` | walidacja/kompilacja modułów MOULD przed publikacją |
+| CX80 | `rustc`, `zlom-ai` w PATH | wykonanie przez kompilację do Rusta; strażnik `--require-ai` wymaga zlom-ai |
+| ZLOM-AI | `cargo`/`cola`, `clamscan`, `auditctl`, Wazuh, OpenDKIM | testy modułów i audyt bezpieczeństwa; brak narzędzia = SKIP, nie porażka; ollama opcjonalnie tylko loopback |
+| ZLOM-EDIT/PROC/DB/DEV/USB | `git` (dev), narzędzia systemowe per funkcja | brak narzędzia = jasny błąd funkcji, program działa |
+| ZLOM-CLOVER | brak | gra demo offline, wirtualne kredyty |
 | repo (dev) | `gh`, `glab` | tworzenie release'ów na GitHubie/GitLabie |
 | repo (dev) | `python3` | `scripts/gen-man.py`, `scripts/termux-to-rdza-index.py` |
 
