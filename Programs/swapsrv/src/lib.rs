@@ -7,11 +7,13 @@
 
 pub mod audit;
 pub mod format;
+pub mod index;
 pub mod limits;
 pub mod mould_core;
 pub mod platform;
 pub mod replication;
 pub mod sha256;
+pub mod swapsrv_autostart;
 
 use limits::{Identity, RateLimiter};
 pub use limits::{Limits, UserAccount};
@@ -42,6 +44,11 @@ pub struct Config {
     pub limits: Limits,
     /// Endpoint manifestu replikacji `GET /replication/manifest`.
     pub replication: bool,
+    /// Katalog manifestów wrapperów do indexu (Programs/wrappers).
+    pub wrappers: Option<PathBuf>,
+    /// Autostart serwera przy starcie programów ekosystemu
+    /// (domyślnie true; `swapsrv autostart off` zapisuje false).
+    pub autostart: bool,
 }
 
 impl Default for Config {
@@ -59,6 +66,8 @@ impl Default for Config {
             users: Vec::new(),
             limits: Limits::default(),
             replication: true,
+            wrappers: None,
+            autostart: true,
         }
     }
 }
@@ -91,6 +100,8 @@ impl Config {
                     "require_signature",
                     "audit_log",
                     "replication",
+                    "wrappers",
+                    "autostart",
                 ],
                 "limits" => &[
                     "rate_per_minute",
@@ -155,6 +166,14 @@ impl Config {
             }
             if let Some(v) = get_bool_checked(s, "replication")? {
                 cfg.replication = v;
+            }
+            if let Some(v) = get_str_checked(s, "wrappers")? {
+                if !v.is_empty() {
+                    cfg.wrappers = Some(PathBuf::from(v));
+                }
+            }
+            if let Some(v) = get_bool_checked(s, "autostart")? {
+                cfg.autostart = v;
             }
         }
         // limits { rate_per_minute = 120 quota_bytes = ... } — domyślne
@@ -1207,7 +1226,7 @@ fn respond(
     extra: &[(&str, String)],
 ) {
     let mut head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nServer: swapsrv\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'\r\nCache-Control: no-store\r\n",
         body.len()
     );
     for (k, v) in extra {
@@ -1278,6 +1297,9 @@ fn identity(cfg: &Config, req: &Request) -> Option<Identity> {
 pub struct ServerState {
     limiter: RateLimiter,
     upload_lock: std::sync::Mutex<()>,
+    /// Cache indexu: (odcisk źródeł, index). Odświeżany, gdy
+    /// manifesty wrapperów albo lista modułów się zmienią.
+    index_cache: std::sync::Mutex<Option<(String, index::Index)>>,
 }
 
 impl ServerState {
@@ -1285,6 +1307,7 @@ impl ServerState {
         ServerState {
             limiter: RateLimiter::new(),
             upload_lock: std::sync::Mutex::new(()),
+            index_cache: std::sync::Mutex::new(None),
         }
     }
 }
@@ -1406,6 +1429,24 @@ fn send_artifact(
     let _ = std::io::copy(&mut file, stream);
 }
 
+/// Index z cache (odświeżanie po zmianie manifestów/modułów).
+fn cached_index(cfg: &Config, state: &ServerState) -> index::Index {
+    let wrappers = index::find_wrappers_dir(cfg.wrappers.as_deref());
+    let fingerprint = index::index_fingerprint(&cfg.root, wrappers.as_deref());
+    if let Ok(cache) = state.index_cache.lock() {
+        if let Some((fp, idx)) = cache.as_ref() {
+            if *fp == fingerprint {
+                return idx.clone();
+            }
+        }
+    }
+    let idx = index::build_index(&cfg.root, wrappers.as_deref());
+    if let Ok(mut cache) = state.index_cache.lock() {
+        *cache = Some((fingerprint, idx.clone()));
+    }
+    idx
+}
+
 fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
     let Some(req) = read_request(stream, cfg) else {
         respond(
@@ -1486,6 +1527,54 @@ fn handle(cfg: &Config, state: &ServerState, stream: &mut TcpStream) {
             &format!("rate-limit {} {} key={rate_key}", req.method, path),
         );
         rate_limited(stream, retry, "requests");
+        return;
+    }
+
+    // GET /health i GET /index — autostart/index programów.
+    // Odczyt lokalny bez tokenu tylko z loopback; spoza loopback
+    // obowiązuje normalna autoryzacja tokenem. Index nie zawiera
+    // sekretów ani ścieżek domowych.
+    if req.method == "GET" && (seg == ["health"] || seg == ["index"]) {
+        let peer_loopback = peer
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+        if !peer_loopback && id.is_none() {
+            audit(cfg, &format!("auth-fail GET /{}", seg[0]));
+            respond(
+                stream,
+                "401 Unauthorized",
+                "text/plain",
+                b"token required\n",
+                &[],
+            );
+            return;
+        }
+        let idx = cached_index(cfg, state);
+        if seg == ["health"] {
+            let body = format!(
+                "{{\"server\":\"swapsrv\",\"status\":\"ok\",\"version\":\"{}\",\"bind\":\"{}\",\"index_programs\":{},\"index_wrappers\":{},\"index_modules\":{}}}",
+                env!("CARGO_PKG_VERSION"),
+                json_escape(&cfg.bind),
+                idx.programs.len(),
+                idx.wrappers.len(),
+                idx.modules.len()
+            );
+            respond(stream, "200 OK", "application/json", body.as_bytes(), &[]);
+            return;
+        }
+        let filtered = index::filter_index(
+            &idx,
+            qparam("capability").as_deref(),
+            qparam("search").as_deref(),
+        );
+        if qparam("format").as_deref() == Some("rdza") {
+            let body = index::index_rdza(&filtered);
+            respond(stream, "200 OK", "text/plain", body.as_bytes(), &[]);
+        } else {
+            let body = index::index_json(&filtered);
+            respond(stream, "200 OK", "application/json", body.as_bytes(), &[]);
+        }
         return;
     }
 

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Small security/audit package: zlom-ai 0.2.1 as the auditing
+  app (audit all/security/modules, trend, history, periodic
+  schedule off by default: ZLOM cron/systemd/daemon) + SWAPSRV
+  0.2.0 with autostart on ecosystem program start and a
+  program/module index (GET /index, swapsrv index, cx80 index,
+  zlom wrapper discover via the index). Docs:
+  docs/zlom-ai-audyt.en.md.
+
+- ZLOM-AI 0.2.1: security modules in the testing app —
+  ClamAV (offline scan, explicit quarantine), auditd (Linux
+  Audit read-only, ZLOM rules), Wazuh (local files/alerts
+  without API, XML rules) and OpenDKIM (offline DKIM
+  config/header, DNS only with --dns; assumption
+  "OpenDKM" = OpenDKIM). Test apps clamav-smoke/audit-smoke/
+  wazuh-smoke/opendkim-smoke; SKIP without tools is not a
+  test-all failure.
+
 - CX80 0.2.0 as an engine with 8 language cores
   (src/cores/{rust,mould,python,kotlin,node,c,cpp,ruby}.rs:
   syntax rules, detection, parse/emit/check, 42 snippet),

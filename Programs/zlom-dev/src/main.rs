@@ -250,6 +250,7 @@ fn run(cli: Cli) -> u8 {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    zlom_dev::swapsrv_autostart::ensure_for_args(&argv, "zlom-dev");
     let code = match parse_cli(&argv) {
         Ok(cli) => run(cli),
         Err(e) => usage_error(&e, argv.iter().any(|a| a == "--json")),

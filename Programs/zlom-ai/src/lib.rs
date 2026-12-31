@@ -12,14 +12,23 @@
 //! Rdzeń MOULD obok (`mould_core`, wzorzec swapsrv): parser/kompilator
 //! języka MOULD + Translations, komenda `zlom-ai mould check|info|emit|run`.
 
+pub mod audit;
+pub mod auditd;
+pub mod clamav;
 pub mod config;
 pub mod doctor;
 pub mod explain;
+pub mod fixer;
 pub mod history;
 pub mod knowledge;
+pub mod learning;
 pub mod mould_core;
 pub mod ollama;
+pub mod opendkim;
 pub mod suggest;
+pub mod swapsrv_autostart;
+pub mod tester;
+pub mod wazuh;
 
 pub use config::{
     check_model_file, default_history_path, validate_ollama_url, Config, Lang, ModelInfo,

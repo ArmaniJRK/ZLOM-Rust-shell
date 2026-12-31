@@ -7,6 +7,7 @@
 //! merge/stash/...) nie są wystawiane w ogóle.
 
 pub mod mould_core;
+pub mod swapsrv_autostart;
 pub mod project;
 pub mod runner;
 

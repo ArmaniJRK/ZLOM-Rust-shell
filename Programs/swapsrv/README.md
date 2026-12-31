@@ -217,3 +217,33 @@ na localhost), pola w `user {}` je nadpisują. Brak pola = bez limitu.
   symlinkami opiera się na sprawdzeniu `symlink_metadata` przed
   zapisem (słabsza, możliwy wyścig TOCTOU), a klient `--run`
   szuka programów z `.exe` w absolutnych wpisach PATH.
+
+## Autostart i index programów/modułów (0.2.0)
+
+Serwer uruchamia się sam przy starcie któregokolwiek programu
+ekosystemu (zlom, cx80, rdza, cola, mouldc, translate, zlom-ai,
+zlom-edit/proc/db/dev/usb): wspólny moduł `swapsrv_autostart`
+robi health-check 127.0.0.1:7421 (krótki timeout) i przy braku
+serwera startuje daemon w tle pod lockiem (pid/log w
+`~/.swapsrv/`, bind tylko localhost domyślnie). Porażka to
+ostrzeżenie, program działa dalej; pomijane przy `-h`/`--version`
+i w testach. Wyłączenie: `SWAPSRV_AUTOSTART=0` albo
+`swapsrv autostart off` (`autostart = false` w configu).
+Komendy: `swapsrv autostart status|on|off`, `swapsrv ensure`
+(idempotentne), `swapsrv stop` (tylko własny daemon z pidfile,
+weryfikacja procesu). SWAPSRV sam siebie nie autostartuje.
+Autostart działa, gdy binarka swapsrv jest w PATH/obok programu.
+
+Index do współdzielenia: `swapsrv index [--json]
+[--capability X] [--search TEKST] [--format rdza]`, HTTP
+`GET /index` (JSON/.rdza, filtry) i `GET /health` na localhost.
+Index: programy ekosystemu z wersjami, wrappery z
+`Programs/wrappers/*.rdza` (capabilities, publish/subscribe,
+autonomous; katalog: `--wrappers`, config `wrappers`,
+`SWAPSRV_WRAPPERS`) i opublikowane moduły (kind/platforma/
+SHA-256/rozmiar), cache odświeżany po zmianie. Odczyt lokalny
+bez tokenu tylko z loopback; publikacja dalej token + zgoda.
+Index bez sekretów i ścieżek domowych, lokalny — nie publiczny
+rejestr. Korzystają: `zlom wrapper discover`, `cx80 index`,
+audyt zlom-ai. Daemon żyje do `swapsrv stop`/restartu; na
+Termuxie Android może ubić proces w tle.

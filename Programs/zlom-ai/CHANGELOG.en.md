@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.2.1
+
+- Auditing app: `zlom-ai audit all|security|modules` (alias
+  `audyt`; note: `audyt` is no longer an auditd alias, auditd
+  stays `test auditd`/`zlom-ai auditd`) — combined audit of the
+  12 programs + ClamAV/auditd/Wazuh/OpenDKIM, verdict, trend,
+  history in ~/.zlom-ai/audits/, SKIP counted, not a failure.
+  Periodic-testing schedule off by default: `audit schedule
+  --every 6h|12h|daily|weekly [--apply]` (ZLOM cron/systemd
+  user timer/daemon), `audit daemon [--once]`, opt-in
+  notifications. Program list from the SWAPSRV index with a
+  fallback. Docs: docs/zlom-ai-audyt.en.md.
+- SWAPSRV autostart when zlom-ai starts (shared
+  swapsrv_autostart module, copy from Programs/common) and an
+  index client; disable with SWAPSRV_AUTOSTART=0.
+
+- Security modules in the testing app (offline, read-only by
+  default, missing tool = SKIP): ClamAV (`test clamav`,
+  explicit quarantine, freshclam never automatic), auditd
+  (`test auditd`, ZLOM rules dry-run/`--apply` with backup),
+  Wazuh (`test wazuh`, local files/alerts without API, XML
+  rules dry-run) and OpenDKIM (`test opendkim`, config/key
+  permissions by metadata/DKIM-Signature header, DNS only
+  with `--dns`; assumption: "OpenDKM" = OpenDKIM). Test apps
+  clamav-smoke (EICAR only in the work copy), audit-smoke,
+  wazuh-smoke, opendkim-smoke. Modules listed in
+  `test modules`; `test all` treats SKIP as not-a-failure.
+  doctor/knowledge/suggest/wrapper/man updated.
+
+## 0.2.0
+
+- Offline tests: `zlom-ai test modules|run <module>|all|[path]`
+  (CARGO_NET_OFFLINE=true, --offline; cola test when cola is
+  available and the project has Cargo.rdza), result parser,
+  reports in ~/.zlom-ai/tests/, `test report`, alias `testuj`.
+- Test apps in test-apps/ (buggy-rust, mould-ok, cx80-mix,
+  translations-smoke) run in a work copy under
+  ~/.zlom-ai/test-apps-work/, repo original untouched,
+  package.exclude in Cargo.toml.
+- Code fixing: `zlom-ai fix` dry-run with diff by default,
+  writing only with --apply and a backup in
+  ~/.zlom-ai/fix-backups/, rustc/pattern/MOULD [] rules, CX80
+  report-only, cargo fmt, clippy --fix only with --only clippy;
+  `test fix` loop, max 3 rounds. Alias `popraw`.
+- Offline self-learning (not model training): episode memory
+  in ~/.zlom-ai/learning/ with secret redaction and rotation,
+  rule weights (Laplace, decay), proposals sorted by
+  effectiveness, incremental BM25 repo index, learn
+  teach/forget/unknown/good/bad/stats/export/import.
+- doctor shows cargo/cola/rustc/cx80 for offline tests;
+  suggest offers test/fix on compile errors; knowledge topics
+  offline tests, code fixing, self-learning.
+
 ## 0.1.0
 
 - CX80 knowledge topic (the x8 language): `zlom-ai ask "what is

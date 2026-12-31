@@ -40,9 +40,87 @@ pub fn suggest(context: &str, cwd: Option<&Path>, lang: Lang) -> Vec<String> {
         || ctx.contains("rustc")
         || ctx.contains("compile")
         || ctx.contains("kompil")
+        || ctx.contains("error[")
+        || ctx.contains("cannot assign")
+        || ctx.contains("unused")
     {
-        push!("cargo test   # testy projektu".into());
-        push!("cargo build --release".into());
+        push!(if pl {
+            "zlom-ai test .   # testy offline bieżącego projektu".into()
+        } else {
+            "zlom-ai test .   # offline tests of the current project".into()
+        });
+        push!(if pl {
+            "zlom-ai fix .   # plan poprawek (dry-run, nic nie pisze)".into()
+        } else {
+            "zlom-ai fix .   # fix plan (dry-run, writes nothing)".into()
+        });
+        push!(if pl {
+            "zlom-ai test fix . --apply   # pętla test->poprawka->retest z backupem".into()
+        } else {
+            "zlom-ai test fix . --apply   # test->fix->retest loop with backup".into()
+        });
+        push!("cargo test --offline".into());
+    }
+    if ctx.contains("test")
+        && (ctx.contains("failed") || ctx.contains("padl") || ctx.contains("czerwon"))
+    {
+        push!("zlom-ai test report   # ostatni raport testów".into());
+        push!("zlom-ai learn stats   # nauczona skuteczność reguł poprawek".into());
+    }
+    if ctx.contains("clamav")
+        || ctx.contains("wirus")
+        || ctx.contains("virus")
+        || ctx.contains("infected")
+        || ctx.contains("eicar")
+    {
+        push!("zlom-ai test clamav .   # skan ClamAV offline, tylko raport".into());
+        push!(
+            "zlom-ai test clamav . --quarantine ~/.zlom-ai/quarantine   # kwarantanna świadomie"
+                .into()
+        );
+    }
+    if ctx.contains("audyt")
+        || ctx.contains("audit all")
+        || ctx.contains("harmonogram")
+        || ctx.contains("schedule")
+        || ctx.contains("co jakis czas")
+    {
+        push!("zlom-ai audit all   # łączny audyt programów + bezpieczeństwa".into());
+        push!(
+            "zlom-ai audit schedule --every daily   # harmonogram (dry-run; --apply włącza)".into()
+        );
+        push!("zlom-ai audit report   # ostatni audyt i trend".into());
+    }
+    if ctx.contains("swapsrv") || ctx.contains("index programow") || ctx.contains("autostart") {
+        push!("swapsrv index   # index programów/modułów do współdzielenia".into());
+        push!("swapsrv autostart status   # autostart serwera przy programach".into());
+        push!("zlom wrapper discover   # discovery przez index SWAPSRV".into());
+    }
+    if ctx.contains("auditd")
+        || ctx.contains("enabled 0")
+        || ctx.contains("failed login")
+        || ctx.contains("nieudane logowanie")
+    {
+        push!("zlom-ai test auditd   # status/reguły/zdarzenia, tylko odczyt".into());
+        push!("zlom-ai test auditd rules   # proponowane reguły ZLOM (dry-run)".into());
+    }
+    if ctx.contains("wazuh")
+        || ctx.contains("siem")
+        || ctx.contains("ossec")
+        || ctx.contains("alert")
+        || ctx.contains("fim")
+    {
+        push!("zlom-ai test wazuh   # lokalne alerty/status offline, bez API".into());
+        push!("zlom-ai test wazuh rules   # proponowane reguły XML (dry-run)".into());
+    }
+    if ctx.contains("opendkim")
+        || ctx.contains("dkim")
+        || ctx.contains("mode v")
+        || ctx.contains("klucz prywatny")
+        || ctx.contains("private key")
+    {
+        push!("zlom-ai test opendkim   # config/prawa kluczy/nagłówek offline".into());
+        push!("zlom-ai test opendkim config   # proponowana konfiguracja (dry-run)".into());
     }
     if ctx.contains("git")
         || ctx.contains("commit")
@@ -79,8 +157,9 @@ pub fn suggest(context: &str, cwd: Option<&Path>, lang: Lang) -> Vec<String> {
     if let Some(dir) = cwd {
         let has = |name: &str| dir.join(name).exists();
         if has("Cargo.toml") {
-            push!("cargo test".into());
-            push!("cargo build --release".into());
+            push!("zlom-ai test .   # testy offline projektu".into());
+            push!("zlom-ai fix .   # plan poprawek dry-run".into());
+            push!("cargo test --offline".into());
         }
         if has("Cargo.rdza") {
             push!(if pl {
@@ -138,7 +217,7 @@ mod tests {
         std::fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
         std::fs::write(dir.join("app.mould"), "fn main[] {}\n").unwrap();
         let s = suggest("", Some(&dir), Lang::Pl);
-        assert!(s.iter().any(|x| x == "cargo test"), "{s:?}");
+        assert!(s.iter().any(|x| x.contains("cargo test")), "{s:?}");
         assert!(
             s.iter().any(|x| x.contains("mould check app.mould")),
             "{s:?}"

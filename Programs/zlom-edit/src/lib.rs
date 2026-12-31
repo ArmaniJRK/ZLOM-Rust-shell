@@ -8,6 +8,7 @@
 
 pub mod highlight;
 pub mod mould_core;
+pub mod swapsrv_autostart;
 pub mod tui;
 
 pub use highlight::{highlight_line, highlight_text, strip_ansi, Language};

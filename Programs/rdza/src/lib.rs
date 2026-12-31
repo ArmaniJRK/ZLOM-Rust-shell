@@ -20,6 +20,7 @@ pub mod platform;
 pub mod release;
 pub mod repositories;
 pub mod sandbox;
+pub mod swapsrv_autostart;
 pub mod watch;
 
 /// Katalog domowy: HOME (Unix/Termux), a na Windows USERPROFILE

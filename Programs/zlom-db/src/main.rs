@@ -777,6 +777,7 @@ fn run_service(opts: &Opts, store: &Store, rest: &[String]) -> Result<(), String
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    zlom_db::swapsrv_autostart::ensure_for_args(&argv, "zlom-db");
     if argv.is_empty() {
         println!("{}", usage());
         return ExitCode::SUCCESS;

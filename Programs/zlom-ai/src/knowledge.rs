@@ -12,6 +12,8 @@ pub enum Source {
     LocalKnowledge,
     KnowledgeFile,
     Ollama,
+    Learned,
+    LocalIndex,
     Fallback,
 }
 
@@ -21,6 +23,8 @@ impl Source {
             Source::LocalKnowledge => "local-knowledge",
             Source::KnowledgeFile => "knowledge-file",
             Source::Ollama => "ollama-localhost",
+            Source::Learned => "learned",
+            Source::LocalIndex => "local-index",
             Source::Fallback => "fallback",
         }
     }
@@ -52,8 +56,8 @@ const ENTRIES: &[Entry] = &[
     Entry {
         keys: &["kim jestes", "co umiesz", "co potrafisz", "who are you", "what can you do", "twoje mozliwosci"],
         topic_pl: "o zlom-ai", topic_en: "about zlom-ai",
-        answer_pl: "zlom-ai to offline'owy asystent z lokalną bazą wiedzy i regułami (nie model językowy). Komendy: ask, chat, doctor, explain command, suggest, history, mould. Sieci nie używam, chyba że sam skonfigurujesz ollamę na localhost.",
-        answer_en: "zlom-ai is an offline assistant with a local knowledge base and rules (not a language model). Commands: ask, chat, doctor, explain command, suggest, history, mould. I use no network unless you configure ollama on localhost yourself.",
+        answer_pl: "zlom-ai to offline'owy asystent z lokalną bazą wiedzy i regułami (nie model językowy). Komendy: ask, chat, doctor, explain command, suggest, history, mould, test, fix, learn. Sieci nie używam, chyba że sam skonfigurujesz ollamę na localhost.",
+        answer_en: "zlom-ai is an offline assistant with a local knowledge base and rules (not a language model). Commands: ask, chat, doctor, explain command, suggest, history, mould, test, fix, learn. I use no network unless you configure ollama on localhost yourself.",
     },
     Entry {
         keys: &["prywatnosc", "privacy", "telemetria", "telemetry", "czy wysylasz", "do you send", "sledzisz", "tracking"],
@@ -198,6 +202,66 @@ const ENTRIES: &[Entry] = &[
         topic_pl: "command not found", topic_en: "command not found",
         answer_pl: "Command not found: program nie jest zainstalowany albo nie ma go w PATH. Sprawdź: command -v NAZWA, echo $PATH, ls ~/bin. W Termux doinstaluj przez pkg install; własną binarkę skopiuj do katalogu z PATH i nadaj chmod +x.",
         answer_en: "Command not found: the program is not installed or not on PATH. Check: command -v NAME, echo $PATH, ls ~/bin. In Termux install with pkg install; copy your own binary into a PATH directory and chmod +x it.",
+    },
+    Entry {
+        keys: &["testy offline", "offline tests", "testowanie offline", "jak testowac", "how to test", "moduly testowe", "test modules", "aplikacje testowe", "test apps"],
+        topic_pl: "testy offline", topic_en: "offline tests",
+        answer_pl: "Testy offline: zlom-ai test modules listuje moduły ekosystemu, test run <modul> i test all uruchamiają je bez sieci (CARGO_NET_OFFLINE=true, --offline; cola test, gdy cola jest dostępna i projekt ma Cargo.rdza), test [sciezka] testuje dowolny projekt, a test apps/app NAZWA ćwiczy na aplikacjach testowych (buggy-rust, mould-ok, cx80-mix, clamav-smoke, audit-smoke, wazuh-smoke, opendkim-smoke, translations-smoke) w kopii roboczej. Raport ląduje w ~/.zlom-ai/tests/, ostatni pokazuje test report. Offline znaczy bez sieci: zależności muszą już być w cache.",
+        answer_en: "Offline tests: zlom-ai test modules lists ecosystem modules, test run <module> and test all run them with no network (CARGO_NET_OFFLINE=true, --offline; cola test when cola is available and the project has Cargo.rdza), test [path] tests any project, and test apps/app NAME practises on test apps (buggy-rust, mould-ok, cx80-mix, clamav-smoke, audit-smoke, wazuh-smoke, translations-smoke) in a work copy. Reports land in ~/.zlom-ai/tests/, test report shows the last one. Offline means no network: dependencies must already be in the cache.",
+    },
+    Entry {
+        keys: &["poprawianie kodu", "popraw kod", "fix code", "code fixing", "zlom-ai fix", "napraw kod", "fixer"],
+        topic_pl: "poprawianie kodu", topic_en: "code fixing",
+        answer_pl: "Poprawianie kodu: zlom-ai fix [sciezka] domyślnie robi dry-run (plan i diff, nic nie pisze), zapis dopiero z --apply i zawsze z backupem do ~/.zlom-ai/fix-backups/. Reguły offline: diagnostyki rustc (brak mut/średnika, println bez !, = zamiast ==, literówka, nieużywane importy/zmienne), MOULD () -> [], cargo fmt, opcjonalnie clippy --fix przez --only clippy. Pętla test fix robi test->poprawka->retest. To reguły, nie model: logiki biznesowej nie wymyślę.",
+        answer_en: "Code fixing: zlom-ai fix [path] is a dry-run by default (plan and diff, writes nothing); writing only with --apply and always with a backup in ~/.zlom-ai/fix-backups/. Offline rules: rustc diagnostics (missing mut/semicolon, println without !, = instead of ==, typos, unused imports/variables), MOULD () -> [], cargo fmt, optionally clippy --fix via --only clippy. The test fix loop does test->fix->retest. These are rules, not a model: I will not invent business logic.",
+    },
+    Entry {
+        keys: &["samonauka", "self-learning", "self learning", "uczenie sie", "learn teach", "naucz sie", "indeks wiedzy", "knowledge index"],
+        topic_pl: "samonauka", topic_en: "self-learning",
+        answer_pl: "Samonauka offline: uczę się na lokalnych doświadczeniach, nie trenuję modelu językowego. Pamięć epizodów test/fix i feedbacku w ~/.zlom-ai/learning/ (0600, sekrety redagowane), wagi reguł ze skutecznością (sukces +, porażka -, wygładzanie Laplace'a), indeks BM25 z repo (learn index), wpisy od Ciebie (learn teach \"fraza => odpowiedź\", learn forget), kolejka niewiadomych (learn unknown) i statystyki (learn stats). Samonauka zmienia kolejność propozycji poprawek, ale nigdy nie omija zgody: zapis kodu dalej wymaga --apply.",
+        answer_en: "Offline self-learning: I learn from local experience, I do not train a language model. Episode memory of test/fix and feedback in ~/.zlom-ai/learning/ (0600, secrets redacted), rule weights with effectiveness (success +, failure -, Laplace smoothing), a BM25 index of the repo (learn index), entries from you (learn teach \"phrase => answer\", learn forget), an unknown queue (learn unknown) and statistics (learn stats). Self-learning changes the order of fix proposals but never bypasses consent: writing code still requires --apply.",
+    },
+    Entry {
+        keys: &["clamav", "antywirus", "antivirus", "wirus", "virus", "skan antywirusowy", "eicar", "kwarantanna", "quarantine", "freshclam"],
+        topic_pl: "ClamAV", topic_en: "ClamAV",
+        answer_pl: "ClamAV w zlom-ai: zlom-ai test clamav [sciezka] skanuje offline lokalną bazą sygnatur (alias antywirus), domyślnie tylko raport, kwarantanna dopiero świadomie przez --quarantine KATALOG. Bez clamscan werdykt SKIP z podpowiedzią instalacji (Termux: pkg install clamav; Debian: apt install clamav). Bazy zlom-ai NIE aktualizuje — freshclam robisz ręcznie raz online, potem skan działa offline. Kody: OK=0, INFECTED=1, ERROR=2, SKIP=3.",
+        answer_en: "ClamAV in zlom-ai: zlom-ai test clamav [path] scans offline with the local signature database (alias antywirus), report-only by default, quarantine only explicitly via --quarantine DIR. Without clamscan the verdict is SKIP with an install hint (Termux: pkg install clamav; Debian: apt install clamav). zlom-ai never updates the database — you run freshclam manually once online, then scans work offline. Codes: OK=0, INFECTED=1, ERROR=2, SKIP=3.",
+    },
+    Entry {
+        keys: &["auditd", "linux audit", "auditctl", "ausearch", "aureport"],
+        topic_pl: "auditd", topic_en: "auditd",
+        answer_pl: "auditd (Linux Audit) w zlom-ai: zlom-ai test auditd pokazuje status (enabled/pid/backlog/lost), reguły i podsumowanie zdarzeń z ausearch/aureport, tylko do odczytu, offline. Anomalie: nieudane logowania, exec z /tmp, zmiany /etc/passwd|shadow|sudoers, wyłączony audit (enabled 0) jako WARN. test auditd rules pokazuje proponowane reguły ZLOM jako tekst; zastosowanie tylko rules --apply z backupem. Brak narzędzi albo uprawnień (logi zwykle wymagają roota) to SKIP; na Termuxie bez roota auditd praktycznie niedostępny.",
+        answer_en: "auditd (Linux Audit) in zlom-ai: zlom-ai test auditd shows status (enabled/pid/backlog/lost), rules and an event summary from ausearch/aureport, read-only, offline. Anomalies: failed logins, exec from /tmp, /etc/passwd|shadow|sudoers changes, disabled audit (enabled 0) as WARN. test auditd rules shows proposed ZLOM rules as text; applying only via rules --apply with a backup. Missing tools or permissions (logs usually need root) mean SKIP; on Termux without root auditd is practically unavailable.",
+    },
+    Entry {
+        keys: &["wazuh", "siem", "xdr", "ossec", "alerty wazuh", "wazuh agent", "wazuh manager"],
+        topic_pl: "Wazuh", topic_en: "Wazuh",
+        answer_pl: "Wazuh (SIEM/XDR) w zlom-ai: zlom-ai test wazuh czyta tylko lokalne pliki/komendy agenta albo managera offline — status usług, etc/ossec.conf (sekcje, host managera), alerts.json (poziomy, grupy FIM/SCA/vulnerability/authentication, top reguły), bez Wazuh API, dashboardu i sieci. Kluczy etc/client.keys nigdy nie czyta. test wazuh rules pokazuje proponowane reguły XML dla ZLOM/CX80/ClamAV/auditd jako dry-run; --apply z backupem, restart usług nigdy automatycznie. Bez instalacji SKIP; na Termuxie Wazuh praktycznie niedostępny.",
+        answer_en: "Wazuh (SIEM/XDR) in zlom-ai: zlom-ai test wazuh reads only local agent/manager files and commands offline — service status, etc/ossec.conf (sections, manager host), alerts.json (levels, FIM/SCA/vulnerability/authentication groups, top rules), no Wazuh API, dashboard or network. It never reads etc/client.keys. test wazuh rules shows proposed XML rules for ZLOM/CX80/ClamAV/auditd as a dry-run; --apply with a backup, service restart never automatic. Without an installation it is SKIP; on Termux Wazuh is practically unavailable.",
+    },
+    Entry {
+        keys: &["opendkim", "opendkm", "dkim", "podpisywanie poczty", "mail signing", "selektor dkim", "dkim selector", "spf", "dmarc"],
+        topic_pl: "OpenDKIM", topic_en: "OpenDKIM",
+        answer_pl: "OpenDKIM podpisuje i weryfikuje pocztę DKIM jako milter przy MTA (założenie: „OpenDKM” = OpenDKIM). zlom-ai test opendkim sprawdza offline konfigurację /etc/opendkim.conf (Mode sv, Socket, KeyTable/SigningTable/TrustedHosts), prawa kluczy prywatnych tylko po metadanych (treści nigdy nie czyta) i format nagłówka DKIM-Signature z --message. Rekord DNS selektora (mail._domainkey.domena, TXT z kluczem publicznym) sprawdza dopiero jawne --dns przez opendkim-testkey. Obok DKIM ustaw SPF i DMARC. test opendkim config pokazuje proponowaną konfigurację dry-run; kluczy zlom-ai nie generuje.",
+        answer_en: "OpenDKIM signs and verifies DKIM mail as a milter beside the MTA (assumption: \"OpenDKM\" = OpenDKIM). zlom-ai test opendkim checks /etc/opendkim.conf offline (Mode sv, Socket, KeyTable/SigningTable/TrustedHosts), private-key permissions by metadata only (contents never read) and the DKIM-Signature header format via --message. The selector DNS record (mail._domainkey.domain, TXT with the public key) is checked only with explicit --dns via opendkim-testkey. Set SPF and DMARC beside DKIM. test opendkim config shows a proposed configuration dry-run; zlom-ai never generates keys.",
+    },
+    Entry {
+        keys: &["audyt", "audit", "aplikacja audytujaca", "audit app", "zlom-ai audit", "trend audytu"],
+        topic_pl: "audyt ekosystemu", topic_en: "ecosystem audit",
+        answer_pl: "Aplikacja audytująca: zlom-ai audit all (alias audyt) robi jeden łączny audyt 12 programów ekosystemu i modułów bezpieczeństwa ClamAV/auditd/Wazuh/OpenDKIM, z werdyktem łącznym, listą WARN/CRITICAL/INFECTED/SKIP i trendem względem poprzedniego audytu. audit security = tylko bezpieczeństwo, audit modules = tylko programy. SKIP (brak narzędzia, np. auditd na Termuxie) nie jest porażką, ale jest liczony. Historia w ~/.zlom-ai/audits/ (0600): audit report pokazuje ostatni, audit history listę. Lista programów pochodzi z indexu SWAPSRV, gdy serwer działa; bez serwera lista wbudowana. Kody: OK=0, WARN=1, FAIL=2, CRITICAL=3.",
+        answer_en: "Auditing app: zlom-ai audit all (alias audyt) runs one combined audit of the 12 ecosystem programs plus the ClamAV/auditd/Wazuh/OpenDKIM security modules, with a combined verdict, a WARN/CRITICAL/INFECTED/SKIP list and a trend vs the previous audit. audit security = security only, audit modules = programs only. SKIP (missing tool, e.g. auditd on Termux) is not a failure but is counted. History in ~/.zlom-ai/audits/ (0600): audit report shows the last one, audit history lists them. The program list comes from the SWAPSRV index when the server runs; otherwise the built-in list. Codes: OK=0, WARN=1, FAIL=2, CRITICAL=3.",
+    },
+    Entry {
+        keys: &["harmonogram", "schedule", "audit schedule", "testowanie co jakis czas", "periodic testing", "audit daemon", "cron audytu"],
+        topic_pl: "harmonogram audytu", topic_en: "audit schedule",
+        answer_pl: "Testowanie co jakiś czas: harmonogram jest domyślnie WYŁĄCZONY i włączasz go świadomie: zlom-ai audit schedule --every 6h|12h|daily|weekly [--modules all|security|lista] [--notify] pokazuje dry-run, --apply instaluje wpis (najpierw ZLOM cron, inaczej systemd user timer, inaczej daemon). audit schedule status|off pokazuje i wyłącza. Bez cron/systemd działa zlom-ai audit daemon [--once] — pętla w tle z lockiem jednej instancji; pominięte biegi są wykrywane i raportowane, powiadomienia tylko opt-in --notify i tylko przy porażce albo zmianie werdyktu. Na Termuxie daemon działa tylko, gdy proces żyje (Android może go ubić).",
+        answer_en: "Periodic testing: the schedule is OFF by default and you enable it explicitly: zlom-ai audit schedule --every 6h|12h|daily|weekly [--modules all|security|list] [--notify] shows a dry-run, --apply installs the entry (ZLOM cron first, otherwise a systemd user timer, otherwise the daemon). audit schedule status|off shows and disables it. Without cron/systemd, zlom-ai audit daemon [--once] is a background loop with a single-instance lock; missed runs are detected and reported, notifications are opt-in --notify and only on failure or a verdict change. On Termux the daemon works only while the process lives (Android may kill it).",
+    },
+    Entry {
+        keys: &["swapsrv autostart", "autostart swapsrv", "index swapsrv", "swapsrv index", "index programow", "program index", "wspoldzielenie modulow"],
+        topic_pl: "SWAPSRV autostart i index", topic_en: "SWAPSRV autostart and index",
+        answer_pl: "SWAPSRV uruchamia się sam przy starcie któregokolwiek programu ekosystemu (zlom, cx80, rdza, cola, mouldc, translate, zlom-ai, zlom-edit/proc/db/dev/usb): health-check 127.0.0.1:7421, przy braku daemon w tle pod lockiem, pid/log w ~/.swapsrv/. Porażka to tylko ostrzeżenie. Wyłączenie: SWAPSRV_AUTOSTART=0 albo swapsrv autostart off; swapsrv ensure/status/stop zarządzają daemonem. Serwer wystawia index programów/modułów do współdzielenia: swapsrv index [--json] [--capability X] [--search TEKST], HTTP GET /index i /health na localhost; zlom wrapper discover i cx80 index korzystają z indexu, audyt zlom-ai bierze z niego listę programów. Bind domyślnie tylko localhost, index bez sekretów; publikacja dalej wymaga tokenu i zgody.",
+        answer_en: "SWAPSRV starts itself when any ecosystem program starts (zlom, cx80, rdza, cola, mouldc, translate, zlom-ai, zlom-edit/proc/db/dev/usb): a 127.0.0.1:7421 health check, otherwise a background daemon under a lock, pid/log in ~/.swapsrv/. Failure is only a warning. Disable with SWAPSRV_AUTOSTART=0 or swapsrv autostart off; swapsrv ensure/status/stop manage the daemon. The server exposes an index of shareable programs/modules: swapsrv index [--json] [--capability X] [--search TEXT], HTTP GET /index and /health on localhost; zlom wrapper discover and cx80 index use the index, the zlom-ai audit takes its program list from it. Bind is localhost-only by default, the index holds no secrets; publishing still needs a token and consent.",
     },
     Entry {
         keys: &["dziekuje", "thanks", "thank you", "dzieki"],
@@ -420,7 +484,7 @@ fn similar_topics(question_norm: &str, lang: Lang) -> Vec<String> {
         })
         .filter(|(s, _)| *s > 0)
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored.dedup_by(|a, b| a.1 == b.1);
     scored.into_iter().take(3).map(|(_, t)| t).collect()
 }

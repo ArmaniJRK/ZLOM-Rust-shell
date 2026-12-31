@@ -53,6 +53,9 @@ UŻYCIE:
   cx80 verify plik.cx80.rdza       sumy SHA-256 i spójność (alias: zweryfikuj)
   cx80 list [sciezka]              moduły pakietu (alias: lista)
   cx80 languages                   8 języków CX80 (alias: jezyki)
+  cx80 index [--json]              index programów/modułów SWAPSRV
+                                   (autostart serwera przy starcie;
+                                   SWAPSRV_AUTOSTART=0 wyłącza)
   cx80 cores [--json]              8 rdzeni silnika CX80 (alias: rdzenie)
   cx80 core <jezyk> info           reguły rdzenia języka
   cx80 core <jezyk> check <plik>   check fragmentu rdzeniem (bez wykonywania)
@@ -152,6 +155,7 @@ fn main() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
+    cx80::swapsrv_autostart::ensure_for_args(&args, "cx80");
     let engine = Engine::new();
     match cmd {
         "-h" | "--help" | "help" => {
@@ -443,6 +447,28 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(e) => fail(&e),
+            }
+        }
+        "index" | "indeks" => {
+            match cx80::swapsrv_autostart::fetch_index() {
+                Some(json) => {
+                    if rest.iter().any(|a| a == "--json") {
+                        println!("{json}");
+                    } else {
+                        let names =
+                            cx80::swapsrv_autostart::parse_index_program_names(&json);
+                        println!(
+                            "index SWAPSRV: {} programów: {}",
+                            names.len(),
+                            names.join(", ")
+                        );
+                        println!("pełny index: cx80 index --json albo swapsrv index");
+                    }
+                    ExitCode::SUCCESS
+                }
+                None => fail(
+                    "SWAPSRV niedostępny (autostart wyłączony albo brak binarki swapsrv); spróbuj: swapsrv ensure",
+                ),
             }
         }
         "languages" | "jezyki" => {

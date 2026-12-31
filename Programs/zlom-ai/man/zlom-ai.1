@@ -1,4 +1,4 @@
-.TH ZLOM-AI 1 "2026" "zlom-ai 0.1.0" "ZLOM"
+.TH ZLOM-AI 1 "2026" "zlom-ai 0.2.1" "ZLOM"
 .SH NAZWA
 zlom-ai \- offline'owy lokalny asystent ZLOM (rdzeń Rust + rdzeń MOULD)
 .SH SKŁADNIA
@@ -7,7 +7,10 @@ zlom-ai \- offline'owy lokalny asystent ZLOM (rdzeń Rust + rdzeń MOULD)
 .SH OPIS
 Odpowiada z wbudowanej lokalnej bazy wiedzy i reguł (PL/EN), wyjaśnia
 komendy powłoki, podpowiada następne kroki i diagnozuje własną
-konfigurację. Domyślnie zero sieci i zero telemetrii. Sieć pojawia
+konfigurację, robi testy offline, poprawia kod regułami
+i uczy się na lokalnych doświadczeniach (samonauka: wagi reguł
+i indeks BM25, nie trening modelu językowego). Domyślnie zero
+sieci i zero telemetrii. Sieć pojawia
 się tylko po jawnej konfiguracji ollamy i wyłącznie na loopback
 (127.0.0.1, localhost, [::1]); inne adresy są odrzucane przed
 połączeniem. Bez ollamy to nie jest model językowy \- poza bazą
@@ -48,7 +51,66 @@ Lista tematów lokalnej bazy wiedzy; zasady prywatności wprost.
 .B mould check|info|emit|run \fIplik.mould\fR
 Rdzeń MOULD: walidacja, informacje, emisja Rusta, uruchomienie.
 .TP
+.B test modules | test run \fImodul\fR | test all | test [\fIsciezka\fR]
+Testy offline modułów ekosystemu i dowolnych projektów
+(CARGO_NET_OFFLINE=true, \-\-offline; cola test, gdy cola
+dostępna i projekt ma Cargo.rdza). Raporty w ~/.zlom-ai/tests/,
+\fBtest report\fR pokazuje ostatni. Alias: testuj.
+.TP
+.B test apps | test app \fInazwa\fR [\-\-apply]
+Aplikacje testowe (buggy-rust, mould-ok, cx80-mix,
+clamav-smoke, audit-smoke, wazuh-smoke, opendkim-smoke,
+translations-smoke) w kopii roboczej; oryginał w repo
+nietknięty.
+.TP
+.B test clamav [\fIsciezka\fR] [\-\-quarantine \fIKATALOG\fR]
+Skan ClamAV offline lokalną bazą sygnatur; domyślnie tylko
+raport, kwarantanna świadomie, freshclam nigdy automatycznie.
+Brak clamscan = SKIP. Kody: OK=0, INFECTED=1, ERROR=2, SKIP=3.
+Alias: clamav, antywirus.
+.TP
+.B test auditd [\-\-since \fIokres\fR] | test auditd rules [\-\-apply]
+Linux Audit tylko-do-odczytu: status, reguły, zdarzenia,
+anomalie. Proponowane reguły ZLOM dry-run; \fB\-\-apply\fR
+z backupem. Brak narzędzi/uprawnień = SKIP. Alias: auditd, audyt.
+.TP
+.B test wazuh [\-\-alerts \fIPLIK\fR] | test wazuh rules [\-\-apply]
+Wazuh lokalnie offline (status, ossec.conf, alerts.json),
+bez API i sieci. Reguły XML dry-run; \fB\-\-apply\fR
+z backupem, restart nigdy automatycznie. Brak instalacji
+= SKIP. Kody: OK=0, WARN=1, CRITICAL=2, ERROR=3, SKIP=4.
+.TP
+.B test opendkim [\-\-config \fIPLIK\fR] [\-\-message \fIPLIK.eml\fR] [\-\-dns]
+OpenDKIM offline: konfiguracja, prawa kluczy po metadanych
+(treści nigdy nie czyta), format DKIM-Signature. Rekord DNS
+selektora tylko za jawnym \fB\-\-dns\fR.
+.TP
+.B test opendkim config [\-\-apply]
+Proponowana konfiguracja OpenDKIM dry-run; \fB\-\-apply\fR
+z backupem, kluczy nie generuje, usług nie restartuje.
+.TP
+.B test fix [\fIsciezka\fR|app \fInazwa\fR] [\-\-apply] [\-\-rounds N]
+Pętla test\->poprawka\->retest, domyślnie dry-run, maks. 3 rundy.
+.TP
+.B fix [\fIsciezka\fR] [\-\-apply] [\-\-only fmt,clippy,compiler]
+Poprawki kodu regułami offline. Domyślnie dry-run z diffem;
+zapis tylko z \fB\-\-apply\fR i backupem
+~/.zlom-ai/fix-backups/. Alias: popraw.
+.TP
+.B learn stats|index [\fIkatalog\fR]|teach|forget|unknown|good|bad|export|import
+Samonauka offline: wagi reguł z epizodów test/fix, indeks BM25
+z repo, nauczone wpisy, kolejka niewiadomych, feedback,
+eksport/import. Aliasy: naucz, zapomnij. Nie trening modelu;
+samonauka nie omija zgody na zapis kodu.
+.TP
 .B \-h, \-\-help | \-\-version
+.SH AUDYT I HARMONOGRAM
+audit all to łączny audyt 12 programów i modułów bezpieczeństwa
+ClamAV/auditd/Wazuh/OpenDKIM z trendem i historią; SKIP (brak
+narzędzia) nie jest porażką. Harmonogram okresowego testowania
+jest domyślnie wyłączony; audit schedule --apply instaluje ZLOM
+cron, systemd user timer albo daemon. Przy starcie zlom-ai
+lokalny SWAPSRV uruchamia się sam i wystawia index programów.
 .SH OPCJE
 Opcje globalne stoją przed komendą; wszystko po komendzie jest jej
 argumentem.
@@ -84,8 +146,18 @@ Nazwa modelu w ollamie; bez niej ask używa reguł lokalnych.
 .SH ŚRODOWISKO
 ZLOM_AI_LANG, ZLOM_AI_HISTORY, ZLOM_AI_HOME, ZLOM_AI_NO_HISTORY=1,
 ZLOM_AI_KNOWLEDGE_FILE, ZLOM_AI_MODEL_FILE, ZLOM_AI_OLLAMA,
-ZLOM_AI_OLLAMA_MODEL.
+ZLOM_AI_OLLAMA_MODEL, ZLOM_AI_TEST_APPS,
+ZLOM_AI_TEST_TIMEOUT_SECS, ZLOM_AI_CLAMSCAN, ZLOM_AI_CLAMAV_DB,
+ZLOM_AI_AUDITCTL, ZLOM_AI_AUSEARCH, ZLOM_AI_AUREPORT,
+ZLOM_AI_WAZUH_HOME, ZLOM_AI_WAZUH_CONTROL, ZLOM_AI_OPENDKIM,
+ZLOM_AI_OPENDKIM_TESTKEY, ZLOM_AI_SYSTEMCTL.
 .SH PRYWATNOŚĆ I PLIKI
+.TP
+.TP
+.B ~/.zlom-ai/tests/, ~/.zlom-ai/test-apps-work/, ~/.zlom-ai/fix-backups/, ~/.zlom-ai/learning/
+Raporty testów, kopie robocze aplikacji testowych, backupy
+fixera i pamięć samonauki; prawa 0600, katalogi 0700, sekrety
+redagowane przed zapisem.
 .TP
 .B ~/.zlom-ai/history.rdza
 Historia pytań, tylko lokalnie: prawa 0600, katalog 0700, ostatnie

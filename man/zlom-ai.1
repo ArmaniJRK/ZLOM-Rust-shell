@@ -1,6 +1,6 @@
-.TH ZLOM-AI 1 "2026-12-30" "zlom-ai 0.1.0" "ZLOM"
+.TH ZLOM-AI 1 "2026-12-31" "zlom-ai 0.2.1" "ZLOM"
 .SH NAZWA
-zlom\-ai \- offline asystent ZLOM\-AI
+zlom\-ai \- offline asystent ZLOM\-AI: wiedza/reguły, testy offline, poprawki kodu, samonauka
 .SH SKŁADNIA
 .B zlom-ai ask|chat|doctor
 .br
@@ -8,8 +8,49 @@ zlom\-ai \- offline asystent ZLOM\-AI
 .br
 .B zlom-ai suggest
 .br
+.B zlom-ai test modules|run MODUL|all|[SCIEZKA]
+.br
+.B zlom-ai test app NAZWA [--apply]
+.br
+.B zlom-ai test clamav [SCIEZKA] [--quarantine KATALOG]
+.br
+.B zlom-ai test auditd [--since OKRES] | test auditd rules [--apply]
+.br
+.B zlom-ai test wazuh [--alerts PLIK] | test wazuh rules [--apply]
+.br
+.B zlom-ai test opendkim [--config PLIK] [--message PLIK.eml] [--dns]
+.br
+.B zlom-ai test opendkim config [--apply]
+.br
+.B zlom-ai audit all|security|modules [--json] [--notify]
+.br
+.B zlom-ai audit report|history
+.br
+.B zlom-ai audit schedule --every 6h|12h|daily|weekly [--apply]
+.br
+.B zlom-ai audit schedule status|off
+.br
+.B zlom-ai audit daemon [--interval SEK] [--once] [--notify]
+.br
+.B zlom-ai test fix [SCIEZKA|app NAZWA] [--apply]
+.br
+.B zlom-ai fix [SCIEZKA] [--apply] [--only fmt,clippy,compiler]
+.br
+.B zlom-ai learn stats|index|teach|forget|unknown|good|bad|export|import
 .SH OPIS
 Offline baza wiedzy PL/EN, opcjonalna ollama tylko loopback, historia 0600.
+Testy modułów i projektów bez sieci (CARGO_NET_OFFLINE=true, --offline;
+cola, gdy dostępna i projekt ma Cargo.rdza), aplikacje testowe w kopii
+roboczej, poprawki kodu regułami (dry-run domyślnie, zapis tylko --apply
+z backupem) oraz samonauka na lokalnych doświadczeniach i indeksie BM25
+(wagi reguł, nie trening modelu językowego; nie omija zgody na zapis).
+.SH AUDYT I HARMONOGRAM
+audit all to łączny audyt 12 programów i modułów bezpieczeństwa
+ClamAV/auditd/Wazuh/OpenDKIM z trendem i historią; SKIP (brak
+narzędzia) nie jest porażką. Harmonogram okresowego testowania
+jest domyślnie wyłączony; audit schedule --apply instaluje ZLOM
+cron, systemd user timer albo daemon. Przy starcie zlom-ai
+lokalny SWAPSRV uruchamia się sam i wystawia index programów.
 .SH OPCJE
 .TP
 .B \-h, \-\-help
@@ -18,8 +59,16 @@ pomoc
 .B \-\-json
 JSON
 .SH ŚRODOWISKO
-ZLOM_AI_OLLAMA, ZLOM_AI_NO_HISTORY
+ZLOM_AI_OLLAMA, ZLOM_AI_NO_HISTORY, ZLOM_AI_HOME, ZLOM_AI_TEST_APPS,
+ZLOM_AI_TEST_TIMEOUT_SECS, ZLOM_AI_CLAMSCAN, ZLOM_AI_AUDITCTL,
+ZLOM_AI_WAZUH_HOME, ZLOM_AI_OPENDKIM, SWAPSRV_AUTOSTART
+(0 wyłącza autostart SWAPSRV), SWAPSRV_BIN, SWAPSRV_HOME
+.SH PLIKI
+~/.zlom-ai/history.rdza, ~/.zlom-ai/tests/, ~/.zlom-ai/test-apps-work/,
+~/.zlom-ai/fix-backups/, ~/.zlom-ai/learning/,
+~/.zlom-ai/audits/, ~/.zlom-ai/schedule.rdza (0600/0700)
 .SH KODY WYJŚCIA
-0 sukces, 1 błąd, 2 błąd użycia.
+0 sukces, 1 błąd/test czerwony, 2 błąd użycia.
+Audit: 0 OK, 1 WARN, 2 FAIL, 3 CRITICAL.
 .SH ZOBACZ TAKŻE
-zlom(1), rdza(1), cola(1), swapsrv(1), translate(1), mouldc(1), zlom\-edit(1), zlom\-proc(1), zlom\-db(1), zlom\-dev(1), zlom\-usb(1)
+zlom(1), rdza(1), cola(1), swapsrv(1), translate(1), mouldc(1), cx80(1), zlom\-edit(1), zlom\-proc(1), zlom\-db(1), zlom\-dev(1), zlom\-usb(1)

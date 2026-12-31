@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0
+
+- Autostart: serwer uruchamia się sam przy starcie programów
+  ekosystemu (wspólny moduł swapsrv_autostart w każdym
+  programie, health-check 127.0.0.1:7421, daemon pod lockiem,
+  pid/log ~/.swapsrv/, bind localhost domyślnie, porażka =
+  ostrzeżenie). Komendy autostart status|on|off, ensure, stop.
+  Wyłączenie SWAPSRV_AUTOSTART=0 / autostart = false w configu.
+- Index programów/modułów: GET /index (JSON/.rdza, filtry
+  capability/search) i GET /health; programy ekosystemu
+  z wersjami, wrappery Programs/wrappers/*.rdza, opublikowane
+  moduły (kind/platforma/SHA-256/rozmiar), cache z odświeżaniem.
+  Komenda swapsrv index; odczyt lokalny bez tokenu tylko
+  z loopback, publikacja dalej token + zgoda, index bez sekretów.
+
 ## 0.1.0
 
 - SWAPSRV: dwukierunkowy serwer modułów/bibliotek w Rust,

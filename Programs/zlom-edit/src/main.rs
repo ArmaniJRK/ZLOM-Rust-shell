@@ -421,6 +421,7 @@ fn run(argv: &[String]) -> Result<(String, i32), String> {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    zlom_edit::swapsrv_autostart::ensure_for_args(&argv, "zlom-edit");
     match run(&argv) {
         Ok((msg, code)) => {
             if !msg.is_empty() {

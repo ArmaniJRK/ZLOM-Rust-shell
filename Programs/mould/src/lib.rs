@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use translations::{Class, Expr, Field, Function, Item, Program, Stmt, Type};
 
 mod fmt;
+pub mod swapsrv_autostart;
 mod suggest;
 pub use fmt::format_source;
 pub use suggest::{did_you_mean, suggest, suggest_in_line, Suggestion};

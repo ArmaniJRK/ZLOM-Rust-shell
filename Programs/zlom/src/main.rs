@@ -34,6 +34,8 @@ mod sandbox;
 mod secure_io;
 mod shell;
 mod suggest;
+#[allow(dead_code)]
+mod swapsrv_autostart;
 mod sys;
 mod theme;
 mod tools;
@@ -52,6 +54,8 @@ fn main() {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    // Autostart SWAPSRV + index (porażka = ostrzeżenie, działamy dalej).
+    swapsrv_autostart::ensure_for_args(&args, "zlom");
     let code = real_main(&args);
     std::process::exit(code);
 }

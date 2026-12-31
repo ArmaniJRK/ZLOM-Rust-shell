@@ -258,6 +258,7 @@ fn main() -> ExitCode {
         usage_to(false);
         return ExitCode::SUCCESS;
     }
+    mould::swapsrv_autostart::ensure_for_args(&args, "mouldc");
     if cmd == "repl" {
         if args.len() > 1 {
             return usage();

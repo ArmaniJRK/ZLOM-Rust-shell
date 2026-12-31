@@ -20,6 +20,7 @@ fn main() {
         .status();
         return;
     }
+    rdza::swapsrv_autostart::ensure_for_args(&args, "cola");
     match rdza::cola::cola_command(&args) {
         Ok(code) => std::process::exit(code),
         Err(e) => {

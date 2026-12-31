@@ -16,3 +16,10 @@ Platformy: `android-arm`, `android-arm64` (= aarch64),
 Uwaga: kopie w rdza/swapsrv/Translations wymagają tej samej
 aktualizacji (windows/macos) przy najbliższej zmianie tych
 programów; zlom ma kopię zsynchronizowaną z tą kanoniczną.
+
+`swapsrv_autostart.rs` — autostart lokalnego SWAPSRV przy starcie
+programów ekosystemu i klient indexu programów/modułów. Każdy
+program trzyma identyczną kopię w `src/swapsrv_autostart.rs`
+(zlom, cx80, rdza/cola, mouldc, translate, zlom-ai,
+zlom-edit/proc/db/dev/usb, swapsrv). Zmiana zaczyna się tutaj
+i kopiuje do programów. Wyłączenie: `SWAPSRV_AUTOSTART=0`.

@@ -4,7 +4,9 @@
 
 A local assistant for the ZLOM environment: it answers from a
 built-in knowledge base and rules (PL/EN), explains shell commands,
-suggests next steps and diagnoses its own configuration. Rust core
+suggests next steps, diagnoses its own configuration, runs
+offline tests, fixes code with rules and learns from local
+experience. Rust core
 plus a MOULD core beside it (the swapsrv pattern):
 `zlom-ai mould check|info|emit|run file.mould`. Zero dependencies
 beyond the project's own `mould` and `translations` crates.
@@ -32,12 +34,40 @@ it does not know something.
     zlom-ai knowledge                    # local knowledge base topics
     zlom-ai privacy
     zlom-ai mould check examples/asystent.mould
+    zlom-ai test modules         # ecosystem test modules
+    zlom-ai test run cx80        # offline module tests
+    zlom-ai test all             # all modules offline
+    zlom-ai test app buggy-rust  # test app (work copy)
+    zlom-ai test clamav .        # offline ClamAV scan (report)
+    zlom-ai test auditd          # Linux Audit, read-only
+    zlom-ai test wazuh           # Wazuh local offline
+    zlom-ai test opendkim        # OpenDKIM config/header offline
+    zlom-ai fix .                # code fix plan (dry-run)
+    zlom-ai test fix . --apply   # test->fix->retest loop
+    zlom-ai learn stats          # self-learning: rule weights
+    zlom-ai learn index          # BM25 index of the repo
+    zlom-ai learn teach "phrase => answer"
     zlom-ai --json ask "what is MOULD?"  # JSON output
     zlom-ai -h                           # full help; man/zlom-ai.1
 
 Polish aliases: `zapytaj`, `czat`, `diagnoza`, `wyjasnij`,
-`podpowiedz`, `historia`, `wiedza`, `prywatnosc`. Global options go
+`podpowiedz`, `historia`, `wiedza`, `prywatnosc`, `testuj`,
+`popraw`, `naucz`, `zapomnij`. Global options go
 before the command; everything after the command is its argument.
+
+## Offline tests, code fixing and self-learning
+
+`test` runs ecosystem modules and any project with no network
+(`CARGO_NET_OFFLINE=true`, `--offline`; cola when available and
+the project has Cargo.rdza), reports in `~/.zlom-ai/tests/`.
+Test apps (buggy-rust, mould-ok, cx80-mix, clamav-smoke, audit-smoke, wazuh-smoke, opendkim-smoke, translations-smoke)
+run in a work copy; the repo original is untouched. `fix` is a
+dry-run with diff by default; writing only with `--apply` and a
+backup in `~/.zlom-ai/fix-backups/`. Self-learning means
+learning from local experience and a BM25 index (rule weights,
+episodes, taught entries, unknown queue) — not language-model
+training, and it never bypasses write consent. Details:
+`docs/zlom-ai-testy.en.md` in the repo root.
 
 ## Optional ollama (localhost only)
 
@@ -91,3 +121,28 @@ user entries take precedence over the built-in base.
 ## Tests
 
     cargo test
+
+## Auditing app and schedule
+
+`zlom-ai audit all|security|modules` (alias `audyt`) runs one
+combined audit of the 12 ecosystem programs plus the
+ClamAV/auditd/Wazuh/OpenDKIM security modules: an
+OK/WARN/FAIL/CRITICAL verdict (codes 0/1/2/3), the
+WARN/CRITICAL/INFECTED/SKIP list, the trend vs the previous
+audit, and history in `~/.zlom-ai/audits/` (`audit report`,
+`audit history`). SKIP (missing tool, e.g. auditd on Termux) is
+not a failure but is counted. The program list comes from the
+SWAPSRV index when the server runs; otherwise the built-in list.
+
+Periodic testing: the schedule is OFF by default.
+`audit schedule --every 6h|12h|daily|weekly [--modules ...]
+[--notify]` shows a dry-run, `--apply` installs ZLOM cron,
+otherwise a systemd user timer, otherwise the daemon
+(`audit daemon [--once]`, single-instance lock, missed runs
+reported, opt-in notifications only on failure/verdict change).
+`audit schedule status|off` manages it. Details and limits:
+docs/zlom-ai-audyt.en.md.
+
+When zlom-ai starts (like other ecosystem programs), the local
+SWAPSRV starts itself and exposes the program/module index;
+disable with `SWAPSRV_AUTOSTART=0` or `swapsrv autostart off`.

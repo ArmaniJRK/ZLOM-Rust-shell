@@ -1,0 +1,9 @@
+From: nadawca@example.invalid
+To: odbiorca@example.invalid
+Subject: test DKIM
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed;
+ d=example.invalid; s=mail; h=from:to:subject;
+ bh=47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=;
+ b=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd=
+
+Tresc wiadomosci testowej.

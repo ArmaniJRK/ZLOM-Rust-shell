@@ -1,0 +1,5 @@
+{"timestamp":"2026-12-31T08:00:00.000+0100","rule":{"level":3,"id":"550","description":"Integrity checksum changed","groups":["ossec","syscheck","fim"]},"syscheck":{"path":"/etc/passwd","event":"modified"},"full_log":"File /etc/passwd modified"}
+{"timestamp":"2026-12-31T08:01:00.000+0100","rule":{"level":7,"id":"5710","description":"authentication failure","groups":["authentication","sshd"]},"full_log":"Failed password for testuser from 192.168.1.50"}
+{"timestamp":"2026-12-31T08:02:00.000+0100","rule":{"level":12,"id":"100100","description":"ClamAV infection FOUND","groups":["clamav","malware"]},"full_log":"/tmp/zly: Trojan.Test FOUND"}
+{"timestamp":"2026-12-31T08:03:00.000+0100","rule":{"level":7,"id":"19007","description":"SCA check failed","groups":["sca"]},"full_log":"SCA policy check failed"}
+{"timestamp":"2026-12-31T08:04:00.000+0100","rule":{"level":5,"id":"23505","description":"vulnerability detected","groups":["vulnerability-detector"]},"full_log":"CVE-TEST package outdated"}

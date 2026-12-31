@@ -43,6 +43,13 @@ Przykłady:
 fn main() -> ExitCode {
     // args_os, nie args: nie-UTF8 nazwa pliku nie może panikować.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    {
+        let text_args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        translations::swapsrv_autostart::ensure_for_args(&text_args, "translate");
+    }
     let mut from: Option<Language> = None;
     let mut to: Option<Language> = None;
     let mut input: Option<PathBuf> = None;

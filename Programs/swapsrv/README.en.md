@@ -193,3 +193,35 @@ A missing field means unlimited.
   `symlink_metadata` check before writing (weaker, TOCTOU race
   possible), and `--run` looks up `.exe` programs in absolute
   PATH entries.
+
+## Autostart and program/module index (0.2.0)
+
+The server starts itself when any ecosystem program starts
+(zlom, cx80, rdza, cola, mouldc, translate, zlom-ai,
+zlom-edit/proc/db/dev/usb): the shared `swapsrv_autostart`
+module health-checks 127.0.0.1:7421 (short timeout) and starts
+a background daemon under a lock when the server is down
+(pid/log in `~/.swapsrv/`, localhost-only bind by default).
+Failure is a warning; the program runs on; skipped for
+`-h`/`--version` and in tests. Disable with
+`SWAPSRV_AUTOSTART=0` or `swapsrv autostart off`
+(`autostart = false` in the config). Commands:
+`swapsrv autostart status|on|off`, `swapsrv ensure`
+(idempotent), `swapsrv stop` (only its own pidfile daemon,
+process verified). SWAPSRV never autostarts itself. Autostart
+works when the swapsrv binary is on PATH/beside the program.
+
+Sharing index: `swapsrv index [--json] [--capability X]
+[--search TEXT] [--format rdza]`, HTTP `GET /index`
+(JSON/.rdza, filters) and `GET /health` on localhost. The
+index holds ecosystem programs with versions, wrappers from
+`Programs/wrappers/*.rdza` (capabilities, publish/subscribe,
+autonomous; directory via `--wrappers`, config `wrappers`,
+`SWAPSRV_WRAPPERS`) and published modules (kind/platform/
+SHA-256/size), with a cache refreshed on change. Local reads
+need no token only from loopback; publishing still needs a
+token and consent. The index holds no secrets or home paths
+and is local — not a public registry. Used by
+`zlom wrapper discover`, `cx80 index` and the zlom-ai audit.
+The daemon lives until `swapsrv stop`/restart; on Termux
+Android may kill the background process.

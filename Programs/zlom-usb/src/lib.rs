@@ -13,6 +13,7 @@
 
 pub mod json;
 pub mod mould_core;
+pub mod swapsrv_autostart;
 pub mod usb;
 
 pub use usb::{

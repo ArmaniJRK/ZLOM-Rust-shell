@@ -573,6 +573,7 @@ fn run(opts: &Opts) -> Result<(String, Value), String> {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    zlom_usb::swapsrv_autostart::ensure_for_args(&argv, "zlom-usb");
     let json = argv.iter().any(|a| a == "--json");
     let opts = match parse_opts(&argv) {
         Ok(o) => o,

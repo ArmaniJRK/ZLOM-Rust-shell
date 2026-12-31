@@ -32,6 +32,7 @@
 pub mod cores;
 pub mod engine;
 pub mod mould_core;
+pub mod swapsrv_autostart;
 pub mod syntax;
 
 use std::io::{Read, Write};

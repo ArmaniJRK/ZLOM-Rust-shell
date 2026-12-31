@@ -15,6 +15,7 @@
 
 pub mod cli;
 pub mod platform;
+pub mod swapsrv_autostart;
 
 mod brace;
 mod emit;

@@ -1,4 +1,4 @@
-.TH SWAPSRV 1 "2026-12-30" "swapsrv 0.1.0" "ZLOM"
+.TH SWAPSRV 1 "2026-12-30" "swapsrv 0.2.0" "ZLOM"
 .SH NAZWA
 swapsrv \- dwukierunkowy serwer modułów i artefaktów
 .SH SKŁADNIA
@@ -14,8 +14,23 @@ swapsrv \- dwukierunkowy serwer modułów i artefaktów
 .br
 .B swapsrv replicate pull|push|sync
 .br
+.B swapsrv autostart status|on|off
+.br
+.B swapsrv ensure|stop
+.br
+.B swapsrv index [--json] [--capability X] [--search TEKST] [--format rdza]
+.br
 .SH OPIS
 SWAPSRV udostępnia między programami moduły źródłowe i gotowe artefakty Rust: .rlib, .so, .a, .o, binarki i paczki .rdza, z metadata platformy i wersji rustc, weryfikacją SHA\-256 i podpisu HMAC. Publikowanie wymaga tokenu i zgody w configu. Nikto i burp to defensywny audyt własnego serwera i ruchu.
+.SH AUTOSTART I INDEX
+Serwer uruchamia się sam przy starcie programów ekosystemu
+(health 127.0.0.1:7421, daemon pod lockiem, pid/log ~/.swapsrv/,
+bind localhost domyślnie; wyłączenie SWAPSRV_AUTOSTART=0 albo
+autostart off). GET /index wystawia index programów/modułów do
+współdzielenia (programy z wersjami, wrappery, opublikowane
+moduły z SHA-256), GET /health status; odczyt lokalny bez tokenu
+tylko z loopback, publikacja dalej token i zgoda, index bez
+sekretów.
 .SH OPCJE
 .TP
 .B \-h, \-\-help
@@ -33,8 +48,9 @@ filtr platformy
 .B \-\-force
 wymuś nadpisanie przy publikacji
 .SH ŚRODOWISKO
-SWAPSRV_URL, SWAPSRV_TOKEN
+SWAPSRV_URL, SWAPSRV_TOKEN, SWAPSRV_AUTOSTART, SWAPSRV_BIN,
+SWAPSRV_HOME, SWAPSRV_WRAPPERS
 .SH KODY WYJŚCIA
 0 sukces, 1 błąd, 2 błąd użycia.
 .SH ZOBACZ TAKŻE
-zlom(1), rdza(1), cola(1), translate(1), mouldc(1)
+zlom(1), rdza(1), cola(1), translate(1), mouldc(1), zlom\-edit(1), zlom\-proc(1), zlom\-db(1), zlom\-dev(1), zlom\-ai(1), zlom\-usb(1)

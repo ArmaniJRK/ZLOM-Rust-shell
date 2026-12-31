@@ -11,6 +11,7 @@
 //! `mould check|info|emit|run plik.mould`.
 
 pub mod mould_core;
+pub mod swapsrv_autostart;
 pub mod procfs;
 pub mod service;
 pub mod sys;

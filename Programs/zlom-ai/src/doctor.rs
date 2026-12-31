@@ -3,7 +3,10 @@
 //! tylko na jawnie skonfigurowanym loopback.
 
 use crate::config::{check_model_file, validate_ollama_url, Config, Lang};
-use crate::{history, knowledge, mould_core, ollama};
+use crate::{
+    audit, auditd, clamav, history, knowledge, mould_core, ollama, opendkim, swapsrv_autostart,
+    tester, wazuh,
+};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +233,208 @@ pub fn doctor(config: &Config, probe: bool, lang: Lang) -> Vec<Check> {
             },
         )),
         Err(e) => checks.push(check("mould-core", Status::Fail, e)),
+    }
+
+    // Narzędzia testów offline: cargo/cola/rustc/cx80 w PATH
+    // albo cache RDZA. Brak cargo = testy Rust niedostępne,
+    // brak coli/cx80 to tylko ostrzeżenie (fallbacki istnieją).
+    for tool in ["cargo", "rustc", "cola", "cx80"] {
+        match tester::find_program(tool) {
+            Some(path) => checks.push(check(
+                &format!("tool-{tool}"),
+                Status::Ok,
+                if pl {
+                    format!("{} (testy offline dostępne)", path.display())
+                } else {
+                    format!("{} (offline tests available)", path.display())
+                },
+            )),
+            None => checks.push(check(
+                &format!("tool-{tool}"),
+                Status::Warn,
+                if pl {
+                    format!("{tool} niedostępny w PATH ani cache RDZA — część testów offline nie zadziała")
+                } else {
+                    format!("{tool} not in PATH or the RDZA cache — some offline tests will not run")
+                },
+            )),
+        }
+    }
+
+    // ClamAV: skaner offline; brak = ostrzeżenie ze SKIP w testach,
+    // baza sygnatur aktualizowana ręcznie (freshclam), nie przez zlom-ai.
+    match clamav::find_clamscan() {
+        Some(path) => {
+            let (status, detail) = match clamav::database_age_days() {
+                Some(days) if days <= 7 => (
+                    Status::Ok,
+                    format!(
+                        "{} (baza sygnatur: {days} dni, skan offline)",
+                        path.display()
+                    ),
+                ),
+                Some(days) => (
+                    Status::Warn,
+                    format!(
+                        "{} (baza sygnatur: {days} dni — zaktualizuj ręcznie: freshclam)",
+                        path.display()
+                    ),
+                ),
+                None => (
+                    Status::Warn,
+                    format!(
+                        "{} (bazy sygnatur nie znaleziono — freshclam ręcznie, online)",
+                        path.display()
+                    ),
+                ),
+            };
+            checks.push(check("clamav", status, detail));
+        }
+        None => checks.push(check(
+            "clamav",
+            Status::Warn,
+            clamav::install_hint(lang).to_string(),
+        )),
+    }
+
+    // auditd: narzędzia Linux Audit; brak/uprawnienia = SKIP.
+    match auditd::find_auditctl() {
+        Some(path) => checks.push(check(
+            "auditd",
+            Status::Ok,
+            format!(
+                "{} (status/reguły tylko-do-odczytu; logi zwykle wymagają roota)",
+                path.display()
+            ),
+        )),
+        None => checks.push(check(
+            "auditd",
+            Status::Warn,
+            auditd::install_hint(lang).to_string(),
+        )),
+    }
+
+    // Wazuh: lokalna instalacja agenta/managera, bez API/sieci.
+    match (
+        wazuh::find_home(),
+        wazuh::find_control(wazuh::find_home().as_deref()),
+    ) {
+        (Some(home), control) => checks.push(check(
+            "wazuh",
+            Status::Ok,
+            format!(
+                "{} (lokalnie offline{})",
+                home.display(),
+                control
+                    .map(|c| format!(", {}", c.display()))
+                    .unwrap_or_default()
+            ),
+        )),
+        (None, Some(control)) => checks.push(check(
+            "wazuh",
+            Status::Warn,
+            format!("{} (brak /var/ossec)", control.display()),
+        )),
+        (None, None) => checks.push(check(
+            "wazuh",
+            Status::Warn,
+            wazuh::install_hint(lang).to_string(),
+        )),
+    }
+
+    // OpenDKIM („OpenDKM” Armaniego rozumiane jako OpenDKIM).
+    match opendkim::find_opendkim() {
+        Some(path) => checks.push(check(
+            "opendkim",
+            Status::Ok,
+            format!(
+                "{} (config/nagłówek DKIM offline; DNS tylko za --dns)",
+                path.display()
+            ),
+        )),
+        None => checks.push(check(
+            "opendkim",
+            Status::Warn,
+            opendkim::install_hint(lang).to_string(),
+        )),
+    }
+
+    // Aplikacja audytująca: harmonogram + ostatni audyt.
+    {
+        let home = config.ai_home();
+        let sched = audit::load_schedule(&home);
+        checks.push(check(
+            "audit-schedule",
+            Status::Ok,
+            audit::format_schedule(&sched, lang),
+        ));
+        match audit::audit_history(&home, 1).first() {
+            Some(last) => checks.push(check(
+                "audit-last",
+                Status::Ok,
+                if pl {
+                    format!("ostatni audyt: {last} (zlom-ai audit report)")
+                } else {
+                    format!("last audit: {last} (zlom-ai audit report)")
+                },
+            )),
+            None => checks.push(check(
+                "audit-last",
+                Status::Warn,
+                if pl {
+                    "brak audytów — uruchom: zlom-ai audit all".into()
+                } else {
+                    "no audits yet — run: zlom-ai audit all".into()
+                },
+            )),
+        }
+    }
+
+    // SWAPSRV: autostart przy starcie programów + index.
+    {
+        let status = audit::swapsrv_status();
+        let (check_status, detail) = if status.running && status.bind_localhost_only {
+            (
+                Status::Ok,
+                format!(
+                    "{} działa, autostart {}, index {} programów, bind {} (localhost)",
+                    status.bind,
+                    if status.autostart_enabled {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    status
+                        .index_programs
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    status.bind
+                ),
+            )
+        } else if !status.bind_localhost_only {
+            (
+                Status::Warn,
+                format!(
+                    "bind {} szerszy niż localhost (jawna konfiguracja?)",
+                    status.bind
+                ),
+            )
+        } else {
+            (
+                Status::Warn,
+                format!(
+                    "nie działa ({}); autostart {} — start przy programie ekosystemu albo: swapsrv ensure",
+                    status.bind,
+                    if status.autostart_enabled {
+                        "on"
+                    } else {
+                        "off (SWAPSRV_AUTOSTART=0/config)"
+                    }
+                ),
+            )
+        };
+        let _ = swapsrv_autostart::DEFAULT_BIND;
+        checks.push(check("swapsrv", check_status, detail));
     }
 
     checks

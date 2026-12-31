@@ -744,6 +744,19 @@ impl SwapClient {
         }
     }
 
+    /// `GET /index`: index programów/modułów SWAPSRV (JSON).
+    pub fn index(&self) -> Result<String, String> {
+        let (status, body) = self.request("GET", "/index", &[], &[])?;
+        if status == 200 {
+            Ok(String::from_utf8_lossy(&body).into_owned())
+        } else {
+            Err(format!(
+                "SWAPSRV index: HTTP {status}: {}",
+                String::from_utf8_lossy(&body).trim()
+            ))
+        }
+    }
+
     /// `swapsrv list`: JSON z nazwami modułów (discovery).
     pub fn list_modules(&self) -> Result<String, String> {
         let (status, body) = self.request("GET", "/", &[], &[])?;
@@ -887,6 +900,17 @@ pub fn discover(client: &SwapClient, dir: &Path) -> (Vec<Registration>, Option<S
         }
     }
     let mut server_error = None;
+    // Index SWAPSRV: programy/wrappery do współdzielenia jako
+    // rejestracje status=index; prawdziwe rejestracje (heartbeat)
+    // nadpisują je poniżej per nazwa.
+    match client.index() {
+        Ok(json) => {
+            for reg in parse_index_registrations(&json) {
+                by_name.entry(reg.name.clone()).or_insert(reg);
+            }
+        }
+        Err(e) => server_error = Some(e),
+    }
     match client.list_modules() {
         Ok(json) => {
             for module in extract_module_names(&json) {
@@ -904,11 +928,22 @@ pub fn discover(client: &SwapClient, dir: &Path) -> (Vec<Registration>, Option<S
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => server_error = Some(e),
+                    Err(e) => {
+                        if server_error.is_none() {
+                            server_error = Some(e);
+                        }
+                    }
                 }
             }
+            // Lista modułów działa: brak /index (starszy serwer)
+            // to fallback, nie błąd discovery.
+            server_error = None;
         }
-        Err(e) => server_error = Some(e),
+        Err(e) => {
+            if server_error.is_none() {
+                server_error = Some(e);
+            }
+        }
     }
     (by_name.into_values().collect(), server_error)
 }
@@ -931,6 +966,64 @@ fn extract_module_names(json: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// Wrappery z indexu SWAPSRV jako rejestracje status=index
+/// (bez pid/heartbeat — to katalog współdzielenia, nie proces).
+fn parse_index_registrations(json: &str) -> Vec<Registration> {
+    let Some(start) = json.find("\"wrappers\":[") else {
+        return Vec::new();
+    };
+    let section = &json[start..];
+    let end = section.find("\"modules\":[").unwrap_or(section.len());
+    let section = &section[..end];
+    let field = |obj: &str, key: &str| -> String {
+        let needle = format!("\"{key}\":\"");
+        obj.find(&needle)
+            .and_then(|pos| {
+                let rest = &obj[pos + needle.len()..];
+                rest.find('"').map(|end| rest[..end].to_string())
+            })
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for obj in section.split("},{") {
+        let name = field(obj, "name");
+        if name.is_empty() || !valid_module_name(&name) {
+            continue;
+        }
+        let caps_start = obj.find("\"capabilities\":[");
+        let capabilities = caps_start
+            .map(|pos| {
+                let rest = &obj[pos..];
+                let end = rest.find(']').unwrap_or(rest.len());
+                rest[..end]
+                    .split('"')
+                    .filter(|part| {
+                        !part.is_empty()
+                            && !part.contains([':', '[', ']', ',', '{', '}'])
+                            && *part != "capabilities"
+                    })
+                    .map(|part| part.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(Registration {
+            name,
+            version: field(obj, "version"),
+            description: field(obj, "description"),
+            pid: 0,
+            status: "index".to_string(),
+            started: 0,
+            heartbeat: 0,
+            capabilities,
+            publish: Vec::new(),
+            subscribe: Vec::new(),
+            host: String::new(),
+            source: Source::SwapSrv,
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

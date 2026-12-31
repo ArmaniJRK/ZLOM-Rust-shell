@@ -35,11 +35,14 @@ offline anywhere cargo runs (Linux, Termux).
   service registry, app data.
 - `Programs/zlom-dev` — ZLOM-DEV dev center: git, Rust build/tests,
   diagnostics, RDZA/COLA integration.
-- `Programs/zlom-ai` — ZLOM-AI 0.2.0 offline local assistant;
-  offline module/test-app tests, rule-based code fixing
-  (dry-run/--apply with backup) and self-learning from
-  experience and a BM25 index (not model training).
-  Docs: docs/zlom-ai-testy.en.md.
+- `Programs/zlom-ai` — ZLOM-AI 0.2.1 offline local assistant
+  and auditing app; offline module/test-app tests, a combined
+  audit of the programs + ClamAV/auditd/Wazuh/OpenDKIM with a
+  trend and a periodic-testing schedule (off by default),
+  rule-based code fixing (dry-run/--apply with backup) and
+  self-learning from experience and a BM25 index (not model
+  training). Docs: docs/zlom-ai-testy.en.md,
+  docs/zlom-ai-audyt.en.md.
 - `Programs/zlom-usb` — ZLOM-USB USB device management.
 - `Programs/cx80` — CX80 0.2.0, the x8 engine: gets everything,
   writes everything. 8 language cores over a shared AST/IR,
@@ -428,7 +431,7 @@ Rust core, Tor/HTTPS transport as in RDZA.
 
 ## SWAPSRV — module server
 
-`Programs/swapsrv/` holds SWAPSRV 0.1.0, a bidirectional
+`Programs/swapsrv/` holds SWAPSRV 0.2.0, a bidirectional
 module/library server in Rust (descriptor `Programs/SWAPSRV.arm21`).
 Another program fetches a module or publishes its own over
 127.0.0.1:7421: `swapsrv list|info|get|put`, publishing with token
@@ -439,6 +442,13 @@ auto-translates foreign modules to Rust. Files output by rdza or
 cola get the `.rdza` extension by default (opt out
 `--keep-extension` / `RDZA_KEEP_EXTENSION=1`).
 Details: `Programs/swapsrv/README.en.md`.
+
+Autostart and index: the server starts itself when ecosystem
+programs start (127.0.0.1:7421 health check, daemon under a
+lock, disable with `SWAPSRV_AUTOSTART=0`/`swapsrv autostart
+off`) and exposes a shareable program/module index
+(`swapsrv index`, `GET /index`, `cx80 index`,
+`zlom wrapper discover`). Docs: docs/zlom-ai-audyt.en.md.
 
 Own-server audit: `swapsrv nikto [URL]` (headers, methods, version
 disclosure, dangerous paths and traversal, upload without token,

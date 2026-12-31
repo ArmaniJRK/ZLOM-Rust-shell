@@ -6816,6 +6816,7 @@ fn main() {
     // Globalne flagi transportu przed komendą:
     // rdza --tor update | rdza --no-tor install x | rdza --tor=auto search y
     let mut argv: Vec<String> = env::args().skip(1).collect();
+    rdza::swapsrv_autostart::ensure_for_args(&argv, "rdza");
     // Globalna flaga sandboxa tylko przed komendą:
     // rdza --sandbox=full install x (po komendzie obsługuje ją
     // parse_opts / cola, a argumenty aplikacji zostają nietknięte).

@@ -12,6 +12,7 @@
 pub mod db;
 pub mod json;
 pub mod mould_core;
+pub mod swapsrv_autostart;
 
 pub use db::{
     atomic_write, default_path, format_fields, lock_path_for, now_secs, read_capped, valid_name,

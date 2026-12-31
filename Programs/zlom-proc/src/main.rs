@@ -712,6 +712,7 @@ fn cmd_service(o: &Opts) {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    zlom_proc::swapsrv_autostart::ensure_for_args(&argv, "zlom-proc");
     let cmd = argv.first().map(|s| s.as_str()).unwrap_or("list");
     match cmd {
         "-h" | "--help" | "help" => {

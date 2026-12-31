@@ -33,11 +33,14 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   historia operacji, rejestr usług, dane aplikacji.
 - `Programs/zlom-dev` — ZLOM-DEV, centrum programistyczne: git,
   kompilacja i testy Rust, diagnostyka, integracja RDZA/COLA.
-- `Programs/zlom-ai` — ZLOM-AI 0.2.0, offline lokalny asystent,
-  opcjonalna lokalna ollama tylko loopback; testy offline modułów
-  i aplikacji testowych, poprawki kodu regułami (dry-run/--apply
-  z backupem) oraz samonauka na doświadczeniach i indeksie BM25
-  (nie trening modelu). Docs: docs/zlom-ai-testy.md (+EN).
+- `Programs/zlom-ai` — ZLOM-AI 0.2.1, offline lokalny asystent
+  i aplikacja audytująca, opcjonalna lokalna ollama tylko
+  loopback; testy offline modułów i aplikacji testowych, audyt
+  łączny programów + ClamAV/auditd/Wazuh/OpenDKIM z trendem
+  i harmonogramem okresowego testowania (domyślnie wyłączonym),
+  poprawki kodu regułami (dry-run/--apply z backupem) oraz
+  samonauka na doświadczeniach i indeksie BM25 (nie trening
+  modelu). Docs: docs/zlom-ai-testy.md, docs/zlom-ai-audyt.md (+EN).
 - `Programs/zlom-usb` — ZLOM-USB, zarządzanie urządzeniami USB,
   mount/eject/modeswitch, wykrywanie adb/fastboot/heimdall.
 - `Programs/cx80` — CX80 0.2.0, silnik język x8: kuma wszystko,
@@ -467,7 +470,7 @@ na Rust przed buildem. Rdzeń Rust, transport Tor/HTTPS jak w RDZA.
 
 ## SWAPSRV — serwer modułów
 
-W `Programs/swapsrv/` mieszka SWAPSRV 0.1.0, dwukierunkowy serwer
+W `Programs/swapsrv/` mieszka SWAPSRV 0.2.0, dwukierunkowy serwer
 modułów/bibliotek w Rust (deskryptor `Programs/SWAPSRV.arm21`).
 Drugi program pobiera moduł albo publikuje własny przez port
 127.0.0.1:7421: `swapsrv list|info|get|put`, publikacja z tokenem
@@ -478,6 +481,13 @@ publish/fetch dla COLA, `swapsrv get --translate` tłumaczy obcy
 moduł na Rust. Pliki po wyjściu z rdza albo cola domyślnie dostają
 rozszerzenie `.rdza` (opt-out `--keep-extension` /
 `RDZA_KEEP_EXTENSION=1`). Szczegóły: `Programs/swapsrv/README.md`.
+
+Autostart i index: serwer uruchamia się sam przy starcie
+programów ekosystemu (health 127.0.0.1:7421, daemon pod lockiem,
+wyłączenie `SWAPSRV_AUTOSTART=0`/`swapsrv autostart off`) i
+wystawia index programów/modułów do współdzielenia
+(`swapsrv index`, `GET /index`, `cx80 index`,
+`zlom wrapper discover`). Docs: docs/zlom-ai-audyt.md (+EN).
 
 Audyt własnego serwera: `swapsrv nikto [URL]` (nagłówki, metody,
 ujawnianie wersji, niebezpieczne ścieżki i traversal, upload bez

@@ -13,8 +13,29 @@ fn usage() {
 SERWER:
   swapsrv serve [--config swapsrv.rdza] [--bind 127.0.0.1:7421]
                 [--root modules] [--token TOKEN] [--allow-upload]
+                [--wrappers Programs/wrappers]
   Domyślnie read-only, tylko localhost. Upload wymaga tokenu
   i flagi --allow-upload.
+
+AUTOSTART I INDEX:
+  Programy ekosystemu (zlom, cx80, rdza, cola, mouldc, translate,
+  zlom-ai, zlom-edit/proc/db/dev/usb) przy starcie zapewniają
+  działający lokalny SWAPSRV (health 127.0.0.1:7421, daemon w tle
+  pod lockiem, pid/log w ~/.swapsrv/). Porażka = ostrzeżenie,
+  program działa dalej. Wyłączenie: SWAPSRV_AUTOSTART=0 albo
+  swapsrv autostart off. SWAPSRV sam siebie nie autostartuje.
+  swapsrv autostart status|on|off
+  swapsrv ensure               idempotentnie zapewnij serwer
+  swapsrv stop                 zatrzymaj własny daemon (pidfile)
+  swapsrv index [--json] [--capability X] [--search TEKST]
+                [--format rdza] [--server ADRES]
+  Index programów/modułów do współdzielenia: programy ekosystemu
+  z wersjami, wrappery z Programs/wrappers/*.rdza (capabilities,
+  publish/subscribe) i opublikowane moduły (kind/platforma/
+  SHA-256/rozmiar). HTTP: GET /index (JSON, ?format=rdza,
+  ?capability=X&search=Y), GET /health. Odczyt lokalny bez
+  tokenu tylko z localhost; publikacja dalej token + zgoda.
+  Index nie zawiera sekretów ani ścieżek domowych.
 
 KLIENT:
   swapsrv list [--kind RODZAJ] [--platform PLATFORMA] [--server ADRES]
@@ -99,6 +120,11 @@ struct Args {
     abi: Option<String>,
     executable: bool,
     dry_run: bool,
+    wrappers: Option<String>,
+    json: bool,
+    capability: Option<String>,
+    search: Option<String>,
+    format: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Args {
@@ -134,6 +160,11 @@ fn parse_args(argv: &[String]) -> Args {
         abi: None,
         executable: false,
         dry_run: false,
+        wrappers: None,
+        json: false,
+        capability: None,
+        search: None,
+        format: None,
     };
     let mut i = 0;
     while i < argv.len() {
@@ -195,6 +226,23 @@ fn parse_args(argv: &[String]) -> Args {
             }
             "--executable" => a.executable = true,
             "--dry-run" => a.dry_run = true,
+            "--wrappers" => {
+                i += 1;
+                a.wrappers = argv.get(i).cloned();
+            }
+            "--json" => a.json = true,
+            "--capability" => {
+                i += 1;
+                a.capability = argv.get(i).cloned();
+            }
+            "--search" => {
+                i += 1;
+                a.search = argv.get(i).cloned();
+            }
+            "--format" => {
+                i += 1;
+                a.format = argv.get(i).cloned();
+            }
             "--name" => {
                 i += 1;
                 a.name = argv.get(i).cloned();
@@ -324,6 +372,9 @@ fn main() {
             }
             if args.allow_upload {
                 cfg.upload = true;
+            }
+            if let Some(w) = &args.wrappers {
+                cfg.wrappers = Some(PathBuf::from(w));
             }
             if cfg.audit_log.is_none() {
                 cfg.audit_log = Some(PathBuf::from("swapsrv-audit.log"));
@@ -646,6 +697,125 @@ fn main() {
                     }
                 }
                 Err(e) => fail(format!("replicate {mode}: {e}")),
+            }
+        }
+        "autostart" => {
+            match args.pos.first().map(|s| s.as_str()) {
+                Some("status") | None => {
+                    println!("{}", swapsrv::swapsrv_autostart::status_text());
+                }
+                Some("on") => {
+                    match swapsrv::swapsrv_autostart::set_autostart_config(true) {
+                        Ok(path) => println!(
+                            "autostart SWAPSRV: on (zapisane w {}; wyłącz: swapsrv autostart off albo SWAPSRV_AUTOSTART=0)",
+                            path.display()
+                        ),
+                        Err(e) => fail(e),
+                    }
+                }
+                Some("off") => {
+                    match swapsrv::swapsrv_autostart::set_autostart_config(false) {
+                        Ok(path) => println!(
+                            "autostart SWAPSRV: off (zapisane w {}; działający daemon zatrzymaj: swapsrv stop)",
+                            path.display()
+                        ),
+                        Err(e) => fail(e),
+                    }
+                }
+                Some(other) => fail(format!(
+                    "autostart: nieznana akcja {other:?} (status|on|off)"
+                )),
+            }
+        }
+        "ensure" => {
+            use swapsrv::swapsrv_autostart::EnsureOutcome;
+            match swapsrv::swapsrv_autostart::ensure_server() {
+                EnsureOutcome::AlreadyRunning => {
+                    println!("SWAPSRV już działa ({})", swapsrv::swapsrv_autostart::configured_bind())
+                }
+                EnsureOutcome::Started(pid) => println!(
+                    "SWAPSRV wystartował w tle (pid {pid}, {}, pid/log w ~/.swapsrv/)",
+                    swapsrv::swapsrv_autostart::configured_bind()
+                ),
+                EnsureOutcome::Disabled => {
+                    println!("autostart SWAPSRV wyłączony (SWAPSRV_AUTOSTART=0 albo config); włącz: swapsrv autostart on");
+                    std::process::exit(3);
+                }
+                EnsureOutcome::RemoteConfigured => {
+                    println!("SWAPSRV_URL wskazuje zdalny serwer; lokalnego daemona nie startuję");
+                    std::process::exit(3);
+                }
+                EnsureOutcome::NotFound => {
+                    fail("binarki swapsrv nie ma w PATH ani obok programu".into())
+                }
+                EnsureOutcome::Failed(reason) => fail(reason),
+            }
+        }
+        "stop" => match swapsrv::swapsrv_autostart::stop_daemon() {
+            Ok(text) => println!("{text}"),
+            Err(e) => fail(e),
+        },
+        "index" => {
+            // Najpierw serwer (GET /index), bez serwera index
+            // lokalny z wrapperów i root modułów.
+            let mut query = String::new();
+            let mut add = |key: &str, value: &str| {
+                query.push_str(if query.is_empty() { "?" } else { "&" });
+                query.push_str(&format!("{key}={}", value.replace(' ', "%20")));
+            };
+            if let Some(c) = &args.capability {
+                add("capability", c);
+            }
+            if let Some(t) = &args.search {
+                add("search", t);
+            }
+            if args.format.as_deref() == Some("rdza") {
+                add("format", "rdza");
+            }
+            let from_server = request(&args.server, "GET", &format!("/index{query}"), None, &[])
+                .ok()
+                .filter(|r| r.status == 200)
+                .map(|r| String::from_utf8_lossy(&r.body).into_owned());
+            match from_server {
+                Some(body) if args.json || args.format.as_deref() == Some("rdza") => {
+                    println!("{body}");
+                }
+                Some(body) => {
+                    // Czytelna lista z JSON-a serwera: nazwy programów.
+                    let names = swapsrv::swapsrv_autostart::parse_index_program_names(&body);
+                    println!(
+                        "index SWAPSRV ({}): {} programów: {}",
+                        args.server,
+                        names.len(),
+                        names.join(", ")
+                    );
+                    println!("pełny index: swapsrv index --json");
+                }
+                None => {
+                    let root = PathBuf::from(args.root.clone().unwrap_or_else(|| {
+                        swapsrv::swapsrv_autostart::swapsrv_home()
+                            .join("modules")
+                            .to_string_lossy()
+                            .into_owned()
+                    }));
+                    let wrappers = swapsrv::index::find_wrappers_dir(
+                        args.wrappers.as_deref().map(std::path::Path::new),
+                    );
+                    let idx = swapsrv::index::build_index(&root, wrappers.as_deref());
+                    let filtered = swapsrv::index::filter_index(
+                        &idx,
+                        args.capability.as_deref(),
+                        args.search.as_deref(),
+                    );
+                    if args.json {
+                        println!("{}", swapsrv::index::index_json(&filtered));
+                    } else if args.format.as_deref() == Some("rdza") {
+                        print!("{}", swapsrv::index::index_rdza(&filtered));
+                    } else {
+                        println!("(serwer niedostępny — index lokalny)");
+                        println!("{}", swapsrv::index::index_text(&filtered));
+                    }
+                }
             }
         }
         "mould" => {
