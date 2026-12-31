@@ -29,7 +29,7 @@ pub const ECOSYSTEM: &[(&str, &str, &str)] = &[
     ),
     ("translate", "Translations", "tłumacz kodu translate"),
     ("swapsrv", "Programs/swapsrv", "serwer modułów SWAPSRV"),
-    ("cx80", "Programs/cx80", "CX80 język x8, silnik 8 rdzeni"),
+    ("cx80", "Programs/cx80", "CX80 język x11, silnik 11 rdzeni"),
     ("zlom-edit", "Programs/zlom-edit", "edytor TUI"),
     ("zlom-proc", "Programs/zlom-proc", "menedżer procesów"),
     ("zlom-db", "Programs/zlom-db", "lokalna baza"),

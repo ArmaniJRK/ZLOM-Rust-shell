@@ -1,6 +1,6 @@
-.TH CX80 1 "2026-12-31" "cx80 0.2.0" "ZLOM"
+.TH CX80 1 "2026-12-31" "cx80 0.3.0" "ZLOM"
 .SH NAZWA
-cx80 \- CX80, język x8: kuma wszystko, pisze wszystko
+cx80 \- CX80, język x11: kuma wszystko, pisze wszystko
 .SH SKŁADNIA
 .B cx80 init NAZWA
 .br
@@ -22,8 +22,9 @@ cx80 \- CX80, język x8: kuma wszystko, pisze wszystko
 .br
 .B cx80 mould check|info|emit|run plik.mould
 .SH OPIS
-Jeden program ze składnią wymieszaną między 8 językami ZLOM
-(rust, mould, python, kotlin, node, c, cpp, ruby), jedna
+Jeden program ze składnią wymieszaną między 11 językami
+(rust, mould, python, kotlin, node, c, cpp, ruby, go, java, php;
+nazwa CX80 zostaje, go/java/php tylko w CX80), jedna
 przestrzeń nazw. Zmienna z Pythona widoczna w linii Rusta/MOULD/
 Ruby/Node, funkcja z jednej składni wywoływalna inną, nawiasy
 () i [] wymienne, bloki {}, wcięcia albo end. Pakiet Cx80.rdza
@@ -32,7 +33,7 @@ capability i konsultuje znaleziska przez explain command;
 --require-ai blokuje bez strażnika. Build składa jeden binarny
 program przez Translations do Rusta; emit wypisuje program czystą
 składnią wybranego języka; syntax pokazuje mapę składni.
-Od 0.2.0 CX80 jest silnikiem z 8 rdzeniami języków (po jednym
+Od 0.3.0 CX80 jest silnikiem z 11 rdzeniami języków (po jednym
 na język: reguły składni, wykrywanie, parse do wspólnego AST/IR,
 emit, check, snippet dowodowy 42); cx80 cores listuje rdzenie,
 cx80 core <jezyk> pokazuje reguły i sprawdza/emituje plik,

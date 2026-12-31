@@ -3,19 +3,17 @@
 //! traittem `LanguageCore` (frontend pomieszanej składni -> wspólne
 //! AST/IR CX80 -> Translations), ale reguły i scoring są tego rdzenia.
 
-use translations::Language;
+use super::{CoreLanguage, CoreRules, LanguageCore};
 
-use super::{CoreRules, LanguageCore};
-
-/// Rdzeń języka cpp w silniku CX80 (jeden z 8).
+/// Rdzeń języka cpp w silniku CX80 (jeden z 11).
 pub struct CppCore;
 
 pub const RULES: CoreRules = CoreRules {
-    language: Language::Cpp,
+    language: CoreLanguage::Cpp,
     label: "cpp",
     aliases: &["c++", "cxx", "cc"],
     extensions: &["cpp", "cc", "cxx", "hpp"],
-    version: "0.2.0",
+    version: "0.3.0",
     print_forms: &["std::cout << x << std::endl;"],
     assign_forms: &["long long x = 1;", "auto x = 1;"],
     function_forms: &["long long f(long long a) { }"],

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- CX80 0.3.0: three new cores, Go, Java and PHP, just like the
+  rest (src/cores/{go,java,php}.rs: rules, detection,
+  parse/emit/check, 42 snippet) — 11 cores in total, the x11
+  language, the CX80 name stays (Forge 0.3.0 builds 9 languages,
+  CX80 0.3.0 mixes 11 in one program). Mixing and @go/@java/@php
+  sections, complete-program emit (package main / class Main /
+  <?php) via dedicated generators, engine test with 110
+  directions, guardian patterns for Go/Java/PHP, init with 11
+  modules. Translations and the 56 language2language scripts
+  unchanged; execution still through Rust.
+
 - Small security/audit package: zlom-ai 0.2.1 as the auditing
   app (audit all/security/modules, trend, history, periodic
   schedule off by default: ZLOM cron/systemd/daemon) + SWAPSRV

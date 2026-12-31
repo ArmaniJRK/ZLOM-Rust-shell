@@ -1,7 +1,8 @@
-//! 8 rdzeni języków silnika CX80.
+//! 11 rdzeni języków silnika CX80.
 //!
-//! CX80 jest silnikiem: każdy z 8 języków ZLOM (rust, mould, python,
-//! kotlin, node, c, cpp, ruby) ma własny rdzeń w osobnym module
+//! CX80 jest silnikiem: każdy z 11 języków (rust, mould, python,
+//! kotlin, node, c, cpp, ruby oraz od 0.3.0 go, java, php) ma własny
+//! rdzeń w osobnym module
 //! (`cores::rust`, `cores::mould`, ...). Rdzeń niesie reguły swojej
 //! składni (formy print, przypisań i funkcji, komentarze, literały,
 //! styl bloków), wykrywa swoją składnię scoringiem markerów, parsuje
@@ -12,14 +13,20 @@
 //! Translations, nie pełne natywne runtime'y/VM każdego języka —
 //! nie ma tu wbudowanego interpretera Pythona/Node ani JVM. Wykonanie
 //! idzie przez kompilację wspólnego AST do Rusta (silnik, `engine`).
-//! Skrypty język2język Translations i `translate` zostają bez zmian;
-//! rdzenie korzystają z biblioteki Translations, nie zastępują jej.
+//! Skrypty język2język Translations i `translate` zostają bez zmian
+//! (dalej 8 języków i 56 skryptów); rdzenie go/java/php żyją tylko
+//! w CX80 i emitują własnymi generatorami, pozostałe korzystają
+//! z biblioteki Translations, nie zastępują jej. Nazwa CX80 zostaje
+//! (marka C+x8+0), w środku od 0.3.0 jest już x11.
 
 pub mod c;
 pub mod cpp;
+pub mod go;
+pub mod java;
 pub mod kotlin;
 pub mod mould;
 pub mod node;
+pub mod php;
 pub mod python;
 pub mod ruby;
 pub mod rust;
@@ -28,10 +35,120 @@ use translations::Language;
 
 use crate::syntax::{self, Program, SyntaxEntry};
 
+/// Język rdzenia CX80: 8 języków Translations plus go/java/php,
+/// które żyją tylko w CX80 (Translations i 56 skryptów język2język
+/// zostają bez zmian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreLanguage {
+    Rust,
+    Mould,
+    Python,
+    Kotlin,
+    Node,
+    C,
+    Cpp,
+    Ruby,
+    Go,
+    Java,
+    Php,
+}
+
+impl CoreLanguage {
+    pub fn all() -> [CoreLanguage; 11] {
+        [
+            CoreLanguage::Rust,
+            CoreLanguage::Mould,
+            CoreLanguage::Python,
+            CoreLanguage::Kotlin,
+            CoreLanguage::Node,
+            CoreLanguage::C,
+            CoreLanguage::Cpp,
+            CoreLanguage::Ruby,
+            CoreLanguage::Go,
+            CoreLanguage::Java,
+            CoreLanguage::Php,
+        ]
+    }
+
+    /// Nazwa języka (node ma nazwę javascript jak w Translations).
+    pub fn name(&self) -> &'static str {
+        match self {
+            CoreLanguage::Rust => "rust",
+            CoreLanguage::Mould => "mould",
+            CoreLanguage::Python => "python",
+            CoreLanguage::Kotlin => "kotlin",
+            CoreLanguage::Node => "javascript",
+            CoreLanguage::C => "c",
+            CoreLanguage::Cpp => "cpp",
+            CoreLanguage::Ruby => "ruby",
+            CoreLanguage::Go => "go",
+            CoreLanguage::Java => "java",
+            CoreLanguage::Php => "php",
+        }
+    }
+
+    /// Etykieta CX80 (node zamiast javascript).
+    pub fn label(&self) -> &'static str {
+        match self {
+            CoreLanguage::Node => "node",
+            other => other.name(),
+        }
+    }
+
+    pub fn extension(&self) -> &'static str {
+        match self {
+            CoreLanguage::Rust => "rs",
+            CoreLanguage::Mould => "mould",
+            CoreLanguage::Python => "py",
+            CoreLanguage::Kotlin => "kt",
+            CoreLanguage::Node => "js",
+            CoreLanguage::C => "c",
+            CoreLanguage::Cpp => "cpp",
+            CoreLanguage::Ruby => "rb",
+            CoreLanguage::Go => "go",
+            CoreLanguage::Java => "java",
+            CoreLanguage::Php => "php",
+        }
+    }
+
+    /// Odpowiednik w Translations; go/java/php nie mają go celowo.
+    pub fn translations(&self) -> Option<Language> {
+        match self {
+            CoreLanguage::Rust => Some(Language::Rust),
+            CoreLanguage::Mould => Some(Language::Mould),
+            CoreLanguage::Python => Some(Language::Python),
+            CoreLanguage::Kotlin => Some(Language::Kotlin),
+            CoreLanguage::Node => Some(Language::JavaScript),
+            CoreLanguage::C => Some(Language::C),
+            CoreLanguage::Cpp => Some(Language::Cpp),
+            CoreLanguage::Ruby => Some(Language::Ruby),
+            CoreLanguage::Go | CoreLanguage::Java | CoreLanguage::Php => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<CoreLanguage> {
+        let lower = name.to_ascii_lowercase();
+        CoreLanguage::all().into_iter().find(|lang| {
+            lang.label() == lower
+                || lang.name() == lower
+                || matches!(
+                    (lang, lower.as_str()),
+                    (CoreLanguage::Rust, "rs")
+                        | (CoreLanguage::Python, "py")
+                        | (CoreLanguage::Kotlin, "kt")
+                        | (CoreLanguage::Node, "js" | "nodejs" | "node.js")
+                        | (CoreLanguage::Cpp, "c++" | "cxx")
+                        | (CoreLanguage::Ruby, "rb")
+                        | (CoreLanguage::Go, "golang")
+                )
+        })
+    }
+}
+
 /// Reguły składni jednego rdzenia języka.
 #[derive(Debug, Clone, Copy)]
 pub struct CoreRules {
-    pub language: Language,
+    pub language: CoreLanguage,
     /// Etykieta CX80 (node zamiast javascript).
     pub label: &'static str,
     pub aliases: &'static [&'static str],
@@ -52,7 +169,7 @@ pub struct CoreRules {
 /// Wynik `check` jednego rdzenia na fragmencie źródła.
 #[derive(Debug, Clone)]
 pub struct CoreCheck {
-    pub language: Language,
+    pub language: CoreLanguage,
     pub label: &'static str,
     /// Scoring wykrycia tej składni w źródle.
     pub score: i32,
@@ -72,7 +189,7 @@ pub struct CoreCheck {
 pub trait LanguageCore: Send + Sync {
     fn rules(&self) -> &'static CoreRules;
 
-    fn language(&self) -> Language {
+    fn language(&self) -> CoreLanguage {
         self.rules().language
     }
 
@@ -110,20 +227,33 @@ pub trait LanguageCore: Send + Sync {
     }
 
     /// Emituje wspólne AST w czystej składni tego rdzenia.
+    /// Go/Java/PHP emitują własnymi generatorami kompletne programy
+    /// (package main / klasa Main / plik <?php), reszta idzie przez
+    /// kanoniczny Python i Translations.
     fn emit(&self, program: &Program) -> Result<String, String> {
+        match self.language() {
+            CoreLanguage::Go => return Ok(syntax::to_go(program)),
+            CoreLanguage::Java => return Ok(syntax::to_java(program)),
+            CoreLanguage::Php => return Ok(syntax::to_php(program)),
+            _ => {}
+        }
         let canonical = syntax::to_canonical_python(program);
-        let body = if self.language() == Language::Python {
+        let target = self
+            .language()
+            .translations()
+            .expect("rdzenie spoza Translations obsłużone wyżej");
+        let body = if target == Language::Python {
             canonical
         } else {
-            translations::translate(&canonical, Language::Python, self.language())
+            translations::translate(&canonical, Language::Python, target)
                 .map_err(|e| format!("emit {}: {e}", self.label()))?
         };
-        let comment = match self.language() {
+        let comment = match target {
             Language::Python | Language::Ruby | Language::Mould => "#",
             _ => "//",
         };
         Ok(format!(
-            "{comment} CX80 silnik: rdzeń {} emituje program ze wspólnego IR x8\n{body}",
+            "{comment} CX80 silnik: rdzeń {} emituje program ze wspólnego IR x11\n{body}",
             self.label()
         ))
     }
@@ -178,22 +308,31 @@ static NODE: node::NodeCore = node::NodeCore;
 static C: c::CCore = c::CCore;
 static CPP: cpp::CppCore = cpp::CppCore;
 static RUBY: ruby::RubyCore = ruby::RubyCore;
+static GO: go::GoCore = go::GoCore;
+static JAVA: java::JavaCore = java::JavaCore;
+static PHP: php::PhpCore = php::PhpCore;
 
-/// Rejestr silnika: wszystkie 8 rdzeni, w kolejności CX80.
+/// Rejestr silnika: wszystkie 11 rdzeni, w kolejności CX80
+/// (8 z Translations, potem go/java/php tylko w CX80).
 pub fn all_cores() -> Vec<&'static dyn LanguageCore> {
-    vec![&RUST, &MOULD, &PYTHON, &KOTLIN, &NODE, &C, &CPP, &RUBY]
+    vec![
+        &RUST, &MOULD, &PYTHON, &KOTLIN, &NODE, &C, &CPP, &RUBY, &GO, &JAVA, &PHP,
+    ]
 }
 
-pub fn core_for_language(language: Language) -> &'static dyn LanguageCore {
+pub fn core_for_language(language: CoreLanguage) -> &'static dyn LanguageCore {
     match language {
-        Language::Rust => &RUST,
-        Language::Mould => &MOULD,
-        Language::Python => &PYTHON,
-        Language::Kotlin => &KOTLIN,
-        Language::JavaScript => &NODE,
-        Language::C => &C,
-        Language::Cpp => &CPP,
-        Language::Ruby => &RUBY,
+        CoreLanguage::Rust => &RUST,
+        CoreLanguage::Mould => &MOULD,
+        CoreLanguage::Python => &PYTHON,
+        CoreLanguage::Kotlin => &KOTLIN,
+        CoreLanguage::Node => &NODE,
+        CoreLanguage::C => &C,
+        CoreLanguage::Cpp => &CPP,
+        CoreLanguage::Ruby => &RUBY,
+        CoreLanguage::Go => &GO,
+        CoreLanguage::Java => &JAVA,
+        CoreLanguage::Php => &PHP,
     }
 }
 
@@ -234,13 +373,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_8_cores() {
+    fn registry_has_11_cores() {
         let cores = all_cores();
-        assert_eq!(cores.len(), 8);
+        assert_eq!(cores.len(), 11);
         let labels: Vec<&str> = cores.iter().map(|c| c.label()).collect();
         assert_eq!(
             labels,
-            ["rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby"]
+            [
+                "rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby", "go", "java",
+                "php",
+            ]
         );
         for core in cores {
             assert_eq!(core_for_language(core.language()).label(), core.label());

@@ -1,9 +1,12 @@
-# CX80 — the x8 language: gets everything, writes everything
+# CX80 — the x11 language: gets everything, writes everything
 
 [Polski](README.md)
 
-CX80 is one program with syntax mixed between the 8 ZLOM
-languages: **rust, mould, python, kotlin, node, c, cpp, ruby**.
+The CX80 name stays (the C+x8+0 brand), but since 0.3.0 there are
+**11 cores** inside — Forge 0.3.0 builds 9 languages, CX80 0.3.0
+mixes 11 in one program. CX80 is one program with syntax mixed
+between 11 languages: **rust, mould, python, kotlin, node, c, cpp,
+ruby, go, java, php**. Go/Java/PHP live only in CX80.
 Syntax exchanges between languages inside one program and one
 namespace: a variable set with Python syntax is visible in the
 next line of Rust/MOULD/Ruby/Node syntax, and a function defined
@@ -21,20 +24,27 @@ puts y
 printf("C: %d\n", y)
 System.out.println(y)
 std::cout << y << std::endl;
+fmt.Println("go:", y)
+int java_y = y;
+System.out.println("java: " + java_y);
+echo "php: {$y}";
 println!("{}", dodaj(3, 39))
 ```
 
-Since 0.2.0 CX80 is an **engine with 8 language cores** (one per
-language: `src/cores/rust.rs`, `mould.rs`, `python.rs`,
-`kotlin.rs`, `node.rs`, `c.rs`, `cpp.rs`, `ruby.rs`): each core
+Since 0.2.0 CX80 is an engine with language cores, since 0.3.0
+**with 11 cores** (one per language: `src/cores/rust.rs`,
+`mould.rs`, `python.rs`, `kotlin.rs`, `node.rs`, `c.rs`, `cpp.rs`,
+`ruby.rs`, `go.rs`, `java.rs`, `php.rs`): each core
 carries its syntax rules, detection, parsing into the shared
 AST/IR, emit and check. `cx80 cores`, `cx80 core <language>
-info|check|emit`, `cx80 engine`, `cx80 engine test` (core
-self-test with a 42 proof). Embedding: the `cx80` library,
+info|check|emit`, `cx80 engine`, `cx80 engine test` (self-test: 11 cores, 110
+core-to-core directions with reparse, 42 proof). Embedding: the `cx80` library,
 `Engine::new()` — example `examples/engine.rs`, architecture in
 `docs/cx80-silnik.en.md`. The cores are frontends/backends over
 the shared Translations IR subset, not native language
-runtimes/VMs.
+runtimes/VMs; go/java/php emit complete programs with their own
+generators (`package main`, class `Main`, a `<?php` file), and
+execution still goes through Rust.
 
 The package guardian is **zlom-ai** (`cx80 check` / `cx80 guard`).
 Rust core with a MOULD core beside it (the swapsrv pattern):
@@ -49,13 +59,15 @@ Translations library — it removes and replaces nothing there.
 ## Quick start
 
     cd Programs/cx80 && cargo build --release
-    cx80 init demo            # modules in 8 languages + przyklad.cx80
+    cx80 init demo            # modules in 11 languages + przyklad.cx80
     cx80 check demo           # zlom-ai guardian + syntax map
-    cx80 run demo             # one program: 8 lines with 42
+    cx80 run demo             # one program: 11 lines with 42
     cx80 run demo/przyklad.cx80
     cx80 syntax demo/przyklad.cx80
     cx80 emit rust demo       # whole program in clean Rust
     cx80 emit python demo/przyklad.cx80
+    cx80 emit go demo/przyklad.cx80     # complete package main
+    cx80 cores                # 11 engine cores
     cx80 pack demo -o demo.cx80.rdza
     cx80 verify demo.cx80.rdza
     cx80 unpack demo.cx80.rdza
@@ -87,28 +99,40 @@ and modules are still one program.
 
 - print: `print(x)`, `println!(x)` / `println!("... {}", x)`,
   `console.log(x)`, `puts x`, `printf("...%d...\n", x)`,
-  `System.out.println(x)`, `std::cout << x << std::endl`,
-  MOULD `print[x]`
+  `System.out.println(x)` / `System.out.printf("%d%n", x)`,
+  `std::cout << x << std::endl`, MOULD `print[x]`,
+  Go `fmt.Println(x)` / `fmt.Printf("%d\n", x)`, PHP `echo $x;`
 - assignment: `let x = 1;`, `let mut x: i32 = 1;`, `var x = 1`,
-  `val x = 1`, `const x = 1`, plain `x = 1`, C types `int x = 1;`
+  `val x = 1`, `const x = 1`, plain `x = 1`, C/Java types
+  `int x = 1;` / `String s = "...";` / `boolean b = true;`,
+  Go `x := 1` / `var x int = 1`, PHP `$x = 1;`
 - functions: `fn f(a) { }`, `fn f[a] { }` (MOULD), `def f(a):` +
   indentation, `function f(a) { }`, `fun f(a) { }`,
-  `def f(a) ... end`, C `int f(int a) { }`; `return` works
-  everywhere, `main` is the entry point
+  `def f(a) ... end`, C `int f(int a) { }`, Go
+  `func f(a int) int { }`, Java `public static int f(int a) { }`,
+  PHP `function f($a) { }`; `return` works everywhere, `main` is
+  the entry point
 - if/while: `if x > 0 { }`, `if x > 0:` + indentation,
   `if x > 0 ... end`; `else` / `elif` / `else if` / `elsif`
 - for: `for i in range(n)`, `for i in 0..n`, `for i in 0..=n`,
   `for (let i = 0; i < n; i++)`, `for i in [1, 2, 3]`,
-  `for (const x of xs)`
+  `for (const x of xs)`, Go `for i := 0; i < n; i++ { }` /
+  `for cond { }` / `for _, v := range xs { }`, Java/PHP
+  `for (int i = 0; i < n; i++)` / `for ($i = 0; $i < n; $i++)`,
+  PHP `foreach ($xs as $x) { }`
 - interchangeable brackets: calls `f(x)` and `f[x]` in every
   syntax; blocks `{}`, indentation or `end`; comments `#`, `//`,
   `/* */`; optional semicolons
 - values: `true/false/True/False`, `null/nil/None/nullptr`,
-  `and/or/not` beside `&&/||/!`, lists `[1, 2, 3]`, `a[0]`,
-  `len(x)` / `x.len()` / `x.length` / `x.size()`, `xs.push(v)`
+  `and/or/not` beside `&&/||/!`, lists `[1, 2, 3]`, Go
+  `[]int{1, 2}`, Java `int[] t = {1, 2};`, PHP `$t = [1, 2];`,
+  `a[0]`, `len(x)` / `x.len()` / `x.length` / `x.size()` / PHP
+  `count($t)`, `xs.push(v)` / Go `xs = append(xs, v)` / PHP
+  `$xs[] = v;`
 - interpolation: `f"...{x}"`, `"...${x}"`, `"...#{x}"`, Kotlin
-  `"$x"`, `println!("... {}", x)`, printf `%d/%s/%lld`,
-  concatenation with `+` and `<<`
+  `"$x"`, PHP `"{$x}"`, `println!("... {}", x)`, printf
+  `%d/%s/%lld`, Go `fmt.Sprintf`, Java `String.format`,
+  concatenation with `+`, `<<` and the PHP dot `.`
 - `input()` / `read_line()` reads a line from stdin
   (`echo data | cx80 run program.cx80`)
 
@@ -192,6 +216,13 @@ to unpack a tampered pack.
   print and `== null` work, truthiness in if does not.
 - Division `/` is Rust/C style (integer for integers);
   `print!`/`System.out.print` end the line like other prints.
+- Go/Java/PHP only in CX80 and only the IR subset: Go goroutines/
+  channels/interfaces/structs, Java classes/generics/threads
+  (beyond the emitted `public class Main` wrapper), PHP classes/
+  namespaces/composer = a clear error with a line number. The
+  go/java/php emit is syntactically complete, but parameter/return
+  types are inferred by the IR (mostly int64/long), so a program
+  mixing types may need a manual fix in the emitted code.
 - Emit to C/C++/node etc. goes through Translations; constructs
   outside their subset (e.g. explicit `str(number)` to C) end in
   a clear emit error, not a silent substitution.

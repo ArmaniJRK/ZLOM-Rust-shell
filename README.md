@@ -43,8 +43,9 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   modelu). Docs: docs/zlom-ai-testy.md, docs/zlom-ai-audyt.md (+EN).
 - `Programs/zlom-usb` — ZLOM-USB, zarządzanie urządzeniami USB,
   mount/eject/modeswitch, wykrywanie adb/fastboot/heimdall.
-- `Programs/cx80` — CX80 0.2.0, silnik język x8: kuma wszystko,
-  pisze wszystko. 8 rdzeni języków nad wspólnym AST/IR, składnia
+- `Programs/cx80` — CX80 0.3.0, silnik język x11: kuma wszystko,
+  pisze wszystko (nazwa CX80 zostaje). 11 rdzeni języków nad
+  wspólnym AST/IR (go/java/php tylko w CX80), składnia
   wymieszana w jednym programie i jednej przestrzeni nazw,
   strażnik zlom-ai (check/guard), emit do każdego języka, mapa
   składni, self-test rdzeni. Docs: docs/cx80.md,

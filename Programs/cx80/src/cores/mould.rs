@@ -3,19 +3,17 @@
 //! traittem `LanguageCore` (frontend pomieszanej składni -> wspólne
 //! AST/IR CX80 -> Translations), ale reguły i scoring są tego rdzenia.
 
-use translations::Language;
+use super::{CoreLanguage, CoreRules, LanguageCore};
 
-use super::{CoreRules, LanguageCore};
-
-/// Rdzeń języka mould w silniku CX80 (jeden z 8).
+/// Rdzeń języka mould w silniku CX80 (jeden z 11).
 pub struct MouldCore;
 
 pub const RULES: CoreRules = CoreRules {
-    language: Language::Mould,
+    language: CoreLanguage::Mould,
     label: "mould",
     aliases: &[],
     extensions: &["mould"],
-    version: "0.2.0",
+    version: "0.3.0",
     print_forms: &["print[x]", "print[\"...\" + x]"],
     assign_forms: &["let x = 1;"],
     function_forms: &["fn f[a] { }", "fn main[] { }"],

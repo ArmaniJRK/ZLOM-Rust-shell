@@ -1,8 +1,10 @@
-//! CX80 — język x8: kuma wszystko, pisze wszystko.
+//! CX80 — język x11: kuma wszystko, pisze wszystko.
 //!
+//! Nazwa CX80 zostaje (marka C+x8+0), ale od 0.3.0 w środku jest
+//! 11 rdzeni: 8 języków Translations (Rust, MOULD, Python, Kotlin,
+//! Node.js, C, C++, Ruby) plus Go, Java i PHP tylko w CX80.
 //! Jeden pakiet i jeden program ze składnią wymieszaną między
-//! 8 językami ZLOM (Rust, MOULD, Python, Kotlin, Node.js, C, C++,
-//! Ruby): zmienna ustawiona składnią Pythona jest widoczna w linii
+//! nimi: zmienna ustawiona składnią Pythona jest widoczna w linii
 //! Rusta/MOULD/Ruby/Node, funkcja zdefiniowana jedną składnią jest
 //! wywoływalna inną. Pakiet to katalog z manifestem `Cx80.rdza`
 //! i modułami-fragmentami jednego programu albo jeden pomieszany
@@ -20,13 +22,16 @@
 //! wbudowane reguły; `--require-ai` albo `guard.ai = "required"`
 //! blokuje pakiet, gdy strażnika nie ma. Check niczego nie wykonuje.
 //!
-//! Od 0.2.0 CX80 jest silnikiem z 8 rdzeniami języków (`cores`:
-//! rust, mould, python, kotlin, node, c, cpp, ruby — reguły
-//! składni, wykrywanie, parse/emit/check, snippet dowodowy 42)
-//! nad wspólnym AST/IR; `engine::Engine` jest API osadzania
-//! (pipeline, hooki, translate rdzeń -> IR -> rdzeń, self-test).
+//! Od 0.2.0 CX80 jest silnikiem z rdzeniami języków (`cores`:
+//! od 0.3.0 jedenaście — rust, mould, python, kotlin, node, c, cpp,
+//! ruby, go, java, php — reguły składni, wykrywanie, parse/emit/
+//! check, snippet dowodowy 42) nad wspólnym AST/IR;
+//! `engine::Engine` jest API osadzania (pipeline, hooki, translate
+//! rdzeń -> IR -> rdzeń, self-test: 110 kierunków).
 //! Rdzenie to frontendy/backendy nad IR podzbioru Translations,
-//! nie natywne runtime'y/VM języków. Rdzeń MOULD obok rdzenia Rust
+//! nie natywne runtime'y/VM języków; go/java/php emitują własnymi
+//! generatorami kompletne programy, wykonanie idzie przez Rust.
+//! Rdzeń MOULD obok rdzenia Rust
 //! (`mould_core`, wzorzec swapsrv): `cx80 mould check|info|emit|run`.
 
 pub mod cores;
@@ -40,15 +45,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub use cores::{CoreCheck, CoreRules, LanguageCore};
+pub use cores::{CoreCheck, CoreLanguage, CoreRules, LanguageCore};
 pub use engine::{
     CoreTestResult, Engine, EngineEvent, EngineTestReport, PipelineReport, Stage, StageReport,
 };
 pub use syntax::{Program, SyntaxEntry};
 pub use translations::Language;
 
-pub const VERSION: &str = "0.2.0";
-pub const TAGLINE: &str = "CX80 — język x8: kuma wszystko, pisze wszystko";
+pub const VERSION: &str = "0.3.0";
+pub const TAGLINE: &str = "CX80 — język x11: kuma wszystko, pisze wszystko";
 /// Znane capability manifestu CX80. `env` to czytanie zmiennych
 /// środowiskowych (potencjalnych sekretów) — osobna, jawna zgoda
 /// obok fs_read/fs_write/exec/network.
@@ -378,7 +383,7 @@ pub struct Module {
     pub name: String,
     /// Język fragmentu z manifestu; None dla pomieszanego pliku .cx80
     /// bez nagłówków (składnia miesza się w środku).
-    pub language: Option<Language>,
+    pub language: Option<CoreLanguage>,
     pub label: String,
     pub file: Option<PathBuf>,
     pub source: String,
@@ -405,12 +410,9 @@ impl Package {
     }
 }
 
-/// Etykieta wyświetlana dla języka (node zamiast javascript).
-pub fn lang_label(lang: Language) -> &'static str {
-    match lang {
-        Language::JavaScript => "node",
-        other => other.name(),
-    }
+/// Etykieta wyświetlana dla języka rdzenia (node zamiast javascript).
+pub fn lang_label(lang: CoreLanguage) -> &'static str {
+    lang.label()
 }
 
 fn valid_name(name: &str) -> bool {
@@ -480,7 +482,7 @@ fn build_program(modules: &[Module]) -> Result<Program, String> {
             .map(|f| f.display().to_string())
             .unwrap_or_else(|| format!("{}.cx80", m.name));
         // fragment modułu parsuje rdzeń jego języka (silnik CX80);
-        // plik pomieszany bez języka idzie frontendem x8
+        // plik pomieszany bez języka idzie frontendem x11
         let program = match m.language {
             Some(language) => {
                 cores::core_for_language(language).parse_fragment(&m.source, &src_name)
@@ -570,9 +572,9 @@ fn parse_manifest(text: &str, root: &Path) -> Result<Package, String> {
             .get("language")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("Cx80.rdza: moduł '{mname}' bez language"))?;
-        let language = Language::from_name(lang_word).ok_or_else(|| {
+        let language = CoreLanguage::from_name(lang_word).ok_or_else(|| {
             format!(
-                "Cx80.rdza: moduł '{mname}': nieznany język '{lang_word}' (znane: rust, mould, python, kotlin, node, c, cpp, ruby)"
+                "Cx80.rdza: moduł '{mname}': nieznany język '{lang_word}' (znane: rust, mould, python, kotlin, node, c, cpp, ruby, go, java, php)"
             )
         })?;
         let file_rel = item
@@ -690,13 +692,13 @@ pub fn load_package(path: &Path) -> Result<Package, String> {
 }
 
 // ---------------------------------------------------------------------
-// init: projekt z fragmentami 8 języków + pomieszany przyklad.cx80
+// init: projekt z fragmentami 11 języków + pomieszany przyklad.cx80
 // ---------------------------------------------------------------------
 
 /// Przykładowy, prawdziwie pomieszany program: funkcja zdefiniowana
 /// składnią Pythona, wywołana składnią MOULD i Rusta, jedna zmienna
 /// wypisywana składniami wszystkich języków.
-pub const PRZYKLAD_CX80: &str = r#"# CX80 — język x8: kuma wszystko, pisze wszystko
+pub const PRZYKLAD_CX80: &str = r#"# CX80 — język x11: kuma wszystko, pisze wszystko
 # Skladnia wymienia sie miedzy jezykami, jedna przestrzen nazw.
 
 def dodaj(a, b):
@@ -712,6 +714,10 @@ puts y
 printf("C: %d\n", y)
 System.out.println(y)
 std::cout << y << std::endl;
+fmt.Println("go:", y)
+int java_y = y;
+System.out.println("java: " + java_y);
+echo "php: {$y}";
 println!("{}", dodaj(3, 39))
 /* kotlin i python tez */
 val z = y + 0
@@ -726,55 +732,73 @@ for i in 0..3 {
 "#;
 
 /// Fragmenty modułów init: każdy swoją składnią, razem jeden program.
-pub fn init_modules() -> Vec<(&'static str, Language, &'static str, &'static str)> {
+pub fn init_modules() -> Vec<(&'static str, CoreLanguage, &'static str, &'static str)> {
     vec![
         (
             "rust",
-            Language::Rust,
+            CoreLanguage::Rust,
             "src/rust.rs",
             "let rust_total = 20 + 22;\nprintln!(\"rust: {}\", rust_total);\n",
         ),
         (
             "mould",
-            Language::Mould,
+            CoreLanguage::Mould,
             "src/mould.mould",
             "let mould_total = 20 + 22;\nprint[\"mould: \" + mould_total];\n",
         ),
         (
             "python",
-            Language::Python,
+            CoreLanguage::Python,
             "src/python.py",
             "python_total = 20 + 22\nprint(f\"python: {python_total}\")\n",
         ),
         (
             "kotlin",
-            Language::Kotlin,
+            CoreLanguage::Kotlin,
             "src/kotlin.kt",
             "val kotlin_total = 20 + 22\nprintln(\"kotlin: $kotlin_total\")\n",
         ),
         (
             "node",
-            Language::JavaScript,
+            CoreLanguage::Node,
             "src/node.js",
             "let node_total = 20 + 22;\nconsole.log(`node: ${node_total}`);\n",
         ),
         (
             "c",
-            Language::C,
+            CoreLanguage::C,
             "src/c.c",
             "long long c_total = 20 + 22;\nprintf(\"c: %lld\\n\", c_total);\n",
         ),
         (
             "cpp",
-            Language::Cpp,
+            CoreLanguage::Cpp,
             "src/cpp.cpp",
             "long long cpp_total = 20 + 22;\nstd::cout << \"cpp: \" << cpp_total << std::endl;\n",
         ),
         (
             "ruby",
-            Language::Ruby,
+            CoreLanguage::Ruby,
             "src/ruby.rb",
             "ruby_total = 20 + 22\nputs \"ruby: #{ruby_total}\"\n",
+        ),
+        (
+            "go",
+            CoreLanguage::Go,
+            "src/go.go",
+            "go_total := 20 + 22\nfmt.Println(\"go:\", go_total)\n",
+        ),
+        (
+            "java",
+            CoreLanguage::Java,
+            "src/java.java",
+            "int java_total = 20 + 22;\nSystem.out.println(\"java: \" + java_total);\n",
+        ),
+        (
+            "php",
+            CoreLanguage::Php,
+            "src/php.php",
+            "$php_total = 20 + 22;\necho \"php: {$php_total}\";\n",
         ),
     ]
 }
@@ -802,7 +826,7 @@ pub fn init_project(dir: &Path, force: bool) -> Result<String, String> {
     }
     std::fs::create_dir_all(dir.join("src")).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut manifest = String::new();
-    manifest.push_str("# Manifest pakietu CX80 — język x8: kuma wszystko, pisze wszystko.\n");
+    manifest.push_str("# Manifest pakietu CX80 — język x11: kuma wszystko, pisze wszystko.\n");
     manifest.push_str("# Moduly to fragmenty JEDNEGO programu, jedna przestrzen nazw:\n");
     manifest.push_str("# zmienna z jednego modulu jest widoczna w nastepnych.\n");
     manifest.push_str("# Straznik: zlom-ai (cx80 check / cx80 guard).\n");
@@ -830,7 +854,7 @@ pub fn init_project(dir: &Path, force: bool) -> Result<String, String> {
     std::fs::write(dir.join("przyklad.cx80"), PRZYKLAD_CX80)
         .map_err(|e| format!("{}: {e}", dir.join("przyklad.cx80").display()))?;
     let readme = format!(
-        "# {name} (pakiet CX80)\n\nCX80 — język x8: kuma wszystko, pisze wszystko.\n\nModuły w `src/` to fragmenty jednego programu w 8 językach\n(rust, mould, python, kotlin, node, c, cpp, ruby), jedna\nprzestrzeń nazw. `przyklad.cx80` miesza składnię linia po linii.\n\n    cx80 check .              # strażnik zlom-ai + mapa składni\n    cx80 syntax przyklad.cx80 # która linia jaką składnią\n    cx80 run .                # jeden program, 8 linii z 42\n    cx80 run przyklad.cx80\n    cx80 emit rust .          # cały program czystym Rustem\n    cx80 emit python przyklad.cx80\n    cx80 pack . -o {name}.cx80.rdza\n"
+        "# {name} (pakiet CX80)\n\nCX80 — język x11: kuma wszystko, pisze wszystko.\n\nModuły w `src/` to fragmenty jednego programu w 11 językach\n(rust, mould, python, kotlin, node, c, cpp, ruby, go, java, php), jedna\nprzestrzeń nazw. `przyklad.cx80` miesza składnię linia po linii.\n\n    cx80 check .              # strażnik zlom-ai + mapa składni\n    cx80 syntax przyklad.cx80 # która linia jaką składnią\n    cx80 run .                # jeden program, 11 linii z 42\n    cx80 run przyklad.cx80\n    cx80 emit rust .          # cały program czystym Rustem\n    cx80 emit python przyklad.cx80\n    cx80 pack . -o {name}.cx80.rdza\n"
     );
     std::fs::write(dir.join("README.md"), readme)
         .map_err(|e| format!("{}: {e}", dir.join("README.md").display()))?;
@@ -926,7 +950,7 @@ const DANGER_RULES: &[DangerRule] = &[
         needles: &[
             "os.system", "subprocess", "popen", "exec_cmd", "command::new", "child_process",
             "processbuilder", "runtime.getruntime", "shell_exec", "execsync", "system(",
-            "eval(", "exec(",
+            "eval(", "exec(", "os/exec", "exec.command", "passthru", "proc_open", "syscall",
         ],
         explanation: "Kod może uruchamiać zewnętrzne komendy albo wykonywać obcy kod. Wymaga jawnej capability \"exec\" w Cx80.rdza.",
     },
@@ -941,7 +965,10 @@ const DANGER_RULES: &[DangerRule] = &[
         label: "sieć",
         needles: &[
             "socket", "http://", "https://", "urllib", "reqwest", "tcpstream", "fetch(",
-            "open-uri", "requests.", "net::",
+            "open-uri", "requests.", "net::", "net/http", "java.net",
+            "file_get_contents(\"http", "file_get_contents('http", "fopen(\"http",
+            "include \"http", "include 'http", "require \"http", "require 'http",
+            "include_once \"http", "require_once \"http",
         ],
         explanation: "Kod może łączyć się z siecią. Wymaga jawnej capability \"network\" w Cx80.rdza.",
     },
@@ -951,7 +978,8 @@ const DANGER_RULES: &[DangerRule] = &[
         needles: &[
             "write_file", "file.write", "fs.writefile", "ofstream", "remove_file", "unlink",
             "os.remove", "shutil.rmtree", "fileutils.rm", "std::fs::write", "create_dir",
-            "file.delete", "mkdir",
+            "file.delete", "mkdir", "os.create", "os.writefile", "ioutil.writefile",
+            "files.write", "file_put_contents", "fwrite", "fopen",
         ],
         explanation: "Kod może zapisywać albo kasować pliki. Wymaga jawnej capability \"fs_write\" w Cx80.rdza.",
     },
@@ -960,7 +988,8 @@ const DANGER_RULES: &[DangerRule] = &[
         label: "odczyt plików",
         needles: &[
             "read_file", "file.read", "fs.readfile", "ifstream", "std::fs::read",
-            "fileinputstream", "io.read",
+            "fileinputstream", "io.read", "os.open", "os.readfile", "ioutil.readfile",
+            "files.read", "file_get_contents",
         ],
         explanation: "Kod może czytać pliki spoza pakietu. Wymaga jawnej capability \"fs_read\" w Cx80.rdza.",
     },
@@ -969,7 +998,7 @@ const DANGER_RULES: &[DangerRule] = &[
         label: "czytanie zmiennych środowiskowych (sekrety)",
         needles: &[
             "env::var", "os.environ", "getenv", "process.env", "system.getenv", "env[",
-            "env_get",
+            "env_get", "os.getenv", "$_env", "$_server",
         ],
         explanation: "Kod może czytać zmienne środowiskowe, w tym sekrety/tokeny. Wymaga jawnej capability \"env\" w Cx80.rdza.",
     },
@@ -1164,7 +1193,7 @@ pub fn check_loaded(pkg: &Package, require_ai_flag: bool) -> Report {
     // 2. skan niebezpiecznych wzorców względem capability
     for module in &pkg.modules {
         let mut declared: Vec<String> = pkg.capabilities.clone();
-        if module.language == Some(Language::Mould) {
+        if module.language == Some(CoreLanguage::Mould) {
             for cap in mould_declared_caps(&module.source) {
                 if !declared.contains(&cap) {
                     declared.push(cap);
@@ -1451,7 +1480,7 @@ pub fn report_text(report: &Report) -> String {
 /// AST -> kanoniczny Python -> Translations -> język docelowy.
 /// Skrypty język2język Translations zostają bez zmian; CX80 tylko
 /// korzysta z tej samej biblioteki.
-pub fn emit_program(pkg: &Package, target: Language) -> Result<String, String> {
+pub fn emit_program(pkg: &Package, target: CoreLanguage) -> Result<String, String> {
     Engine::new().emit_package(pkg, target)
 }
 
@@ -1530,7 +1559,7 @@ pub fn build_package(pkg: &Package, out_dir: Option<&Path>) -> Result<BuildOutpu
     };
     // deskryptor pakietu .rdza z sumami SHA-256
     let mut descriptor = String::new();
-    descriptor.push_str("# Deskryptor builda CX80 (jeden program, składnia x8).\n");
+    descriptor.push_str("# Deskryptor builda CX80 (jeden program, składnia x11).\n");
     descriptor.push_str("package {\n");
     descriptor.push_str(&format!("    name = \"{}\"\n", pkg.name));
     descriptor.push_str(&format!("    version = \"{}\"\n", pkg.version));
@@ -1995,16 +2024,40 @@ mod tests {
         let file = dir.join("przyklad.cx80");
         std::fs::write(&file, PRZYKLAD_CX80).unwrap();
         let pkg = load_package(&file).unwrap();
-        for lang in Language::all() {
+        for lang in CoreLanguage::all() {
             let emitted = emit_program(&pkg, lang).unwrap();
             assert!(!emitted.is_empty(), "emit {}", lang_label(lang));
             assert!(emitted.contains("dodaj"), "emit {}", lang_label(lang));
+            match lang {
+                CoreLanguage::Go => {
+                    assert!(emitted.contains("package main"), "{emitted}");
+                    assert!(emitted.contains("func main()"), "{emitted}");
+                }
+                CoreLanguage::Java => {
+                    assert!(emitted.contains("public class Main"), "{emitted}");
+                    assert!(emitted.contains("public static void main"), "{emitted}");
+                }
+                CoreLanguage::Php => {
+                    assert!(emitted.starts_with("<?php"), "{emitted}");
+                }
+                _ => {}
+            }
+            if matches!(
+                lang,
+                CoreLanguage::Go | CoreLanguage::Java | CoreLanguage::Php
+            ) {
+                cores::core_for_language(lang)
+                    .parse(&emitted, "emit-roundtrip")
+                    .unwrap_or_else(|e| {
+                        panic!("emit {} reparse: {e}\n{emitted}", lang_label(lang))
+                    });
+            }
             // emit python i mould da się z powrotem przetłumaczyć przez
             // Translations; emit rust dowodzi kompilacja rustc w
             // build/run (zagnieżdżony format! jest poza podzbiorem
             // parsera Rusta w Translations, podobnie String() w node)
-            if lang == Language::Python || lang == Language::Mould {
-                translations::translate(&emitted, lang, Language::Rust)
+            if matches!(lang, CoreLanguage::Python | CoreLanguage::Mould) {
+                translations::translate(&emitted, lang.translations().unwrap(), Language::Rust)
                     .unwrap_or_else(|e| panic!("emit {} nie parsuje się: {e}", lang_label(lang)));
             }
         }

@@ -44,8 +44,9 @@ offline anywhere cargo runs (Linux, Termux).
   training). Docs: docs/zlom-ai-testy.en.md,
   docs/zlom-ai-audyt.en.md.
 - `Programs/zlom-usb` — ZLOM-USB USB device management.
-- `Programs/cx80` — CX80 0.2.0, the x8 engine: gets everything,
-  writes everything. 8 language cores over a shared AST/IR,
+- `Programs/cx80` — CX80 0.3.0, the x11 engine: gets everything,
+  writes everything (the CX80 name stays). 11 language cores over
+  a shared AST/IR (go/java/php only in CX80),
   syntax mixed in one program and one namespace, zlom-ai
   guardian (check/guard), emit to every language, syntax map,
   core self-test. Docs: docs/cx80.en.md, docs/cx80-silnik.en.md.

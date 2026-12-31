@@ -2,11 +2,11 @@
 //!
 //! Uruchom: cargo run --example engine
 //!
-//! Engine trzyma 8 rdzeni języków: parsuje składnię pomieszaną,
-//! emituje czysty Python/MOULD, tłumaczy rdzeń -> IR -> rdzeń
+//! Engine trzyma 11 rdzeni języków: parsuje składnię pomieszaną,
+//! emituje czysty Python/MOULD/Go/Java/PHP, tłumaczy rdzeń -> IR -> rdzeń
 //! i raportuje etapy pipeline'u hookami.
 
-use cx80::{Engine, Language};
+use cx80::{CoreLanguage, Engine};
 
 fn main() {
     let mut engine = Engine::new();
@@ -29,21 +29,33 @@ fn main() {
     let program = engine.parse_mixed(mixed, "przyklad.cx80").unwrap();
     println!(
         "\n--- emit python ---\n{}",
-        engine.emit(Language::Python, &program).unwrap()
+        engine.emit(CoreLanguage::Python, &program).unwrap()
     );
     println!(
         "--- emit mould ---\n{}",
-        engine.emit(Language::Mould, &program).unwrap()
+        engine.emit(CoreLanguage::Mould, &program).unwrap()
     );
 
-    // tłumaczenie rdzeń -> IR -> rdzeń
+    // tłumaczenie rdzeń -> IR -> rdzeń (też go/java/php)
     let rust = engine
-        .translate(Language::Python, Language::Rust, "x = 20 + 22\nprint(x)\n")
+        .translate(
+            CoreLanguage::Python,
+            CoreLanguage::Rust,
+            "x = 20 + 22\nprint(x)\n",
+        )
         .unwrap();
     println!("--- translate python -> rust ---\n{rust}");
+    let go = engine
+        .translate(
+            CoreLanguage::Php,
+            CoreLanguage::Go,
+            "$x = 20 + 22;\necho $x . \"\\n\";\n",
+        )
+        .unwrap();
+    println!("--- translate php -> go ---\n{go}");
 
     // pipeline z raportem etapów
-    let report = engine.pipeline(mixed, Some(Language::Ruby));
+    let report = engine.pipeline(mixed, Some(CoreLanguage::Ruby));
     for stage in &report.stages {
         println!(
             "etap {}: {} ({})",

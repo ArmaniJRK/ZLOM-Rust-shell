@@ -1,6 +1,8 @@
-//! Frontend CX80: pomieszana składnia 8 języków w jednym programie.
+//! Frontend CX80: pomieszana składnia 11 języków w jednym programie.
 //!
-//! CX80 — język x8: kuma wszystko, pisze wszystko. Jedna przestrzeń
+//! CX80 — język x11: kuma wszystko, pisze wszystko (nazwa CX80
+//! zostaje, marka C+x8+0; od 0.3.0 w środku 11 rdzeni: 8 z
+//! Translations plus go/java/php tylko w CX80). Jedna przestrzeń
 //! nazw: zmienna ustawiona składnią Pythona jest widoczna w linii
 //! składni Rusta/MOULD/Ruby/Node, funkcja zdefiniowana jedną
 //! składnią jest wywoływalna inną (`def dodaj(a, b):` i potem
@@ -13,7 +15,8 @@
 //! Poza podzbiorem (klasy, async, generyki, domknięcia) — jasny
 //! błąd z numerem linii, bez zgadywania. AST generuje kanoniczny
 //! Python, a Translations tłumaczy go dalej na Rust (build/run)
-//! i na każdy z 8 języków (`cx80 emit`).
+//! i na każdy z 8 języków Translations (`cx80 emit`); emit go/java/php
+//! robią własne generatory w tym module (`to_go`/`to_java`/`to_php`).
 
 use std::collections::BTreeSet;
 
@@ -254,9 +257,11 @@ impl Lexer {
             if interp && !raw {
                 let is_dollar_brace = c == '$' && self.peek2() == Some('{');
                 let is_hash_brace = c == '#' && self.peek2() == Some('{');
+                // PHP: "{$x}" — klamra przed dolarem
+                let is_php_brace = c == '{' && self.peek2() == Some('$');
                 let is_f_brace = fstring && c == '{' && self.peek2() != Some('{');
-                if is_dollar_brace || is_hash_brace || is_f_brace {
-                    if is_f_brace {
+                if is_dollar_brace || is_hash_brace || is_f_brace || is_php_brace {
+                    if is_f_brace || is_php_brace {
                         self.bump();
                     } else {
                         self.bump();
@@ -471,7 +476,7 @@ impl Lexer {
             self.at_line_start = false;
             // komentarze wymienne: #, //, /* */
             if c == '#' {
-                self.comments.push((line, "python/ruby"));
+                self.comments.push((line, "python/ruby/php"));
                 while let Some(ch) = self.peek() {
                     if ch == '\n' {
                         break;
@@ -481,7 +486,7 @@ impl Lexer {
                 continue;
             }
             if c == '/' && self.peek2() == Some('/') {
-                self.comments.push((line, "rust/c/node"));
+                self.comments.push((line, "rust/c/node/go/java/php"));
                 while let Some(ch) = self.peek() {
                     if ch == '\n' {
                         break;
@@ -491,7 +496,7 @@ impl Lexer {
                 continue;
             }
             if c == '/' && self.peek2() == Some('*') {
-                self.comments.push((line, "c/cpp"));
+                self.comments.push((line, "c/cpp/go/java/php"));
                 self.bump();
                 self.bump();
                 let mut closed = false;
@@ -541,8 +546,8 @@ impl Lexer {
                 // operatory, najdłuższe najpierw
                 let rest: String = self.chars[self.pos..].iter().take(3).collect();
                 let ops = [
-                    "...", "..=", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=",
-                    "++", "--", "->", "=>", "<<", ">>", "**", "::", "..",
+                    "...", "..=", ":=", ".=", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=",
+                    "/=", "%=", "++", "--", "->", "=>", "<<", ">>", "**", "::", "..",
                 ];
                 let mut matched: Option<&str> = None;
                 for op in ops {
@@ -612,10 +617,54 @@ struct Parser {
 }
 
 const TYPE_WORDS: &[&str] = &[
-    "int", "long", "short", "char", "float", "double", "bool", "boolean", "void", "auto", "String",
-    "string", "str", "i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "usize",
-    "isize", "f32", "f64", "Int", "Long", "Double", "Float", "Boolean", "unsigned", "signed",
-    "size_t", "byte", "var",
+    "int",
+    "long",
+    "short",
+    "char",
+    "float",
+    "double",
+    "bool",
+    "boolean",
+    "void",
+    "auto",
+    "String",
+    "string",
+    "str",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "isize",
+    "f32",
+    "f64",
+    "Int",
+    "Long",
+    "Double",
+    "Float",
+    "Boolean",
+    "unsigned",
+    "signed",
+    "size_t",
+    "byte",
+    "var",
+    "float64",
+    "float32",
+    "int64",
+    "int32",
+    "int16",
+    "int8",
+    "uint",
+    "uint64",
+    "uint32",
+    "rune",
+    "Object",
+    "interface",
 ];
 
 impl Parser {
@@ -710,7 +759,7 @@ impl Parser {
         match &self.cur().tok {
             Tok::Newline | Tok::Eof => Ok(()),
             Tok::Sym(s) if s == "}" => Ok(()),
-            Tok::Ident(k) if k == "end" || k == "else" || k == "elif" || k == "elsif" => Ok(()),
+            Tok::Ident(k) if k == "end" || k == "else" || k == "elif" || k == "elsif" || k == "elseif" => Ok(()),
             _ => Err(self.err(
                 "oczekiwano końca instrukcji (nowa linia albo ';') — konstrukcja poza podzbiorem CX80?",
             )),
@@ -804,7 +853,7 @@ impl Parser {
             self.bump();
         }
         let is_else = matches!(&self.cur().tok, Tok::Ident(k)
-            if k == "else" || k == "elif" || k == "elsif");
+            if k == "else" || k == "elif" || k == "elsif" || k == "elseif");
         if !is_else {
             self.pos = save;
             return false;
@@ -878,8 +927,12 @@ impl Parser {
             }
             let kw = self.ident_name().unwrap_or_default();
             self.bump();
-            if kw == "elif" || kw == "elsif" {
-                detected = if kw == "elif" { "python" } else { "ruby" };
+            if kw == "elif" || kw == "elsif" || kw == "elseif" {
+                detected = match kw.as_str() {
+                    "elif" => "python",
+                    "elseif" => "php",
+                    _ => "ruby",
+                };
                 continue;
             }
             // else: może być else if
@@ -991,6 +1044,8 @@ impl Parser {
         let var: String;
         let mut range: Option<RangeParts> = None;
         let mut iter: Option<Expr> = None;
+        // Go: for warunek { } oraz for { } to while
+        let mut go_while: Option<Expr> = None;
         if self.is_sym("(") {
             // czy w nawiasie są średniki na poziomie 0? wtedy styl C
             let mut depth = 0usize;
@@ -1045,26 +1100,155 @@ impl Parser {
                 }
                 self.expect_sym(")")?;
             }
+        } else if self.is_sym("{") {
+            // Go: for { } — pętla nieskończona jak while true
+            detected = "go";
+            var = "_".to_string();
+            go_while = Some(Expr::new(ExprKind::Bool(true), line));
+        } else if self.ident_name().is_some()
+            && matches!(&self.peek_at(1).tok, Tok::Sym(op)
+                if ["<", "<=", ">", ">=", "==", "!=", "&&", "||"].contains(&op.as_str()))
+        {
+            // Go: for warunek { } — while bez słowa while
+            detected = "go";
+            var = "_".to_string();
+            go_while = Some(self.parse_expr()?);
         } else {
             var = self
                 .ident_name()
                 .ok_or_else(|| self.err("oczekiwano zmiennej pętli for"))?;
             self.bump();
-            if self.is_ident("in") || self.is_ident("of") {
+            if self.eat_sym(",") {
+                // Go: for _, v := range xs { } / for i, v := range xs { }
+                let value_var = self
+                    .ident_name()
+                    .ok_or_else(|| self.err("oczekiwano zmiennej wartości po ',' w for range"))?;
+                self.bump();
+                if !self.eat_sym(":=") {
+                    return Err(self.err("oczekiwano ':=' w Go for range"));
+                }
+                if !self.is_ident("range") {
+                    return Err(self.err("oczekiwano 'range' w Go for range"));
+                }
+                self.bump();
+                detected = "go";
+                iter = Some(self.parse_expr()?);
+                // zmienna wartości jest tą widoczną w ciele (indeks pomijany)
+                let body_var = value_var;
+                if self.is_ident("do") {
+                    self.bump();
+                }
+                self.loop_depth += 1;
+                let block = self.parse_block(indent);
+                self.loop_depth -= 1;
+                let (body, style) = block?;
+                if style == BlockStyle::End {
+                    self.expect_end()?;
+                }
+                self.note(line, detected, "for");
+                return Ok(Stmt {
+                    kind: StmtKind::ForEach {
+                        var: body_var,
+                        iter: iter.unwrap(),
+                        body,
+                    },
+                    line,
+                });
+            }
+            if self.is_sym(":=") || self.is_sym("=") {
+                // Go: for i := 0; i < 3; i++ { } (bez nawiasów)
+                let go_assign = self.is_sym(":=");
+                self.bump();
+                if self.is_ident("range") {
+                    return Err(self.err_at(
+                        line,
+                        "Go for v := range daje indeks, nie element — użyj for _, v := range xs",
+                    ));
+                }
+                if !go_assign {
+                    // samo '=' bez ';' to nie nagłówek for
+                    let mut has_semi = false;
+                    let mut depth = 0usize;
+                    let mut i = self.pos;
+                    loop {
+                        match &self.tokens[i.min(self.tokens.len() - 1)].tok {
+                            Tok::Sym(x) if x == "(" || x == "[" => depth += 1,
+                            Tok::Sym(x) if x == ")" || x == "]" => depth = depth.saturating_sub(1),
+                            Tok::Sym(x) if x == ";" && depth == 0 => {
+                                has_semi = true;
+                                break;
+                            }
+                            Tok::Sym(x) if x == "{" && depth == 0 => break,
+                            Tok::Newline | Tok::Eof => break,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if !has_semi {
+                        return Err(self.err("oczekiwano 'in' albo 'of' w pętli for"));
+                    }
+                }
+                detected = "go";
+                let start = self.parse_expr()?;
+                self.expect_sym(";")?;
+                let cond = self.parse_expr()?;
+                self.expect_sym(";")?;
+                let step_name = self.ident_name().unwrap_or_default();
+                if step_name != var {
+                    return Err(self.err_at(line, "krok Go for musi dotyczyć zmiennej pętli"));
+                }
+                self.bump();
+                let step = if self.eat_sym("++") {
+                    Expr::new(ExprKind::Int(1), line)
+                } else if self.eat_sym("--") {
+                    Expr::new(ExprKind::Int(-1), line)
+                } else if self.eat_sym("+=") {
+                    self.parse_expr()?
+                } else if self.eat_sym("-=") {
+                    let e = self.parse_expr()?;
+                    Expr::new(ExprKind::Unary("-".to_string(), Box::new(e)), line)
+                } else {
+                    return Err(self.err_at(
+                        line,
+                        "krok Go for poza podzbiorem (i++, i--, i += k, i -= k)",
+                    ));
+                };
+                let (end, inclusive) = match &cond.kind {
+                    ExprKind::Bin(lhs, op, rhs) if matches!(&lhs.kind, ExprKind::Var(v) if v == &var) => {
+                        match op.as_str() {
+                            "<" | ">" => ((**rhs).clone(), false),
+                            "<=" | ">=" => ((**rhs).clone(), true),
+                            _ => {
+                                return Err(self.err_at(
+                                    line,
+                                    "warunek Go for poza podzbiorem (i < n, i <= n, i > n, i >= n)",
+                                ))
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(self.err_at(
+                            line,
+                            "warunek Go for poza podzbiorem (i < n, i <= n, i > n, i >= n)",
+                        ))
+                    }
+                };
+                c_style = Some((var.clone(), start, end, Some(step), inclusive));
+            } else if self.is_ident("in") || self.is_ident("of") {
                 if self.is_ident("of") {
                     detected = "node";
                 }
                 self.bump();
+                let first = self.parse_iter_first()?;
+                match self.try_parse_range(first.clone())? {
+                    Some(r) => {
+                        detected = "rust/kotlin";
+                        range = Some(r);
+                    }
+                    None => iter = Some(first),
+                }
             } else {
                 return Err(self.err("oczekiwano 'in' albo 'of' w pętli for"));
-            }
-            let first = self.parse_iter_first()?;
-            match self.try_parse_range(first.clone())? {
-                Some(r) => {
-                    detected = "rust/kotlin";
-                    range = Some(r);
-                }
-                None => iter = Some(first),
             }
         }
         if self.is_ident("do") {
@@ -1082,6 +1266,12 @@ impl Parser {
             self.expect_end()?;
         }
         self.note(line, detected, "for");
+        if let Some(cond) = go_while {
+            return Ok(Stmt {
+                kind: StmtKind::While(cond, body),
+                line,
+            });
+        }
         if let Some((v, start, end, step, inclusive)) = c_style {
             return Ok(Stmt {
                 kind: StmtKind::ForRange {
@@ -1130,6 +1320,54 @@ impl Parser {
         self.parse_expr()
     }
 
+    /// PHP: foreach ($xs as $x) { } — ForEach, jedna przestrzeń nazw.
+    fn parse_foreach(&mut self) -> Result<Stmt, String> {
+        let line = self.cur().line;
+        let indent = self.cur().indent;
+        self.bump(); // foreach
+        self.expect_sym("(")?;
+        let iter = self.parse_expr()?;
+        if !self.is_ident("as") {
+            return Err(self.err("oczekiwano 'as' w PHP foreach ($xs as $x)"));
+        }
+        self.bump();
+        // $x albo $k => $x (klucz pomijany, wartość widoczna w ciele)
+        let mut var = self.parse_php_var_name()?;
+        if self.eat_sym("=>") {
+            var = self.parse_php_var_name()?;
+        }
+        self.expect_sym(")")?;
+        self.loop_depth += 1;
+        let block = self.parse_block(indent);
+        self.loop_depth -= 1;
+        let (body, style) = block?;
+        if style == BlockStyle::End {
+            self.expect_end()?;
+        }
+        self.note(line, "php", "for");
+        Ok(Stmt {
+            kind: StmtKind::ForEach { var, iter, body },
+            line,
+        })
+    }
+
+    /// Nazwa zmiennej PHP `$x` (sam `$` jest osobnym tokenem).
+    fn parse_php_var_name(&mut self) -> Result<String, String> {
+        if self.eat_sym("$") {
+            let name = self
+                .ident_name()
+                .ok_or_else(|| self.err("oczekiwano nazwy zmiennej po '$' (PHP)"))?;
+            self.bump();
+            Ok(name)
+        } else {
+            let name = self
+                .ident_name()
+                .ok_or_else(|| self.err("oczekiwano zmiennej PHP $nazwa"))?;
+            self.bump();
+            Ok(name)
+        }
+    }
+
     /// Nagłówek for w stylu C po otwarciu '(': let i = 0; i < n; i++)
     /// Transformacja do zakresu; złożone formy = jasny błąd.
     fn parse_c_for_header(
@@ -1145,10 +1383,16 @@ impl Parser {
         {
             self.bump();
         }
-        let var = self
-            .ident_name()
-            .ok_or_else(|| self.err("oczekiwano zmiennej w for w stylu C"))?;
-        self.bump();
+        // PHP: for ($i = 0; $i < 3; $i++)
+        let var = if self.is_sym("$") {
+            self.parse_php_var_name()?
+        } else {
+            let var = self
+                .ident_name()
+                .ok_or_else(|| self.err("oczekiwano zmiennej w for w stylu C"))?;
+            self.bump();
+            var
+        };
         self.expect_sym("=")?;
         let start = self.parse_expr()?;
         self.expect_sym(";")?;
@@ -1158,18 +1402,28 @@ impl Parser {
         let step: Expr = if self.is_sym("++") || self.is_sym("--") {
             let inc = self.is_sym("++");
             self.bump();
-            let name = self.ident_name().unwrap_or_default();
+            let name = if self.is_sym("$") {
+                self.parse_php_var_name().unwrap_or_default()
+            } else {
+                let n = self.ident_name().unwrap_or_default();
+                self.bump();
+                n
+            };
             if name != var {
                 return Err(self.err_at(line, "krok for w stylu C musi dotyczyć zmiennej pętli"));
             }
-            self.bump();
             Expr::new(ExprKind::Int(if inc { 1 } else { -1 }), line)
         } else {
-            let name = self.ident_name().unwrap_or_default();
+            let name = if self.is_sym("$") {
+                self.parse_php_var_name().unwrap_or_default()
+            } else {
+                let n = self.ident_name().unwrap_or_default();
+                self.bump();
+                n
+            };
             if name != var {
                 return Err(self.err_at(line, "krok for w stylu C musi dotyczyć zmiennej pętli"));
             }
-            self.bump();
             if self.eat_sym("++") {
                 Expr::new(ExprKind::Int(1), line)
             } else if self.eat_sym("--") {
@@ -1317,8 +1571,24 @@ impl Parser {
         } else {
             detected
         };
-        // typ zwracany: -> Typ, albo kotlin : Typ przed {
+        // typ zwracany: -> Typ, kotlin/php : Typ przed {, albo
+        // Go goły typ przed {: func f(a int) int { }
         if self.eat_sym("->") {
+            self.skip_return_type();
+        } else if self.is_sym("(") {
+            return Err(self.err_at(
+                line,
+                "wielokrotne wartości zwracane Go (int, error) poza podzbiorem CX80",
+            ));
+        } else if self.ident_name().is_some()
+            && matches!(&self.peek_at(1).tok, Tok::Sym(x) if x == "{")
+        {
+            // goły typ zwracany Go/Java-style przed blokiem
+            self.bump();
+        } else if self.is_sym("[") && matches!(&self.peek_at(1).tok, Tok::Sym(x) if x == "]") {
+            // Go: func f() []int { }
+            self.bump();
+            self.bump();
             self.skip_return_type();
         } else if self.is_sym(":")
             && matches!(&self.peek_at(1).tok, Tok::Ident(_))
@@ -1498,10 +1768,10 @@ impl Parser {
                     i = j + 1;
                     continue;
                 }
-                if !"diusfgc".contains(&conv) {
+                if !"diusfgcvq".contains(&conv) {
                     return Err(self.err_at(
                         line,
-                        "format printf poza podzbiorem (tylko %d %lld %s %f %c %%)",
+                        "format printf poza podzbiorem (tylko %d %lld %s %f %c %v %q %%)",
                     ));
                 }
                 push_lit(&mut lit, &mut parts);
@@ -1576,7 +1846,53 @@ impl Parser {
                 line,
             }));
         }
-        // System.out.println(x)
+        // Go: fmt.Println(x) / fmt.Print(x) / fmt.Printf("%d\n", x)
+        if name == "fmt" {
+            let save = self.pos;
+            self.bump();
+            let ok = self.eat_sym(".")
+                && matches!(
+                    self.ident_name().as_deref(),
+                    Some("Println" | "Print" | "Printf")
+                );
+            if !ok {
+                self.pos = save;
+                return Ok(None);
+            }
+            let method = self.ident_name().unwrap();
+            self.bump();
+            let args = self.parse_args()?;
+            self.note(line, "go", "print");
+            self.end_of_statement()?;
+            let parts = if method == "Printf" {
+                match args.first() {
+                    Some(Expr {
+                        kind: ExprKind::Str(sp),
+                        ..
+                    }) if sp.len() == 1 && matches!(sp[0], Part::Lit(_)) => {
+                        let fmt = match &sp[0] {
+                            Part::Lit(s) => s.clone(),
+                            _ => unreachable!(),
+                        };
+                        let mut parts = self.format_parts(&fmt, &args[1..], line, "c")?;
+                        if let Some(Part::Lit(last)) = parts.last_mut() {
+                            if last.ends_with('\n') {
+                                last.pop();
+                            }
+                        }
+                        parts
+                    }
+                    _ => args_to_parts(args),
+                }
+            } else {
+                args_to_parts(args)
+            };
+            return Ok(Some(Stmt {
+                kind: StmtKind::Print(parts),
+                line,
+            }));
+        }
+        // System.out.println(x) / System.out.printf("%d%n", x) (Java)
         if name == "System" {
             let save = self.pos;
             self.bump();
@@ -1586,17 +1902,44 @@ impl Parser {
                     self.bump();
                     self.eat_sym(".")
                 }
-                && matches!(self.ident_name().as_deref(), Some("println" | "print"));
+                && matches!(
+                    self.ident_name().as_deref(),
+                    Some("println" | "print" | "printf")
+                );
             if !ok {
                 self.pos = save;
                 return Ok(None);
             }
+            let method = self.ident_name().unwrap();
             self.bump();
             let args = self.parse_args()?;
-            self.note(line, "kotlin/java", "print");
+            self.note(line, "java", "print");
             self.end_of_statement()?;
+            let parts = if method == "printf" {
+                match args.first() {
+                    Some(Expr {
+                        kind: ExprKind::Str(sp),
+                        ..
+                    }) if sp.len() == 1 && matches!(sp[0], Part::Lit(_)) => {
+                        let fmt = match &sp[0] {
+                            Part::Lit(s) => s.clone().replace("%n", "\n"),
+                            _ => unreachable!(),
+                        };
+                        let mut parts = self.format_parts(&fmt, &args[1..], line, "c")?;
+                        if let Some(Part::Lit(last)) = parts.last_mut() {
+                            if last.ends_with('\n') {
+                                last.pop();
+                            }
+                        }
+                        parts
+                    }
+                    _ => args_to_parts(args),
+                }
+            } else {
+                args_to_parts(args)
+            };
             return Ok(Some(Stmt {
-                kind: StmtKind::Print(args_to_parts(args)),
+                kind: StmtKind::Print(parts),
                 line,
             }));
         }
@@ -1674,15 +2017,16 @@ impl Parser {
                     line,
                 }))
             }
-            "print" | "println" | "puts" => {
+            "print" | "println" | "puts" | "echo" => {
                 let detected = match name.as_str() {
                     "puts" => "ruby",
                     "println" => "kotlin",
+                    "echo" => "php",
                     _ => "python/mould",
                 };
                 self.bump();
                 // print[x] styl MOULD, print(x), puts x, print x
-                let parts = if self.is_sym("(") || self.is_sym("[") {
+                let parts = if name != "echo" && (self.is_sym("(") || self.is_sym("[")) {
                     let mould_style = self.is_sym("[");
                     let args = self.parse_args()?;
                     if mould_style {
@@ -1697,6 +2041,21 @@ impl Parser {
                 {
                     self.note(line, detected, "print");
                     Vec::new()
+                } else if name == "echo" {
+                    // PHP: echo $x . "\n"; / echo $x, $y;
+                    let mut args = vec![self.parse_expr()?];
+                    while self.eat_sym(",") {
+                        args.push(self.parse_expr()?);
+                    }
+                    self.note(line, detected, "print");
+                    let mut parts = args_to_parts(args);
+                    // końcowe \n zdejmujemy: CX80 print sam kończy linię
+                    if let Some(Part::Lit(last)) = parts.last_mut() {
+                        if last.ends_with('\n') {
+                            last.pop();
+                        }
+                    }
+                    parts
                 } else {
                     let e = self.parse_expr()?;
                     self.note(line, detected, "print");
@@ -1712,9 +2071,98 @@ impl Parser {
         }
     }
 
+    /// Przypisanie z transformacją Go `xs = append(xs, v)` na Append.
+    fn assign_stmt(&self, name: String, expr: Expr, line: usize) -> Result<Stmt, String> {
+        if let ExprKind::Call(fname, args) = &expr.kind {
+            if fname == "__cx80_append__" && args.len() == 2 {
+                if matches!(&args[0].kind, ExprKind::Var(v) if v == &name) {
+                    return Ok(Stmt {
+                        kind: StmtKind::Append(name, args[1].clone()),
+                        line,
+                    });
+                }
+                return Err(self.err_at(
+                    line,
+                    "append(xs, v) przypisz do tej samej listy: xs = append(xs, v)",
+                ));
+            }
+        }
+        Ok(Stmt {
+            kind: StmtKind::Assign(name, expr),
+            line,
+        })
+    }
+
     /// Deklaracja/przypisanie; None, gdy to nie to.
     fn try_parse_assign(&mut self) -> Result<Option<Stmt>, String> {
         let line = self.cur().line;
+        // PHP: $x = 42; / $x .= "..."; / $xs[] = 1; / $x++;
+        if self.is_sym("$") {
+            self.bump();
+            let var = self
+                .ident_name()
+                .ok_or_else(|| self.err("oczekiwano nazwy zmiennej po '$' (PHP)"))?;
+            self.bump();
+            if self.is_sym("[")
+                && matches!(&self.peek_at(1).tok, Tok::Sym(x) if x == "]")
+                && matches!(&self.peek_at(2).tok, Tok::Sym(x) if x == "=")
+            {
+                self.bump();
+                self.bump();
+                self.bump();
+                let expr = self.parse_expr()?;
+                self.note(line, "php", "przypisanie");
+                self.end_of_statement()?;
+                return Ok(Some(Stmt {
+                    kind: StmtKind::Append(var, expr),
+                    line,
+                }));
+            }
+            if matches!(&self.cur().tok, Tok::Sym(op)
+                if ["=", "+=", "-=", "*=", "/=", "%=", ".=", "++", "--"].contains(&op.as_str()))
+            {
+                let op = match self.bump().tok {
+                    Tok::Sym(op) => op,
+                    _ => unreachable!(),
+                };
+                self.note(line, "php", "przypisanie");
+                if op == "++" || op == "--" {
+                    self.end_of_statement()?;
+                    return Ok(Some(Stmt {
+                        kind: StmtKind::AugAssign(
+                            var,
+                            if op == "++" { "+".into() } else { "-".into() },
+                            Expr::new(ExprKind::Int(1), line),
+                        ),
+                        line,
+                    }));
+                }
+                let expr = self.parse_expr()?;
+                self.end_of_statement()?;
+                if op == "=" {
+                    return Ok(Some(self.assign_stmt(var, expr, line)?));
+                }
+                if op == ".=" {
+                    let concat = Expr::new(
+                        ExprKind::Bin(
+                            Box::new(Expr::new(ExprKind::Var(var.clone()), line)),
+                            "+".to_string(),
+                            Box::new(expr),
+                        ),
+                        line,
+                    );
+                    return Ok(Some(Stmt {
+                        kind: StmtKind::Assign(var, concat),
+                        line,
+                    }));
+                }
+                return Ok(Some(Stmt {
+                    kind: StmtKind::AugAssign(var, op.trim_end_matches('=').to_string(), expr),
+                    line,
+                }));
+            }
+            return Ok(None);
+        }
         let name = match self.ident_name() {
             Some(n) => n,
             None => return Ok(None),
@@ -1724,8 +2172,8 @@ impl Parser {
             let detected = match name.as_str() {
                 "let" => "rust/node",
                 "val" => "kotlin",
-                "const" => "node",
-                _ => "kotlin/node",
+                "const" => "node/go",
+                _ => "kotlin/node/java/go",
             };
             self.bump();
             let mut detected = detected;
@@ -1742,6 +2190,16 @@ impl Parser {
                 detected = "rust/kotlin";
                 type_name = self.ident_name();
                 self.skip_return_type();
+            } else if matches!(self.ident_name().as_deref(), Some(t) if TYPE_WORDS.contains(&t))
+                || (self.is_sym("[") && matches!(&self.peek_at(1).tok, Tok::Sym(x) if x == "]"))
+            {
+                // Go: var x int = 42 / var xs []int = []int{1, 2}
+                detected = "go";
+                while self.is_sym("[") || self.is_sym("]") {
+                    self.bump();
+                }
+                type_name = self.ident_name();
+                self.skip_return_type();
             }
             let expr = if self.eat_sym("=") {
                 self.parse_expr()?
@@ -1750,10 +2208,7 @@ impl Parser {
             };
             self.note(line, detected, "przypisanie");
             self.end_of_statement()?;
-            return Ok(Some(Stmt {
-                kind: StmtKind::Assign(var, expr),
-                line,
-            }));
+            return Ok(Some(self.assign_stmt(var, expr, line)?));
         }
         // deklaracja typu C/Java: int x = 1; long long x; String s = "...";
         if TYPE_WORDS.contains(&name.as_str()) && name != "var" {
@@ -1763,15 +2218,46 @@ impl Parser {
                 type_words.push(self.ident_name().unwrap());
                 self.bump();
             }
+            // Java: int[] t = {1, 2}; — [] po typie
+            let java_array =
+                self.is_sym("[") && matches!(&self.peek_at(1).tok, Tok::Sym(x) if x == "]");
+            if java_array {
+                self.bump();
+                self.bump();
+            }
             if let Some(var) = self.ident_name() {
                 // funkcja C: int f(...) { } obsłużona w dyspozycji wcześniej
                 self.bump();
                 let expr = if self.eat_sym("=") {
-                    self.parse_expr()?
+                    if java_array && self.is_sym("{") {
+                        self.bump();
+                        let mut items = Vec::new();
+                        loop {
+                            self.skip_newlines();
+                            if self.eat_sym("}") {
+                                break;
+                            }
+                            items.push(self.parse_expr()?);
+                            self.skip_newlines();
+                            if !self.eat_sym(",") {
+                                self.expect_sym("}")?;
+                                break;
+                            }
+                        }
+                        Expr::new(ExprKind::List(items), line)
+                    } else {
+                        self.parse_expr()?
+                    }
+                } else if java_array {
+                    Expr::new(ExprKind::List(Vec::new()), line)
                 } else {
                     default_value(type_words.last().map(|s| s.as_str()), line)
                 };
-                self.note(line, "c/cpp", "przypisanie");
+                self.note(
+                    line,
+                    if java_array { "java" } else { "c/cpp/java" },
+                    "przypisanie",
+                );
                 // int a = 1, b = 2; — kolejne deklaracje jako osobne instrukcje
                 let mut stmts = vec![Stmt {
                     kind: StmtKind::Assign(var, expr),
@@ -1794,7 +2280,11 @@ impl Parser {
                 }
                 self.end_of_statement()?;
                 if stmts.len() == 1 {
-                    return Ok(Some(stmts.pop().unwrap()));
+                    let only = stmts.pop().unwrap();
+                    if let StmtKind::Assign(var, expr) = only.kind {
+                        return Ok(Some(self.assign_stmt(var, expr, line)?));
+                    }
+                    return Ok(Some(only));
                 }
                 return Ok(Some(Stmt {
                     kind: StmtKind::If(vec![(Expr::new(ExprKind::Bool(true), line), stmts)], None),
@@ -1804,9 +2294,9 @@ impl Parser {
             self.pos = save;
             return Ok(None);
         }
-        // samo przypisanie: x = 1 / x += 1 / x++ / x--
+        // samo przypisanie: x = 1 / x += 1 / x++ / x-- / Go x := 1
         let next = &self.peek_at(1).tok;
-        if matches!(next, Tok::Sym(s) if s == "=" || s == "+=" || s == "-=" || s == "*=" || s == "/=" || s == "%=")
+        if matches!(next, Tok::Sym(s) if s == "=" || s == ":=" || s == "+=" || s == "-=" || s == "*=" || s == "/=" || s == "%=")
         {
             self.bump();
             let op = match self.bump().tok {
@@ -1814,13 +2304,14 @@ impl Parser {
                 _ => unreachable!(),
             };
             let expr = self.parse_expr()?;
-            self.note(line, "python/ruby", "przypisanie");
+            self.note(
+                line,
+                if op == ":=" { "go" } else { "python/ruby" },
+                "przypisanie",
+            );
             self.end_of_statement()?;
-            if op == "=" {
-                return Ok(Some(Stmt {
-                    kind: StmtKind::Assign(name, expr),
-                    line,
-                }));
+            if op == "=" || op == ":=" {
+                return Ok(Some(self.assign_stmt(name, expr, line)?));
             }
             return Ok(Some(Stmt {
                 kind: StmtKind::AugAssign(name, op.trim_end_matches('=').to_string(), expr),
@@ -1895,6 +2386,15 @@ impl Parser {
                 line,
             }));
         }
+        // PHP: instrukcja zaczyna się od $zmiennej
+        if self.is_sym("$") {
+            if let Some(stmt) = self.try_parse_assign()? {
+                return Ok(Some(stmt));
+            }
+            return Err(
+                self.err("instrukcja PHP poza podzbiorem CX80 ($x = ..., $x++, $xs[] = ...)")
+            );
+        }
         let name = match self.ident_name() {
             Some(n) => n,
             None => {
@@ -1914,12 +2414,35 @@ impl Parser {
                     _ => "wspolna",
                 };
                 self.note(line, detected, "import");
-                self.skip_to_eol();
+                self.bump();
+                if self.is_sym("(") {
+                    // Go: import ( "fmt" "os" ) — blok importów
+                    let mut depth = 0usize;
+                    loop {
+                        match &self.cur().tok {
+                            Tok::Sym(x) if x == "(" => depth += 1,
+                            Tok::Sym(x) if x == ")" => {
+                                depth -= 1;
+                                self.bump();
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Tok::Eof => break,
+                            _ => {}
+                        }
+                        self.bump();
+                    }
+                } else {
+                    self.skip_to_eol();
+                }
                 Ok(None)
             }
             "if" => Ok(Some(self.parse_if()?)),
             "while" => Ok(Some(self.parse_while()?)),
             "for" => Ok(Some(self.parse_for()?)),
+            "foreach" => Ok(Some(self.parse_foreach()?)),
             "return" => {
                 self.bump();
                 let expr = if matches!(self.cur().tok, Tok::Newline | Tok::Eof)
@@ -1958,11 +2481,34 @@ impl Parser {
                     line,
                 }))
             }
-            "fn" | "fun" | "function" | "def" => {
+            "fn" | "fun" | "function" | "def" | "func" => {
                 let detected = match name.as_str() {
                     "fn" => "rust/mould",
                     "fun" => "kotlin",
-                    "function" => "node",
+                    "func" => "go",
+                    "function" => {
+                        // PHP function f($a) vs node function f(a):
+                        // $ w parametrach rozstrzyga
+                        let mut php = false;
+                        let mut i = self.pos + 1;
+                        loop {
+                            match &self.tokens[i.min(self.tokens.len() - 1)].tok {
+                                Tok::Sym(x) if x == "$" => {
+                                    php = true;
+                                    break;
+                                }
+                                Tok::Sym(x) if x == "{" || x == ":" => break,
+                                Tok::Newline | Tok::Eof => break,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        if php {
+                            "php"
+                        } else {
+                            "node"
+                        }
+                    }
                     _ => "python/ruby",
                 };
                 self.bump();
@@ -2018,9 +2564,38 @@ impl Parser {
                 self.bump();
                 self.parse_statement()
             }
-            "class" | "struct" | "interface" | "enum" | "trait" | "impl" | "mould" | "try"
+            "class" => {
+                // Java: public class Main { ... } to przezroczysta
+                // otoczka emitowanego programu; inne klasy poza
+                // podzbiorem CX80.
+                self.bump();
+                let cname = self.ident_name().unwrap_or_default();
+                if cname != "Main" {
+                    return Err(self.err_at(
+                        line,
+                        &format!(
+                            "klasa '{cname}' poza podzbiorem CX80 (tylko otoczka public class Main z emitu Java; zmienne, funkcje, if/while/for, print, listy)"
+                        ),
+                    ));
+                }
+                self.bump();
+                self.skip_newlines();
+                self.expect_sym("{")?;
+                let body = self.parse_statements(0, &[])?;
+                self.expect_sym("}")?;
+                self.note(line, "java", "klasa Main");
+                Ok(Some(Stmt {
+                    kind: StmtKind::If(
+                        vec![(Expr::new(ExprKind::Bool(true), line), body)],
+                        None,
+                    ),
+                    line,
+                }))
+            }
+            "struct" | "interface" | "enum" | "trait" | "impl" | "mould" | "try"
             | "switch" | "match" | "do" | "async" | "await" | "yield" | "throw" | "raise"
-            | "with" | "lambda" | "object" | "namespace" | "template" | "extends" => Err(self
+            | "with" | "lambda" | "object" | "namespace" | "template" | "extends" | "go"
+            | "defer" | "select" | "chan" | "type" => Err(self
                 .err_at(
                     line,
                     &format!(
@@ -2178,9 +2753,11 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_multiplicative()?;
-        while let Some(op) = self.binary_op(&["+", "-"]) {
+        // PHP konkatenacja kropką: $x . "y" — we wspólnym IR to +
+        while let Some(op) = self.binary_op(&["+", "-", "."]) {
             let line = lhs.line;
             let rhs = self.parse_multiplicative()?;
+            let op = if op == "." { "+".to_string() } else { op };
             lhs = Expr::new(ExprKind::Bin(Box::new(lhs), op, Box::new(rhs)), line);
         }
         Ok(lhs)
@@ -2280,7 +2857,7 @@ impl Parser {
                 expr = Expr::new(ExprKind::Index(Box::new(expr), Box::new(idx)), line);
                 continue;
             }
-            if self.is_sym(".") {
+            if self.is_sym(".") && matches!(&self.peek_at(1).tok, Tok::Ident(_)) {
                 let line = self.cur().line;
                 self.bump();
                 let method = self
@@ -2405,6 +2982,49 @@ impl Parser {
                 Ok(e)
             }
             Tok::Sym(s) if s == "[" => {
+                // Go: []int{1, 2} / [3]int{1, 2, 3} / []string{"a"}
+                let go_slice = {
+                    let mut i = 1usize;
+                    if matches!(&self.peek_at(i).tok, Tok::Int(_)) {
+                        i += 1;
+                    }
+                    matches!(&self.peek_at(i).tok, Tok::Sym(x) if x == "]")
+                        && matches!(&self.peek_at(i + 1).tok, Tok::Ident(_))
+                        && (matches!(&self.peek_at(i + 2).tok, Tok::Sym(x) if x == "{")
+                            || (matches!(&self.peek_at(i + 2).tok, Tok::Sym(x) if x == "{")
+                                && matches!(&self.peek_at(i + 3).tok, Tok::Sym(x) if x == "}")))
+                };
+                if go_slice {
+                    // zjedz [..]typ oraz opcjonalne {} z []interface{}
+                    self.bump(); // [
+                    if matches!(self.cur().tok, Tok::Int(_)) {
+                        self.bump();
+                    }
+                    self.expect_sym("]")?;
+                    self.bump(); // typ elementu
+                    if self.is_sym("{")
+                        && matches!(&self.peek_at(1).tok, Tok::Sym(x) if x == "}")
+                        && matches!(&self.peek_at(2).tok, Tok::Sym(x) if x == "{")
+                    {
+                        self.bump();
+                        self.bump();
+                    }
+                    self.expect_sym("{")?;
+                    let mut items = Vec::new();
+                    loop {
+                        self.skip_newlines();
+                        if self.eat_sym("}") {
+                            break;
+                        }
+                        items.push(self.parse_expr()?);
+                        self.skip_newlines();
+                        if !self.eat_sym(",") {
+                            self.expect_sym("}")?;
+                            break;
+                        }
+                    }
+                    return Ok(Expr::new(ExprKind::List(items), line));
+                }
                 self.bump();
                 let mut items = Vec::new();
                 loop {
@@ -2420,6 +3040,32 @@ impl Parser {
                     }
                 }
                 Ok(Expr::new(ExprKind::List(items), line))
+            }
+            Tok::Sym(s) if s == "$" => {
+                // PHP: $x / $xs[0] / $f()
+                self.bump();
+                let name = self
+                    .ident_name()
+                    .ok_or_else(|| self.err("oczekiwano nazwy zmiennej po '$' (PHP)"))?;
+                self.bump();
+                if self.is_sym("(") {
+                    let args = self.parse_args()?;
+                    return self.make_call(name, args, line);
+                }
+                if self.is_sym("[") {
+                    let args = self.parse_args()?;
+                    if args.len() == 1 {
+                        return Ok(Expr::new(
+                            ExprKind::Index(
+                                Box::new(Expr::new(ExprKind::Var(name), line)),
+                                Box::new(args.into_iter().next().unwrap()),
+                            ),
+                            line,
+                        ));
+                    }
+                    return Ok(Expr::new(ExprKind::Bracket(name, args), line));
+                }
+                Ok(Expr::new(ExprKind::Var(name), line))
             }
             Tok::Sym(s) if s == "{" => Err(self.err_at(
                 line,
@@ -2443,6 +3089,19 @@ impl Parser {
                         return Err(self.err_at(line, "domknięcia/lambda poza podzbiorem CX80"))
                     }
                     _ => {}
+                }
+                if name == "new" {
+                    return self.parse_new(line);
+                }
+                // wywołania kropkowe nowych rdzeni: fmt.Sprintf,
+                // String.format, Math.pow/abs/min/max, slices.Contains,
+                // java.util.List.of
+                if matches!(&self.peek_at(1).tok, Tok::Sym(x) if x == ".")
+                    && matches!(&self.peek_at(2).tok, Tok::Ident(_))
+                {
+                    if let Some(expr) = self.try_parse_dotted_call(&name, line)? {
+                        return Ok(expr);
+                    }
                 }
                 self.bump();
                 if self.is_sym("(") {
@@ -2469,6 +3128,207 @@ impl Parser {
         }
     }
 
+    /// Java `new`: tylko tablice i ArrayList z emitu CX80;
+    /// inne klasy poza podzbiorem (jasny błąd z linią).
+    fn parse_new(&mut self, line: usize) -> Result<Expr, String> {
+        self.bump(); // new
+                     // nazwa typu, ewentualnie kropkowana: java.util.ArrayList
+        let mut type_name = String::new();
+        loop {
+            let part = self
+                .ident_name()
+                .ok_or_else(|| self.err("oczekiwano typu po 'new'"))?;
+            if !type_name.is_empty() {
+                type_name.push('.');
+            }
+            type_name.push_str(&part);
+            self.bump();
+            if self.is_sym(".")
+                && matches!(&self.peek_at(1).tok, Tok::Ident(_))
+                && !matches!(&self.peek_at(2).tok, Tok::Sym(x) if x == "(")
+            {
+                self.bump();
+                continue;
+            }
+            break;
+        }
+        // parametry generyczne <> / <Long> z emitu ArrayList
+        if self.eat_sym("<") {
+            let mut depth = 1usize;
+            while depth > 0 {
+                match &self.cur().tok {
+                    Tok::Sym(x) if x == "<" => depth += 1,
+                    Tok::Sym(x) if x == ">" => depth -= 1,
+                    Tok::Sym(x) if x == ">>" => depth = depth.saturating_sub(2),
+                    Tok::Eof => return Err(self.err("niedomknięte <> po new")),
+                    _ => {}
+                }
+                self.bump();
+            }
+        }
+        if self.is_sym("[") {
+            // new int[]{1, 2} albo new int[3]
+            self.bump();
+            if self.eat_sym("]") {
+                self.expect_sym("{")?;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_newlines();
+                    if self.eat_sym("}") {
+                        break;
+                    }
+                    items.push(self.parse_expr()?);
+                    self.skip_newlines();
+                    if !self.eat_sym(",") {
+                        self.expect_sym("}")?;
+                        break;
+                    }
+                }
+                return Ok(Expr::new(ExprKind::List(items), line));
+            }
+            let size = self.parse_expr()?;
+            self.expect_sym("]")?;
+            if let ExprKind::Int(n) = size.kind {
+                if (0..=100_000).contains(&n) {
+                    return Ok(Expr::new(
+                        ExprKind::List((0..n).map(|_| Expr::new(ExprKind::Int(0), line)).collect()),
+                        line,
+                    ));
+                }
+            }
+            return Err(self.err_at(
+                line,
+                "new typ[rozmiar] tylko ze stałym rozmiarem w podzbiorze CX80",
+            ));
+        }
+        if self.is_sym("(") {
+            let args = self.parse_args()?;
+            if type_name.ends_with("ArrayList") {
+                return match args.len() {
+                    0 => Ok(Expr::new(ExprKind::List(Vec::new()), line)),
+                    1 => Ok(args.into_iter().next().unwrap()),
+                    _ => Err(self.err_at(line, "new ArrayList poza podzbiorem CX80")),
+                };
+            }
+            return Err(self.err_at(
+                line,
+                &format!(
+                    "new {type_name}(...) poza podzbiorem CX80 (klasy Java poza listami nie są mieszane)"
+                ),
+            ));
+        }
+        Err(self.err_at(line, &format!("new {type_name} poza podzbiorem CX80")))
+    }
+
+    /// Wywołania kropkowe: fmt.Sprintf, String.format, Math.*,
+    /// slices.Contains, java.util.List.of. None = nie to (parser
+    /// wraca do zwykłej zmiennej i postfix zgłosi metodę).
+    fn try_parse_dotted_call(&mut self, name: &str, line: usize) -> Result<Option<Expr>, String> {
+        // zbierz łańcuch a.b.c bez zjadania, jeśli nie pasuje
+        let save = self.pos;
+        let mut chain: Vec<String> = vec![name.to_string()];
+        self.bump(); // pierwsza nazwa
+        while self.is_sym(".") && matches!(&self.peek_at(1).tok, Tok::Ident(_)) {
+            self.bump(); // .
+            chain.push(self.ident_name().unwrap());
+            self.bump();
+        }
+        if !self.is_sym("(") {
+            self.pos = save;
+            return Ok(None);
+        }
+        let joined = chain.join(".");
+        let known = matches!(
+            joined.as_str(),
+            "fmt.Sprintf"
+                | "String.format"
+                | "Math.pow"
+                | "Math.sqrt"
+                | "Math.abs"
+                | "Math.min"
+                | "Math.max"
+                | "Math.round"
+                | "slices.Contains"
+                | "java.util.List.of"
+                | "List.of"
+                | "Arrays.asList"
+                | "java.util.Arrays.asList"
+        );
+        if !known {
+            self.pos = save;
+            return Ok(None);
+        }
+        let args = self.parse_args()?;
+        let expr = match joined.as_str() {
+            "fmt.Sprintf" | "String.format" => {
+                let fmt = match args.first() {
+                    Some(Expr {
+                        kind: ExprKind::Str(sp),
+                        ..
+                    }) if sp.len() == 1 && matches!(sp[0], Part::Lit(_)) => match &sp[0] {
+                        Part::Lit(s) => s.clone().replace("%n", "\n"),
+                        _ => unreachable!(),
+                    },
+                    _ => {
+                        return Err(self.err_at(
+                            line,
+                            "Sprintf/String.format: pierwszy argument to format string",
+                        ))
+                    }
+                };
+                Expr::new(
+                    ExprKind::Str(self.format_parts(&fmt, &args[1..], line, "c")?),
+                    line,
+                )
+            }
+            "Math.pow" => {
+                if args.len() != 2 {
+                    return Err(self.err_at(line, "Math.pow przyjmuje 2 argumenty"));
+                }
+                let mut it = args.into_iter();
+                Expr::new(
+                    ExprKind::Bin(
+                        Box::new(it.next().unwrap()),
+                        "**".to_string(),
+                        Box::new(it.next().unwrap()),
+                    ),
+                    line,
+                )
+            }
+            "Math.sqrt" => {
+                if args.len() != 1 {
+                    return Err(self.err_at(line, "Math.sqrt przyjmuje 1 argument"));
+                }
+                Expr::new(
+                    ExprKind::Bin(
+                        Box::new(args.into_iter().next().unwrap()),
+                        "**".to_string(),
+                        Box::new(Expr::new(ExprKind::Float("0.5".to_string()), line)),
+                    ),
+                    line,
+                )
+            }
+            "Math.abs" | "Math.min" | "Math.max" | "Math.round" => {
+                let fname = joined.trim_start_matches("Math.").to_string();
+                Expr::new(ExprKind::Call(fname, args), line)
+            }
+            "slices.Contains" => {
+                if args.len() != 2 {
+                    return Err(self.err_at(line, "slices.Contains przyjmuje 2 argumenty"));
+                }
+                let mut it = args.into_iter();
+                let list = it.next().unwrap();
+                let item = it.next().unwrap();
+                Expr::new(
+                    ExprKind::Bin(Box::new(item), "in".to_string(), Box::new(list)),
+                    line,
+                )
+            }
+            _ => Expr::new(ExprKind::List(args), line),
+        };
+        Ok(Some(expr))
+    }
+
     fn make_call(&mut self, name: String, args: Vec<Expr>, line: usize) -> Result<Expr, String> {
         match name.as_str() {
             "len" => {
@@ -2490,8 +3350,75 @@ impl Parser {
                 Ok(Expr::new(ExprKind::Input, line))
             }
             "range" => Err(self.err_at(line, "range() tylko w pętli for")),
-            "print" | "println" | "puts" | "printf" => {
+            "print" | "println" | "puts" | "printf" | "echo" => {
                 Err(self.err_at(line, "print tylko jako instrukcja, nie wewnątrz wyrażenia"))
+            }
+            "count" => {
+                // PHP count($t) jak len
+                if args.len() != 1 {
+                    return Err(self.err_at(line, "count() przyjmuje 1 argument"));
+                }
+                Ok(Expr::new(
+                    ExprKind::Len(Box::new(args.into_iter().next().unwrap())),
+                    line,
+                ))
+            }
+            "array" => Ok(Expr::new(ExprKind::List(args), line)),
+            "append" => {
+                // Go append(xs, v); jako instrukcja albo xs = append(xs, v)
+                if args.len() != 2 {
+                    return Err(self.err_at(line, "append() przyjmuje 2 argumenty"));
+                }
+                Ok(Expr::new(
+                    ExprKind::Call("__cx80_append__".to_string(), args),
+                    line,
+                ))
+            }
+            "intdiv" => {
+                if args.len() != 2 {
+                    return Err(self.err_at(line, "intdiv() przyjmuje 2 argumenty"));
+                }
+                let mut it = args.into_iter();
+                Ok(Expr::new(
+                    ExprKind::Bin(
+                        Box::new(it.next().unwrap()),
+                        "/".to_string(),
+                        Box::new(it.next().unwrap()),
+                    ),
+                    line,
+                ))
+            }
+            "array_pop" => {
+                if args.len() != 1 {
+                    return Err(self.err_at(line, "array_pop() przyjmuje 1 argument"));
+                }
+                Ok(Expr::new(
+                    ExprKind::Pop(Box::new(args.into_iter().next().unwrap())),
+                    line,
+                ))
+            }
+            "fgets" => Ok(Expr::new(ExprKind::Input, line)),
+            "trim" => {
+                if args.len() == 1 && matches!(args[0].kind, ExprKind::Input) {
+                    Ok(Expr::new(ExprKind::Input, line))
+                } else {
+                    Err(self.err_at(line, "trim() tylko na input w podzbiorze CX80"))
+                }
+            }
+            "in_array" => {
+                if args.len() != 2 {
+                    return Err(self.err_at(line, "in_array() przyjmuje 2 argumenty"));
+                }
+                let mut it = args.into_iter();
+                let item = it.next().unwrap();
+                let list = it.next().unwrap();
+                Ok(Expr::new(
+                    ExprKind::Bin(Box::new(item), "in".to_string(), Box::new(list)),
+                    line,
+                ))
+            }
+            "isset" | "empty" | "unset" => {
+                Err(self.err_at(line, &format!("{name}() poza podzbiorem CX80")))
             }
             "sqrt" => {
                 if args.len() != 1 {
@@ -2541,6 +3468,20 @@ fn split_sections(
     let mut saw_header = false;
     for (idx, raw) in source.lines().enumerate() {
         let lineno = idx + 1;
+        // PHP: znaczniki <?php / ?> są opcjonalnym klejem, nie kodem
+        let raw_owned;
+        let raw = {
+            let t = raw.trim_start();
+            if let Some(rest) = t.strip_prefix("<?php") {
+                raw_owned = format!("     {rest}");
+                &raw_owned
+            } else if t == "?>" {
+                raw_owned = String::new();
+                &raw_owned
+            } else {
+                raw
+            }
+        };
         let line = raw.trim_end();
         if let Some(rest) = line.strip_prefix('@') {
             let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -2550,7 +3491,7 @@ fn split_sections(
                     .all(|c| c.is_ascii_alphabetic() || c == '+' || c == '#' || c == '.');
             if header_like {
                 let lang_word = parts[0].to_ascii_lowercase();
-                // sekcja @jezyk rozstrzygana przez rejestr 8 rdzeni silnika
+                // sekcja @jezyk rozstrzygana przez rejestr 11 rdzeni silnika
                 let Some(core) = crate::cores::core_for_name(&lang_word) else {
                     return Err(format!(
                         "{src_name}:{lineno}: nieznany język '@{}' (znane: {})",
@@ -3029,6 +3970,9 @@ fn gen_expr(e: &Expr) -> String {
         }
         ExprKind::Index(a, b) => format!("{}[{}]", gen_expr(a), gen_expr(b)),
         ExprKind::Call(name, args) => {
+            if name == "__cx80_append__" && args.len() == 2 {
+                return format!("{}.append({})", gen_expr(&args[0]), gen_expr(&args[1]));
+            }
             let inner: Vec<String> = args.iter().map(gen_expr).collect();
             format!("{name}({})", inner.join(", "))
         }
@@ -3290,6 +4234,1070 @@ pub fn to_canonical_python(program: &Program) -> String {
     gen.out
 }
 
+// ---------------------------------------------------------------------
+// Generatory Go / Java / PHP (rdzenie tylko w CX80, poza Translations)
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Ty {
+    Int,
+    Float,
+    Bool,
+    Str,
+    List,
+    Null,
+    Unknown,
+}
+
+fn infer_ty(e: &Expr, types: &std::collections::BTreeMap<String, Ty>) -> Ty {
+    match &e.kind {
+        ExprKind::Int(_) => Ty::Int,
+        ExprKind::Float(_) => Ty::Float,
+        ExprKind::Bool(_) => Ty::Bool,
+        ExprKind::Str(_) => Ty::Str,
+        ExprKind::List(_) => Ty::List,
+        ExprKind::Null => Ty::Null,
+        ExprKind::Var(name) => types.get(name).copied().unwrap_or(Ty::Unknown),
+        ExprKind::Len(_) => Ty::Int,
+        ExprKind::Input => Ty::Str,
+        ExprKind::Index(a, _) => {
+            let _ = a;
+            Ty::Unknown
+        }
+        ExprKind::Pop(_) => Ty::Unknown,
+        ExprKind::Call(name, _) => match name.as_str() {
+            "str" => Ty::Str,
+            "int" | "round" => Ty::Int,
+            "float" => Ty::Float,
+            _ => Ty::Unknown,
+        },
+        ExprKind::Bracket(_, _) => Ty::Unknown,
+        ExprKind::Unary(op, inner) => {
+            if op == "!" || op == "not" {
+                Ty::Bool
+            } else {
+                infer_ty(inner, types)
+            }
+        }
+        ExprKind::Bin(a, op, b) => match op.as_str() {
+            "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "not in" => Ty::Bool,
+            "+" if infer_ty(a, types) == Ty::Str || infer_ty(b, types) == Ty::Str => Ty::Str,
+            "**" => Ty::Float,
+            _ => {
+                if infer_ty(a, types) == Ty::Float || infer_ty(b, types) == Ty::Float {
+                    Ty::Float
+                } else {
+                    Ty::Int
+                }
+            }
+        },
+    }
+}
+
+fn return_ty(stmts: &[Stmt]) -> Ty {
+    let types = std::collections::BTreeMap::new();
+    fn scan(stmts: &[Stmt], types: &std::collections::BTreeMap<String, Ty>) -> Option<Ty> {
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Return(Some(e)) => return Some(infer_ty(e, types)),
+                StmtKind::If(branches, else_body) => {
+                    for (_, body) in branches {
+                        if let Some(t) = scan(body, types) {
+                            return Some(t);
+                        }
+                    }
+                    if let Some(body) = else_body {
+                        if let Some(t) = scan(body, types) {
+                            return Some(t);
+                        }
+                    }
+                }
+                StmtKind::While(_, body)
+                | StmtKind::ForEach { body, .. }
+                | StmtKind::ForRange { body, .. } => {
+                    if let Some(t) = scan(body, types) {
+                        return Some(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    scan(stmts, &types).unwrap_or(Ty::Null)
+}
+
+fn has_return_value(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Return(Some(_)) => true,
+        StmtKind::If(branches, else_body) => {
+            branches.iter().any(|(_, b)| has_return_value(b))
+                || else_body
+                    .as_ref()
+                    .map(|b| has_return_value(b))
+                    .unwrap_or(false)
+        }
+        StmtKind::While(_, body)
+        | StmtKind::ForEach { body, .. }
+        | StmtKind::ForRange { body, .. } => has_return_value(body),
+        _ => false,
+    })
+}
+
+// --- Go ---------------------------------------------------------------
+
+struct GoGen {
+    out: String,
+    declared: BTreeSet<String>,
+    types: std::collections::BTreeMap<String, Ty>,
+}
+
+impl GoGen {
+    fn line(&mut self, indent: usize, text: &str) {
+        for _ in 0..indent {
+            self.out.push('\t');
+        }
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    fn expr(&mut self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Int(v) => v.to_string(),
+            ExprKind::Float(s) => {
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s.clone()
+                } else {
+                    format!("{s}.0")
+                }
+            }
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::Null => "nil".to_string(),
+            ExprKind::Var(name) => name.clone(),
+            ExprKind::Str(parts) => self.str_parts(parts),
+            ExprKind::List(items) => {
+                let elem = match items.first().map(|i| infer_ty(i, &self.types)) {
+                    Some(Ty::Str) => "string",
+                    Some(Ty::Float) => "float64",
+                    Some(Ty::Bool) => "bool",
+                    Some(Ty::List) => "interface{}",
+                    _ => "int64",
+                };
+                let inner: Vec<String> = items.iter().map(|i| self.expr(i)).collect();
+                format!("[]{elem}{{{}}}", inner.join(", "))
+            }
+            ExprKind::Index(a, b) => {
+                let (a, b) = (self.expr(a), self.expr(b));
+                format!("{a}[{b}]")
+            }
+            ExprKind::Call(name, args) | ExprKind::Bracket(name, args) => {
+                let inner: Vec<String> = args.iter().map(|a| self.expr(a)).collect();
+                match name.as_str() {
+                    "__cx80_append__" => format!("append({})", inner.join(", ")),
+                    "str" => format!("fmt.Sprint({})", inner.join(", ")),
+                    "int" => format!("int64({})", inner.join(", ")),
+                    "float" => format!("float64({})", inner.join(", ")),
+                    "abs" => format!("int64(math.Abs(float64({})))", inner.join(", ")),
+                    _ => format!("{name}({})", inner.join(", ")),
+                }
+            }
+            ExprKind::Bin(a, op, b) => {
+                if op == "**" {
+                    let (a, b) = (self.expr(a), self.expr(b));
+                    return format!("math.Pow(float64({a}), float64({b}))");
+                }
+                if op == "in" || op == "not in" {
+                    let (a, b) = (self.expr(a), self.expr(b));
+                    let core = format!("slices.Contains({b}, {a})");
+                    return if op == "in" { core } else { format!("!{core}") };
+                }
+                if op == "+"
+                    && (infer_ty(a, &self.types) == Ty::Str || infer_ty(b, &self.types) == Ty::Str)
+                {
+                    let (a, b) = (self.expr(a), self.expr(b));
+                    return format!("fmt.Sprintf(\"%v%v\", {a}, {b})");
+                }
+                let (a, b) = (self.expr(a), self.expr(b));
+                format!("({a} {op} {b})")
+            }
+            ExprKind::Unary(op, inner) => {
+                let inner = self.expr(inner);
+                if op == "not" {
+                    format!("(!{inner})")
+                } else {
+                    format!("({op}{inner})")
+                }
+            }
+            ExprKind::Len(inner) => {
+                let inner = self.expr(inner);
+                format!("len({inner})")
+            }
+            ExprKind::Input => "cx80Input()".to_string(),
+            ExprKind::Pop(inner) => {
+                let inner = self.expr(inner);
+                format!("{inner}[len({inner})-1]")
+            }
+        }
+    }
+
+    fn str_parts(&mut self, parts: &[Part]) -> String {
+        if parts.iter().all(|p| matches!(p, Part::Lit(_))) {
+            let lit: String = parts
+                .iter()
+                .map(|p| match p {
+                    Part::Lit(s) => s.clone(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            return py_string(&lit);
+        }
+        let mut fmt = String::new();
+        let mut args: Vec<String> = Vec::new();
+        for part in parts {
+            match part {
+                Part::Lit(s) => fmt.push_str(&s.replace('%', "%%")),
+                Part::Expr(e) => {
+                    fmt.push_str("%v");
+                    args.push(self.expr(e));
+                }
+            }
+        }
+        format!("fmt.Sprintf({}, {})", py_string(&fmt), args.join(", "))
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt], indent: usize) {
+        for stmt in stmts {
+            self.stmt(stmt, indent);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, indent: usize) {
+        match &stmt.kind {
+            StmtKind::Assign(name, e) => {
+                let ty = infer_ty(e, &self.types);
+                let value = self.expr(e);
+                if self.declared.contains(name) {
+                    self.line(indent, &format!("{name} = {value}"));
+                } else {
+                    self.declared.insert(name.clone());
+                    self.line(indent, &format!("{name} := {value}"));
+                }
+                self.types.insert(name.clone(), ty);
+            }
+            StmtKind::AugAssign(name, op, e) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("{name} {op}= {value}"));
+            }
+            StmtKind::Append(name, e) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("{name} = append({name}, {value})"));
+            }
+            StmtKind::Print(parts) => {
+                if parts.is_empty() {
+                    self.line(indent, "fmt.Println()");
+                } else if parts.len() == 1 {
+                    match &parts[0] {
+                        Part::Lit(s) => {
+                            self.line(indent, &format!("fmt.Println({})", py_string(s)))
+                        }
+                        Part::Expr(e) => {
+                            let value = self.expr(e);
+                            self.line(indent, &format!("fmt.Println({value})"));
+                        }
+                    }
+                } else {
+                    let value = self.str_parts(parts);
+                    self.line(indent, &format!("fmt.Println({value})"));
+                }
+            }
+            StmtKind::CallStmt(e) => {
+                if let ExprKind::Call(name, args) = &e.kind {
+                    if name == "__cx80_append__" && args.len() == 2 {
+                        if let ExprKind::Var(var) = &args[0].kind {
+                            let value = self.expr(&args[1]);
+                            self.line(indent, &format!("{var} = append({var}, {value})"));
+                            return;
+                        }
+                    }
+                }
+                let value = self.expr(e);
+                self.line(indent, &value);
+            }
+            StmtKind::Return(Some(e)) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("return {value}"));
+            }
+            StmtKind::Return(None) => self.line(indent, "return"),
+            StmtKind::Break => self.line(indent, "break"),
+            StmtKind::Continue => self.line(indent, "continue"),
+            StmtKind::If(branches, else_body) => {
+                for (i, (cond, body)) in branches.iter().enumerate() {
+                    let cond = self.expr(cond);
+                    if i == 0 {
+                        self.line(indent, &format!("if {cond} {{"));
+                    } else {
+                        self.line(indent, &format!("}} else if {cond} {{"));
+                    }
+                    self.stmts(body, indent + 1);
+                }
+                if let Some(body) = else_body {
+                    self.line(indent, "} else {");
+                    self.stmts(body, indent + 1);
+                }
+                self.line(indent, "}");
+            }
+            StmtKind::While(cond, body) => {
+                let cond = self.expr(cond);
+                self.line(indent, &format!("for {cond} {{"));
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+            StmtKind::ForEach { var, iter, body } => {
+                let iter = self.expr(iter);
+                self.declared.insert(var.clone());
+                self.line(indent, &format!("for _, {var} := range {iter} {{"));
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+            StmtKind::ForRange {
+                var,
+                start,
+                end,
+                step,
+                inclusive,
+                body,
+            } => {
+                let (start, end) = (self.expr(start), self.expr(end));
+                let descending = matches!(
+                    step.as_ref().map(|s| &s.kind),
+                    Some(ExprKind::Int(v)) if *v < 0
+                ) || matches!(
+                    step.as_ref().map(|s| &s.kind),
+                    Some(ExprKind::Unary(op, _)) if op == "-"
+                );
+                let cmp = match (descending, inclusive) {
+                    (false, false) => "<",
+                    (false, true) => "<=",
+                    (true, false) => ">",
+                    (true, true) => ">=",
+                };
+                let step_code = match step {
+                    None => format!("{var}++"),
+                    Some(Expr {
+                        kind: ExprKind::Int(1),
+                        ..
+                    }) => format!("{var}++"),
+                    Some(Expr {
+                        kind: ExprKind::Int(-1),
+                        ..
+                    }) => format!("{var}--"),
+                    Some(s) => {
+                        let s = self.expr(s);
+                        format!("{var} += {s}")
+                    }
+                };
+                self.declared.insert(var.clone());
+                self.line(
+                    indent,
+                    &format!("for {var} := {start}; {var} {cmp} {end}; {step_code} {{"),
+                );
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+        }
+    }
+}
+
+/// Emit Go: kompletny program `package main` z importami tylko
+/// gdy potrzebne. Wykonanie CX80 dalej idzie przez Rust, nie Go.
+pub fn to_go(program: &Program) -> String {
+    let mut body = String::new();
+    for f in &program.functions {
+        if f.name == "main" {
+            continue;
+        }
+        let mut gen = GoGen {
+            out: String::new(),
+            declared: f.params.iter().cloned().collect(),
+            types: std::collections::BTreeMap::new(),
+        };
+        let params: Vec<String> = f.params.iter().map(|p| format!("{p} int64")).collect();
+        let ret = if has_return_value(&f.body) {
+            match return_ty(&f.body) {
+                Ty::Str => " string",
+                Ty::Bool => " bool",
+                Ty::Float => " float64",
+                Ty::List => " []int64",
+                _ => " int64",
+            }
+        } else {
+            ""
+        };
+        gen.line(
+            0,
+            &format!("func {}({}){ret} {{", f.name, params.join(", ")),
+        );
+        gen.stmts(&f.body, 1);
+        gen.line(0, "}");
+        body.push_str(&gen.out);
+        body.push('\n');
+    }
+    let mut gen = GoGen {
+        out: String::new(),
+        declared: BTreeSet::new(),
+        types: std::collections::BTreeMap::new(),
+    };
+    gen.line(0, "func main() {");
+    gen.stmts(&program.body, 1);
+    gen.line(0, "}");
+    body.push_str(&gen.out);
+    let mut imports: Vec<&str> = Vec::new();
+    if body.contains("fmt.") {
+        imports.push("fmt");
+    }
+    if body.contains("math.") {
+        imports.push("math");
+    }
+    if body.contains("slices.") {
+        imports.push("slices");
+    }
+    if body.contains("cx80Input()") {
+        imports.extend(["bufio", "os", "strings"]);
+    }
+    let mut out = String::from(
+        "// CX80 silnik: rdzeń go emituje program ze wspólnego IR x11\npackage main\n\n",
+    );
+    if imports.len() == 1 {
+        out.push_str(&format!("import \"{}\"\n\n", imports[0]));
+    } else if !imports.is_empty() {
+        out.push_str("import (\n");
+        for imp in &imports {
+            out.push_str(&format!("\t\"{imp}\"\n"));
+        }
+        out.push_str(")\n\n");
+    }
+    out.push_str(&body);
+    if body.contains("cx80Input()") {
+        out.push_str(
+            "\nfunc cx80Input() string {\n\tline, _ := bufio.NewReader(os.Stdin).ReadString('\\n')\n\treturn strings.TrimRight(line, \"\\r\\n\")\n}\n",
+        );
+    }
+    out
+}
+
+// --- Java -------------------------------------------------------------
+
+struct JavaGen {
+    out: String,
+    declared: BTreeSet<String>,
+    types: std::collections::BTreeMap<String, Ty>,
+}
+
+impl JavaGen {
+    fn line(&mut self, indent: usize, text: &str) {
+        for _ in 0..indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    fn expr(&mut self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Int(v) => v.to_string(),
+            ExprKind::Float(s) => {
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s.clone()
+                } else {
+                    format!("{s}.0")
+                }
+            }
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::Null => "null".to_string(),
+            ExprKind::Var(name) => name.clone(),
+            ExprKind::Str(parts) => self.str_parts(parts),
+            ExprKind::List(items) => {
+                if items.is_empty() {
+                    "new java.util.ArrayList<Long>()".to_string()
+                } else {
+                    let inner: Vec<String> = items.iter().map(|i| self.expr(i)).collect();
+                    format!(
+                        "new java.util.ArrayList<>(java.util.List.of({}))",
+                        inner.join(", ")
+                    )
+                }
+            }
+            ExprKind::Index(a, b) => {
+                let is_list =
+                    matches!(&a.kind, ExprKind::Var(n) if self.types.get(n) == Some(&Ty::List));
+                let (a, b) = (self.expr(a), self.expr(b));
+                if is_list {
+                    format!("{a}.get((int) ({b}))")
+                } else {
+                    format!("{a}[(int) ({b})]")
+                }
+            }
+            ExprKind::Call(name, args) | ExprKind::Bracket(name, args) => {
+                let inner: Vec<String> = args.iter().map(|a| self.expr(a)).collect();
+                match name.as_str() {
+                    "__cx80_append__" if inner.len() == 2 => {
+                        format!("{}.add({})", inner[0], inner[1])
+                    }
+                    "str" => format!("String.valueOf({})", inner.join(", ")),
+                    "int" => format!("Long.parseLong(String.valueOf({}))", inner.join(", ")),
+                    "float" => {
+                        format!("Double.parseDouble(String.valueOf({}))", inner.join(", "))
+                    }
+                    "abs" => format!("Math.abs({})", inner.join(", ")),
+                    "min" => format!("Math.min({})", inner.join(", ")),
+                    "max" => format!("Math.max({})", inner.join(", ")),
+                    "round" => format!("Math.round({})", inner.join(", ")),
+                    _ => format!("{name}({})", inner.join(", ")),
+                }
+            }
+            ExprKind::Bin(a, op, b) => {
+                if op == "**" {
+                    let (a, b) = (self.expr(a), self.expr(b));
+                    return format!("Math.pow({a}, {b})");
+                }
+                if op == "in" || op == "not in" {
+                    let (a, b) = (self.expr(a), self.expr(b));
+                    let core = format!("({b}).contains({a})");
+                    return if op == "in" { core } else { format!("!{core}") };
+                }
+                let (a, b) = (self.expr(a), self.expr(b));
+                format!("({a} {op} {b})")
+            }
+            ExprKind::Unary(op, inner) => {
+                let inner = self.expr(inner);
+                if op == "not" {
+                    format!("(!{inner})")
+                } else {
+                    format!("({op}{inner})")
+                }
+            }
+            ExprKind::Len(inner) => {
+                let ty = infer_ty(inner, &self.types);
+                let inner = self.expr(inner);
+                match ty {
+                    Ty::Str => format!("({inner}).length()"),
+                    Ty::List => format!("({inner}).size()"),
+                    _ => format!("({inner}).length"),
+                }
+            }
+            ExprKind::Input => "cx80Input()".to_string(),
+            ExprKind::Pop(inner) => {
+                let inner = self.expr(inner);
+                format!("{inner}.remove({inner}.size() - 1)")
+            }
+        }
+    }
+
+    fn str_parts(&mut self, parts: &[Part]) -> String {
+        if parts.is_empty() {
+            return "\"\"".to_string();
+        }
+        let pieces: Vec<String> = parts
+            .iter()
+            .map(|part| match part {
+                Part::Lit(s) => py_string(s),
+                Part::Expr(e) => format!("({})", self.expr(e)),
+            })
+            .collect();
+        format!("({})", pieces.join(" + "))
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt], indent: usize) {
+        for stmt in stmts {
+            self.stmt(stmt, indent);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, indent: usize) {
+        match &stmt.kind {
+            StmtKind::Assign(name, e) => {
+                let ty = infer_ty(e, &self.types);
+                let value = self.expr(e);
+                if self.declared.contains(name) {
+                    self.line(indent, &format!("{name} = {value};"));
+                } else {
+                    self.declared.insert(name.clone());
+                    let decl = match ty {
+                        Ty::Str => "String",
+                        Ty::Bool => "boolean",
+                        Ty::Float => "double",
+                        Ty::Int => "long",
+                        Ty::Null => "Object",
+                        Ty::List | Ty::Unknown => "var",
+                    };
+                    self.line(indent, &format!("{decl} {name} = {value};"));
+                }
+                self.types.insert(name.clone(), ty);
+            }
+            StmtKind::AugAssign(name, op, e) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("{name} {op}= {value};"));
+            }
+            StmtKind::Append(name, e) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("{name}.add({value});"));
+            }
+            StmtKind::Print(parts) => {
+                if parts.is_empty() {
+                    self.line(indent, "System.out.println();");
+                } else if parts.len() == 1 {
+                    match &parts[0] {
+                        Part::Lit(s) => {
+                            self.line(indent, &format!("System.out.println({});", py_string(s)))
+                        }
+                        Part::Expr(e) => {
+                            let value = self.expr(e);
+                            self.line(indent, &format!("System.out.println({value});"));
+                        }
+                    }
+                } else {
+                    let value = self.str_parts(parts);
+                    self.line(indent, &format!("System.out.println({value});"));
+                }
+            }
+            StmtKind::CallStmt(e) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("{value};"));
+            }
+            StmtKind::Return(Some(e)) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("return {value};"));
+            }
+            StmtKind::Return(None) => self.line(indent, "return;"),
+            StmtKind::Break => self.line(indent, "break;"),
+            StmtKind::Continue => self.line(indent, "continue;"),
+            StmtKind::If(branches, else_body) => {
+                for (i, (cond, body)) in branches.iter().enumerate() {
+                    let cond = self.expr(cond);
+                    if i == 0 {
+                        self.line(indent, &format!("if ({cond}) {{"));
+                    } else {
+                        self.line(indent, &format!("}} else if ({cond}) {{"));
+                    }
+                    self.stmts(body, indent + 1);
+                }
+                if let Some(body) = else_body {
+                    self.line(indent, "} else {");
+                    self.stmts(body, indent + 1);
+                }
+                self.line(indent, "}");
+            }
+            StmtKind::While(cond, body) => {
+                let cond = self.expr(cond);
+                self.line(indent, &format!("while ({cond}) {{"));
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+            StmtKind::ForEach { var, iter, body } => {
+                let iter = self.expr(iter);
+                self.declared.insert(var.clone());
+                self.line(indent, &format!("for (var {var} : {iter}) {{"));
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+            StmtKind::ForRange {
+                var,
+                start,
+                end,
+                step,
+                inclusive,
+                body,
+            } => {
+                let (start, end) = (self.expr(start), self.expr(end));
+                let descending = matches!(
+                    step.as_ref().map(|s| &s.kind),
+                    Some(ExprKind::Int(v)) if *v < 0
+                ) || matches!(
+                    step.as_ref().map(|s| &s.kind),
+                    Some(ExprKind::Unary(op, _)) if op == "-"
+                );
+                let cmp = match (descending, inclusive) {
+                    (false, false) => "<",
+                    (false, true) => "<=",
+                    (true, false) => ">",
+                    (true, true) => ">=",
+                };
+                let step_code = match step {
+                    None => format!("{var}++"),
+                    Some(Expr {
+                        kind: ExprKind::Int(1),
+                        ..
+                    }) => format!("{var}++"),
+                    Some(Expr {
+                        kind: ExprKind::Int(-1),
+                        ..
+                    }) => format!("{var}--"),
+                    Some(s) => {
+                        let s = self.expr(s);
+                        format!("{var} += {s}")
+                    }
+                };
+                self.declared.insert(var.clone());
+                self.line(
+                    indent,
+                    &format!("for (long {var} = {start}; {var} {cmp} {end}; {step_code}) {{"),
+                );
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+        }
+    }
+}
+
+/// Emit Java: kompletna `public class Main` z metodami statycznymi
+/// i main. Wykonanie CX80 dalej idzie przez Rust, nie JVM.
+pub fn to_java(program: &Program) -> String {
+    let mut out = String::from(
+        "// CX80 silnik: rdzeń java emituje program ze wspólnego IR x11\npublic class Main {\n",
+    );
+    for f in &program.functions {
+        if f.name == "main" {
+            continue;
+        }
+        let mut gen = JavaGen {
+            out: String::new(),
+            declared: f.params.iter().cloned().collect(),
+            types: std::collections::BTreeMap::new(),
+        };
+        let params: Vec<String> = f.params.iter().map(|p| format!("long {p}")).collect();
+        let ret = if has_return_value(&f.body) {
+            match return_ty(&f.body) {
+                Ty::Str => "String",
+                Ty::Bool => "boolean",
+                Ty::Float => "double",
+                Ty::List => "java.util.ArrayList<Long>",
+                _ => "long",
+            }
+        } else {
+            "void"
+        };
+        gen.line(
+            1,
+            &format!("public static {ret} {}({}) {{", f.name, params.join(", ")),
+        );
+        gen.stmts(&f.body, 2);
+        gen.line(1, "}");
+        out.push_str(&gen.out);
+    }
+    let mut gen = JavaGen {
+        out: String::new(),
+        declared: BTreeSet::new(),
+        types: std::collections::BTreeMap::new(),
+    };
+    gen.line(1, "public static void main(String[] args) {");
+    gen.stmts(&program.body, 2);
+    gen.line(1, "}");
+    out.push_str(&gen.out);
+    if out.contains("cx80Input()") {
+        out.push_str(
+            "    private static String cx80Input() {\n        return new java.util.Scanner(System.in).nextLine();\n    }\n",
+        );
+    }
+    out.push_str("}\n");
+    out
+}
+
+// --- PHP --------------------------------------------------------------
+
+struct PhpGen {
+    out: String,
+    types: std::collections::BTreeMap<String, Ty>,
+}
+
+impl PhpGen {
+    fn line(&mut self, indent: usize, text: &str) {
+        for _ in 0..indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    fn expr(&mut self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Int(v) => v.to_string(),
+            ExprKind::Float(s) => {
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s.clone()
+                } else {
+                    format!("{s}.0")
+                }
+            }
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::Null => "null".to_string(),
+            ExprKind::Var(name) => format!("${name}"),
+            ExprKind::Str(parts) => self.str_parts(parts),
+            ExprKind::List(items) => {
+                let inner: Vec<String> = items.iter().map(|i| self.expr(i)).collect();
+                format!("[{}]", inner.join(", "))
+            }
+            ExprKind::Index(a, b) => {
+                let (a, b) = (self.expr(a), self.expr(b));
+                format!("{a}[{b}]")
+            }
+            ExprKind::Call(name, args) | ExprKind::Bracket(name, args) => {
+                let inner: Vec<String> = args.iter().map(|a| self.expr(a)).collect();
+                match name.as_str() {
+                    "__cx80_append__" if inner.len() == 2 => {
+                        format!("array_merge({}, [{}])", inner[0], inner[1])
+                    }
+                    "str" => format!("strval({})", inner.join(", ")),
+                    "int" => format!("intval({})", inner.join(", ")),
+                    "float" => format!("floatval({})", inner.join(", ")),
+                    _ => format!("{name}({})", inner.join(", ")),
+                }
+            }
+            ExprKind::Bin(a, op, b) => {
+                if op == "in" || op == "not in" {
+                    let (a, b) = (self.expr(a), self.expr(b));
+                    let core = format!("in_array({a}, {b})");
+                    return if op == "in" { core } else { format!("!{core}") };
+                }
+                if op == "/"
+                    && infer_ty(a, &self.types) != Ty::Float
+                    && infer_ty(b, &self.types) != Ty::Float
+                {
+                    let (a, b) = (self.expr(a), self.expr(b));
+                    return format!("intdiv({a}, {b})");
+                }
+                let php_op = if op == "+"
+                    && (infer_ty(a, &self.types) == Ty::Str || infer_ty(b, &self.types) == Ty::Str)
+                {
+                    "."
+                } else {
+                    op.as_str()
+                };
+                let (a, b) = (self.expr(a), self.expr(b));
+                format!("({a} {php_op} {b})")
+            }
+            ExprKind::Unary(op, inner) => {
+                let inner = self.expr(inner);
+                if op == "not" {
+                    format!("(!{inner})")
+                } else {
+                    format!("({op}{inner})")
+                }
+            }
+            ExprKind::Len(inner) => {
+                let ty = infer_ty(inner, &self.types);
+                let inner = self.expr(inner);
+                if ty == Ty::Str {
+                    format!("strlen({inner})")
+                } else {
+                    format!("count({inner})")
+                }
+            }
+            ExprKind::Input => "trim(fgets(STDIN))".to_string(),
+            ExprKind::Pop(inner) => {
+                let inner = self.expr(inner);
+                format!("array_pop({inner})")
+            }
+        }
+    }
+
+    fn str_parts(&mut self, parts: &[Part]) -> String {
+        if parts.is_empty() {
+            return "\"\"".to_string();
+        }
+        let pieces: Vec<String> = parts
+            .iter()
+            .map(|part| match part {
+                Part::Lit(s) => py_string(s),
+                Part::Expr(e) => format!("({})", self.expr(e)),
+            })
+            .collect();
+        format!("({})", pieces.join(" . "))
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt], indent: usize) {
+        for stmt in stmts {
+            self.stmt(stmt, indent);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, indent: usize) {
+        match &stmt.kind {
+            StmtKind::Assign(name, e) => {
+                let ty = infer_ty(e, &self.types);
+                let value = self.expr(e);
+                self.line(indent, &format!("${name} = {value};"));
+                self.types.insert(name.clone(), ty);
+            }
+            StmtKind::AugAssign(name, op, e) => {
+                let php_op = if op == "+"
+                    && (self.types.get(name) == Some(&Ty::Str)
+                        || infer_ty(e, &self.types) == Ty::Str)
+                {
+                    ".="
+                } else {
+                    match op.as_str() {
+                        "+" => "+=",
+                        "-" => "-=",
+                        "*" => "*=",
+                        "/" => "/=",
+                        "%" => "%=",
+                        other => other,
+                    }
+                };
+                let value = self.expr(e);
+                self.line(indent, &format!("${name} {php_op} {value};"));
+            }
+            StmtKind::Append(name, e) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("${name}[] = {value};"));
+            }
+            StmtKind::Print(parts) => {
+                if parts.is_empty() {
+                    self.line(indent, "echo \"\\n\";");
+                } else if parts.len() == 1 {
+                    match &parts[0] {
+                        Part::Lit(s) => {
+                            self.line(indent, &format!("echo {} . \"\\n\";", py_string(s)))
+                        }
+                        Part::Expr(e) => {
+                            let value = if infer_ty(e, &self.types) == Ty::Bool {
+                                let v = self.expr(e);
+                                format!("({v} ? \"true\" : \"false\")")
+                            } else {
+                                self.expr(e)
+                            };
+                            self.line(indent, &format!("echo {value} . \"\\n\";"));
+                        }
+                    }
+                } else {
+                    let value = self.str_parts(parts);
+                    self.line(indent, &format!("echo {value} . \"\\n\";"));
+                }
+            }
+            StmtKind::CallStmt(e) => {
+                if let ExprKind::Call(name, args) = &e.kind {
+                    if name == "__cx80_append__" && args.len() == 2 {
+                        if let ExprKind::Var(var) = &args[0].kind {
+                            let value = self.expr(&args[1]);
+                            self.line(indent, &format!("${var}[] = {value};"));
+                            return;
+                        }
+                    }
+                }
+                let value = self.expr(e);
+                self.line(indent, &format!("{value};"));
+            }
+            StmtKind::Return(Some(e)) => {
+                let value = self.expr(e);
+                self.line(indent, &format!("return {value};"));
+            }
+            StmtKind::Return(None) => self.line(indent, "return;"),
+            StmtKind::Break => self.line(indent, "break;"),
+            StmtKind::Continue => self.line(indent, "continue;"),
+            StmtKind::If(branches, else_body) => {
+                for (i, (cond, body)) in branches.iter().enumerate() {
+                    let cond = self.expr(cond);
+                    if i == 0 {
+                        self.line(indent, &format!("if ({cond}) {{"));
+                    } else {
+                        self.line(indent, &format!("}} elseif ({cond}) {{"));
+                    }
+                    self.stmts(body, indent + 1);
+                }
+                if let Some(body) = else_body {
+                    self.line(indent, "} else {");
+                    self.stmts(body, indent + 1);
+                }
+                self.line(indent, "}");
+            }
+            StmtKind::While(cond, body) => {
+                let cond = self.expr(cond);
+                self.line(indent, &format!("while ({cond}) {{"));
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+            StmtKind::ForEach { var, iter, body } => {
+                let iter = self.expr(iter);
+                self.line(indent, &format!("foreach ({iter} as ${var}) {{"));
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+            StmtKind::ForRange {
+                var,
+                start,
+                end,
+                step,
+                inclusive,
+                body,
+            } => {
+                let (start, end) = (self.expr(start), self.expr(end));
+                let descending = matches!(
+                    step.as_ref().map(|s| &s.kind),
+                    Some(ExprKind::Int(v)) if *v < 0
+                ) || matches!(
+                    step.as_ref().map(|s| &s.kind),
+                    Some(ExprKind::Unary(op, _)) if op == "-"
+                );
+                let cmp = match (descending, inclusive) {
+                    (false, false) => "<",
+                    (false, true) => "<=",
+                    (true, false) => ">",
+                    (true, true) => ">=",
+                };
+                let step_code = match step {
+                    None => format!("${var}++"),
+                    Some(Expr {
+                        kind: ExprKind::Int(1),
+                        ..
+                    }) => format!("${var}++"),
+                    Some(Expr {
+                        kind: ExprKind::Int(-1),
+                        ..
+                    }) => format!("${var}--"),
+                    Some(s) => {
+                        let s = self.expr(s);
+                        format!("${var} += {s}")
+                    }
+                };
+                self.line(
+                    indent,
+                    &format!("for (${var} = {start}; ${var} {cmp} {end}; {step_code}) {{"),
+                );
+                self.stmts(body, indent + 1);
+                self.line(indent, "}");
+            }
+        }
+    }
+}
+
+/// Emit PHP: kompletny plik `<?php`. Wykonanie CX80 dalej idzie
+/// przez Rust, nie interpreter PHP.
+pub fn to_php(program: &Program) -> String {
+    let mut out =
+        String::from("<?php\n// CX80 silnik: rdzeń php emituje program ze wspólnego IR x11\n");
+    for f in &program.functions {
+        if f.name == "main" {
+            continue;
+        }
+        let mut gen = PhpGen {
+            out: String::new(),
+            types: std::collections::BTreeMap::new(),
+        };
+        let params: Vec<String> = f.params.iter().map(|p| format!("${p}")).collect();
+        gen.line(0, &format!("function {}({}) {{", f.name, params.join(", ")));
+        gen.stmts(&f.body, 1);
+        gen.line(0, "}");
+        out.push_str(&gen.out);
+    }
+    let mut gen = PhpGen {
+        out: String::new(),
+        types: std::collections::BTreeMap::new(),
+    };
+    gen.stmts(&program.body, 0);
+    out.push_str(&gen.out);
+    out
+}
+
 /// Podsumowanie mapy składni: ile linii jaką składnią.
 pub fn syntax_summary(map: &[SyntaxEntry]) -> Vec<(String, usize)> {
     let mut counts: Vec<(String, usize)> = Vec::new();
@@ -3423,6 +5431,101 @@ mod tests {
         assert!(origins.contains(&"node"), "{origins:?}");
         assert!(origins.contains(&"ruby"), "{origins:?}");
         assert!(origins.contains(&"c"), "{origins:?}");
+    }
+
+    #[test]
+    fn go_java_php_mix_with_rest() {
+        let py = canonical(
+            "x := 40\nprintln!(\"{}\", x + 2)\nprint[x + 2]\nfmt.Println(x + 2)\nint j = x + 2;\nSystem.out.println(j);\n$p = $x + 2;\necho $p . \"\\n\";\necho \"php: {$p}\";\n",
+        );
+        assert!(py.contains("x = 40"), "{py}");
+        assert!(py.contains("j = (x + 2)"), "{py}");
+        assert!(py.contains("p = (x + 2)"), "{py}");
+        assert!(py.contains("php: "), "{py}");
+        assert!(py.contains("f\"php: {p}\""), "{py}");
+    }
+
+    #[test]
+    fn go_java_php_functions_called_other_syntax() {
+        let py = canonical(
+            "func dodajGo(a int, b int) int { return a + b }\npublic static int dodajJava(int a, int b) { return a + b; }\nfunction dodajPhp($a, $b) { return $a + $b; }\nprint[dodajGo(20, 22)]\nprintln!(\"{}\", dodajJava(20, 22))\nfmt.Println(dodajPhp(20, 22))\necho dodajGo[1, 2];\n",
+        );
+        for name in ["dodajGo", "dodajJava", "dodajPhp"] {
+            assert!(py.contains(&format!("def {name}(a, b):")), "{py}");
+        }
+        assert!(py.contains("dodajGo(1, 2)"), "{py}");
+    }
+
+    #[test]
+    fn go_java_php_loops_and_lists() {
+        let py = canonical(
+            "xs := []int{1, 2, 3}\nfmt.Println(len(xs))\nfor i := 0; i < 3; i++ { fmt.Println(xs[i]) }\nint[] t = {4, 5};\nSystem.out.println(t.length);\nfor (int k = 0; k < 2; k++) { System.out.println(t[k]); }\n$u = [7, 8];\necho count($u);\nforeach ($u as $v) { echo $v; }\nfor ($m = 0; $m < 2; $m++) { echo $u[$m]; }\nn := 0\nfor n < 2 { n += 1 }\nfmt.Println(n)\n",
+        );
+        assert!(py.contains("xs = [1, 2, 3]"), "{py}");
+        assert!(py.contains("len(xs)"), "{py}");
+        assert!(py.contains("t = [4, 5]"), "{py}");
+        assert!(py.contains("u = [7, 8]"), "{py}");
+        assert!(py.contains("for v in u:"), "{py}");
+        assert!(py.contains("while (n < 2):"), "{py}");
+    }
+
+    #[test]
+    fn go_java_php_sections_one_namespace() {
+        let py = canonical(
+            "@go\nx := 20\n@java\nint y = x + 22;\nSystem.out.println(y);\n@php\necho $y . \"\\n\";\n",
+        );
+        assert!(py.contains("y = (x + 22)"), "{py}");
+    }
+
+    #[test]
+    fn go_java_php_outside_subset_clear_errors() {
+        assert!(parse_program("go func() { }\n", "t.cx80", None)
+            .unwrap_err()
+            .contains("poza podzbiorem"));
+        assert!(parse_program("class Foo { }\n", "t.cx80", None)
+            .unwrap_err()
+            .contains("poza podzbiorem"));
+        assert!(parse_program("namespace Foo;\n", "t.cx80", None)
+            .unwrap_err()
+            .contains("poza podzbiorem"));
+        assert!(
+            parse_program("func f() (int, error) { return 1 }\n", "t.cx80", None)
+                .unwrap_err()
+                .contains("poza podzbiorem")
+        );
+    }
+
+    #[test]
+    fn emit_go_java_php_complete_and_reparse() {
+        let mut program = parse_program(
+            "def dodaj(a, b):\n    return a + b\nx = 20\ny = dodaj(x, 22)\nprint(y)\nfor i in 0..3 { print[i] }\n",
+            "t.cx80",
+            None,
+        )
+        .unwrap();
+        resolve_and_validate(&mut program).unwrap();
+        let go = to_go(&program);
+        assert!(go.contains("package main"), "{go}");
+        assert!(go.contains("import \"fmt\""), "{go}");
+        assert!(go.contains("func dodaj(a int64, b int64) int64"), "{go}");
+        let java = to_java(&program);
+        assert!(java.contains("public class Main"), "{java}");
+        assert!(
+            java.contains("public static long dodaj(long a, long b)"),
+            "{java}"
+        );
+        assert!(
+            java.contains("public static void main(String[] args)"),
+            "{java}"
+        );
+        let php = to_php(&program);
+        assert!(php.starts_with("<?php"), "{php}");
+        assert!(php.contains("function dodaj($a, $b)"), "{php}");
+        for (label, text) in [("go", go), ("java", java), ("php", php)] {
+            let mut reparsed = parse_program(&text, label, Some(label))
+                .unwrap_or_else(|e| panic!("emit {label} reparse: {e}\n{text}"));
+            resolve_and_validate(&mut reparsed).unwrap();
+        }
     }
 
     #[test]

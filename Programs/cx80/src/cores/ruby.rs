@@ -3,19 +3,17 @@
 //! traittem `LanguageCore` (frontend pomieszanej składni -> wspólne
 //! AST/IR CX80 -> Translations), ale reguły i scoring są tego rdzenia.
 
-use translations::Language;
+use super::{CoreLanguage, CoreRules, LanguageCore};
 
-use super::{CoreRules, LanguageCore};
-
-/// Rdzeń języka ruby w silniku CX80 (jeden z 8).
+/// Rdzeń języka ruby w silniku CX80 (jeden z 11).
 pub struct RubyCore;
 
 pub const RULES: CoreRules = CoreRules {
-    language: Language::Ruby,
+    language: CoreLanguage::Ruby,
     label: "ruby",
     aliases: &["rb"],
     extensions: &["rb"],
-    version: "0.2.0",
+    version: "0.3.0",
     print_forms: &["puts x", "puts \"... #{x}\""],
     assign_forms: &["x = 1"],
     function_forms: &["def f(a) ... end"],

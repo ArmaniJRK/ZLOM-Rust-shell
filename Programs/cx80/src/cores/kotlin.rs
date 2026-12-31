@@ -3,19 +3,17 @@
 //! traittem `LanguageCore` (frontend pomieszanej składni -> wspólne
 //! AST/IR CX80 -> Translations), ale reguły i scoring są tego rdzenia.
 
-use translations::Language;
+use super::{CoreLanguage, CoreRules, LanguageCore};
 
-use super::{CoreRules, LanguageCore};
-
-/// Rdzeń języka kotlin w silniku CX80 (jeden z 8).
+/// Rdzeń języka kotlin w silniku CX80 (jeden z 11).
 pub struct KotlinCore;
 
 pub const RULES: CoreRules = CoreRules {
-    language: Language::Kotlin,
+    language: CoreLanguage::Kotlin,
     label: "kotlin",
     aliases: &["kt"],
     extensions: &["kt", "kts"],
-    version: "0.2.0",
+    version: "0.3.0",
     print_forms: &["println(x)", "println(\"... $x\")", "System.out.println(x)"],
     assign_forms: &["val x = 1", "var x: Int = 1"],
     function_forms: &["fun f(a: Int): Int { }", "fun f(a: Int) = a"],

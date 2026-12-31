@@ -1,9 +1,12 @@
-# CX80 — język x8: kuma wszystko, pisze wszystko
+# CX80 — język x11: kuma wszystko, pisze wszystko
 
 [English](README.en.md)
 
-CX80 to jeden program ze składnią wymieszaną między 8 językami
-ZLOM: **rust, mould, python, kotlin, node, c, cpp, ruby**.
+Nazwa CX80 zostaje (marka C+x8+0), ale od 0.3.0 w środku jest
+**11 rdzeni** — Forge 0.3.0 buduje 9 języków, CX80 0.3.0 miesza 11
+w jednym programie. CX80 to jeden program ze składnią wymieszaną
+między 11 językami: **rust, mould, python, kotlin, node, c, cpp,
+ruby, go, java, php**. Go/Java/PHP żyją tylko w CX80.
 Składnia wymienia się między językami w jednym programie i jednej
 przestrzeni nazw: zmienna ustawiona składnią Pythona jest widoczna
 w następnej linii składni Rusta/MOULD/Ruby/Node, a funkcja
@@ -21,19 +24,27 @@ puts y
 printf("C: %d\n", y)
 System.out.println(y)
 std::cout << y << std::endl;
+fmt.Println("go:", y)
+int java_y = y;
+System.out.println("java: " + java_y);
+echo "php: {$y}";
 println!("{}", dodaj(3, 39))
 ```
 
-Od 0.2.0 CX80 jest **silnikiem z 8 rdzeniami języków** (po jednym
-na język: `src/cores/rust.rs`, `mould.rs`, `python.rs`, `kotlin.rs`,
-`node.rs`, `c.rs`, `cpp.rs`, `ruby.rs`): każdy rdzeń ma reguły
+Od 0.2.0 CX80 jest silnikiem z rdzeniami języków, od 0.3.0
+**z 11 rdzeniami** (po jednym na język: `src/cores/rust.rs`,
+`mould.rs`, `python.rs`, `kotlin.rs`, `node.rs`, `c.rs`, `cpp.rs`,
+`ruby.rs`, `go.rs`, `java.rs`, `php.rs`): każdy rdzeń ma reguły
 swojej składni, wykrywanie, parse do wspólnego AST/IR, emit
 i check. `cx80 cores`, `cx80 core <jezyk> info|check|emit`,
-`cx80 engine`, `cx80 engine test` (self-test rdzeni z dowodem 42).
+`cx80 engine`, `cx80 engine test` (self-test: 11 rdzeni, 110
+kierunków rdzeń→rdzeń z reparse, dowód 42).
 Osadzanie: biblioteka `cx80`, `Engine::new()` — przykład
 `examples/engine.rs`, architektura w `docs/cx80-silnik.md`.
 Rdzenie to frontendy/backendy nad wspólnym IR podzbioru
-Translations, nie natywne runtime'y/VM języków.
+Translations, nie natywne runtime'y/VM języków; go/java/php emitują
+własnymi generatorami kompletne programy (`package main`, klasa
+`Main`, plik `<?php`), wykonanie dalej idzie przez Rust.
 
 Strażnikiem pakietu jest **zlom-ai** (`cx80 check` / `cx80 guard`).
 Rdzeń Rust plus rdzeń MOULD obok niego (wzorzec swapsrv):
@@ -48,14 +59,14 @@ Translations — niczego w niej nie usuwa ani nie zastępuje.
 ## Szybki start
 
     cd Programs/cx80 && cargo build --release
-    cx80 init demo            # moduły 8 języków + przyklad.cx80
+    cx80 init demo            # moduły 11 języków + przyklad.cx80
     cx80 check demo           # strażnik zlom-ai + mapa składni
-    cx80 run demo             # jeden program: 8 linii z 42
+    cx80 run demo             # jeden program: 11 linii z 42
     cx80 run demo/przyklad.cx80
     cx80 syntax demo/przyklad.cx80
     cx80 emit rust demo       # cały program czystym Rustem
     cx80 emit python demo/przyklad.cx80
-    cx80 cores                # 8 rdzeni silnika
+    cx80 cores                # 11 rdzeni silnika
     cx80 engine test          # self-test rdzeni, dowód 42
     cx80 pack demo -o demo.cx80.rdza
     cx80 verify demo.cx80.rdza
@@ -88,28 +99,38 @@ itd. Sekcje i moduły dalej są jednym programem.
 
 - print: `print(x)`, `println!(x)` / `println!("... {}", x)`,
   `console.log(x)`, `puts x`, `printf("...%d...\n", x)`,
-  `System.out.println(x)`, `std::cout << x << std::endl`,
-  MOULD `print[x]`
+  `System.out.println(x)` / `System.out.printf("%d%n", x)`,
+  `std::cout << x << std::endl`, MOULD `print[x]`,
+  Go `fmt.Println(x)` / `fmt.Printf("%d\n", x)`, PHP `echo $x;`
 - przypisanie: `let x = 1;`, `let mut x: i32 = 1;`, `var x = 1`,
-  `val x = 1`, `const x = 1`, samo `x = 1`, typy C `int x = 1;`
+  `val x = 1`, `const x = 1`, samo `x = 1`, typy C/Java
+  `int x = 1;` / `String s = "...";` / `boolean b = true;`,
+  Go `x := 1` / `var x int = 1`, PHP `$x = 1;`
 - funkcje: `fn f(a) { }`, `fn f[a] { }` (MOULD), `def f(a):` +
   wcięcia, `function f(a) { }`, `fun f(a) { }`, `def f(a) ... end`,
-  C `int f(int a) { }`; `return` działa wszędzie, `main` to punkt
-  wejścia
+  C `int f(int a) { }`, Go `func f(a int) int { }`, Java
+  `public static int f(int a) { }`, PHP `function f($a) { }`;
+  `return` działa wszędzie, `main` to punkt wejścia
 - if/while: `if x > 0 { }`, `if x > 0:` + wcięcia,
   `if x > 0 ... end`; `else` / `elif` / `else if` / `elsif`
 - for: `for i in range(n)`, `for i in 0..n`, `for i in 0..=n`,
   `for (let i = 0; i < n; i++)`, `for i in [1, 2, 3]`,
-  `for (const x of xs)`
+  `for (const x of xs)`, Go `for i := 0; i < n; i++ { }` /
+  `for warunek { }` / `for _, v := range xs { }`, Java/PHP
+  `for (int i = 0; i < n; i++)` / `for ($i = 0; $i < n; $i++)`,
+  PHP `foreach ($xs as $x) { }`
 - nawiasy wymienne: wywołania `f(x)` i `f[x]` w każdej składni;
   bloki `{}`, wcięcia albo `end`; komentarze `#`, `//`, `/* */`;
   średniki opcjonalne
 - wartości: `true/false/True/False`, `null/nil/None/nullptr`,
-  `and/or/not` obok `&&/||/!`, listy `[1, 2, 3]`, `a[0]`,
-  `len(x)` / `x.len()` / `x.length` / `x.size()`, `xs.push(v)`
+  `and/or/not` obok `&&/||/!`, listy `[1, 2, 3]`, Go `[]int{1, 2}`,
+  Java `int[] t = {1, 2};`, PHP `$t = [1, 2];`, `a[0]`,
+  `len(x)` / `x.len()` / `x.length` / `x.size()` / PHP `count($t)`,
+  `xs.push(v)` / Go `xs = append(xs, v)` / PHP `$xs[] = v;`
 - interpolacja: `f"...{x}"`, `"...${x}"`, `"...#{x}"`, kotlin
-  `"$x"`, `println!("... {}", x)`, printf `%d/%s/%lld`, konkatenacja
-  `+` i `<<`
+  `"$x"`, PHP `"{$x}"`, `println!("... {}", x)`, printf
+  `%d/%s/%lld`, Go `fmt.Sprintf`, Java `String.format`, konkatenacja
+  `+`, `<<` i PHP kropką `.`
 - `input()` / `read_line()` czyta linię ze stdin
   (`echo dane | cx80 run program.cx80`)
 
@@ -191,6 +212,13 @@ i odmawia rozpakowania podmienionej paczki.
   print i `== null` działają, prawdziwość w if nie.
 - Dzielenie `/` jak w Rust/C (całkowite dla liczb całkowitych);
   `print!`/`System.out.print` kończą linię jak pozostałe print.
+- Go/Java/PHP tylko w CX80 i tylko podzbiór IR: goroutines/
+  channels/interfaces/structs Go, klasy/generyki/wątki Java (poza
+  otoczką `public class Main` z emitu), klasy/namespace/composer
+  PHP = jasny błąd z linią. Emit go/java/php jest składniowo
+  kompletny, ale typy parametrów/zwracane wnioskuje IR (głównie
+  int64/long), więc program mieszający typy może wymagać ręcznej
+  poprawki w wyemitowanym kodzie.
 - Emit do C/C++/node itd. idzie przez Translations; konstrukcje
   spoza ich podzbioru (np. jawne `str(liczba)` do C) kończą się
   jasnym błędem emit, nie cichą podmianą.

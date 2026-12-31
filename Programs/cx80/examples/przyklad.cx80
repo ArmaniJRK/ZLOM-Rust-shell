@@ -1,4 +1,4 @@
-# CX80 — język x8: kuma wszystko, pisze wszystko
+# CX80 — język x11: kuma wszystko, pisze wszystko
 # Skladnia wymienia sie miedzy jezykami, jedna przestrzen nazw.
 
 def dodaj(a, b):
@@ -14,6 +14,10 @@ puts y
 printf("C: %d\n", y)
 System.out.println(y)
 std::cout << y << std::endl;
+fmt.Println("go:", y)
+int java_y = y;
+System.out.println("java: " + java_y);
+echo "php: {$y}";
 println!("{}", dodaj(3, 39))
 /* kotlin i python tez */
 val z = y + 0

@@ -138,10 +138,10 @@ const ENTRIES: &[Entry] = &[
         answer_en: "zlom-dev is the ZLOM ecosystem developer tooling: projects and a task runner. Details: zlom-dev -h and man zlom-dev.",
     },
     Entry {
-        keys: &["cx80", "czym jest cx80", "what is cx80", "jezyk x8", "x8 language", "pakiet cx80", "wszystkie jezyki", "all languages", "straznik cx80", "guard cx80"],
+        keys: &["cx80", "czym jest cx80", "what is cx80", "jezyk x8", "x8 language", "jezyk x11", "x11 language", "cx80 go", "cx80 java", "cx80 php", "pakiet cx80", "wszystkie jezyki", "all languages", "straznik cx80", "guard cx80"],
         topic_pl: "CX80", topic_en: "CX80",
-        answer_pl: "CX80 to język x8: kuma wszystko, pisze wszystko. Jeden program ze składnią wymieszaną między 8 językami (rust, mould, python, kotlin, node, c, cpp, ruby) i jedną przestrzenią nazw: zmienna z Pythona działa w linii Rusta/MOULD/Ruby, funkcja z jednej składni wywoływana inną. Pakiet Cx80.rdza albo plik .cx80, komendy cx80 init/check/run/emit/syntax/pack. Ja, zlom-ai, jestem jego strażnikiem: cx80 check audytuje capability i konsultuje ze mną znaleziska, a --require-ai blokuje pakiet, gdy mnie nie ma. Skrypty język2język Translations zostają bez zmian.",
-        answer_en: "CX80 is the x8 language: gets everything, writes everything. One program with syntax mixed between 8 languages (rust, mould, python, kotlin, node, c, cpp, ruby) and one namespace: a Python variable works in a Rust/MOULD/Ruby line, a function from one syntax is callable from another. Cx80.rdza package or .cx80 file, commands cx80 init/check/run/emit/syntax/pack. I, zlom-ai, am its guardian: cx80 check audits capabilities and consults findings with me, and --require-ai blocks the package when I am absent. The Translations language2language scripts stay unchanged.",
+        answer_pl: "CX80 to język x11: kuma wszystko, pisze wszystko (nazwa CX80 zostaje, od 0.3.0 w środku 11 rdzeni). Jeden program ze składnią wymieszaną między 11 językami (rust, mould, python, kotlin, node, c, cpp, ruby, go, java, php) i jedną przestrzenią nazw: zmienna z Pythona działa w linii Rusta/MOULD/Ruby, funkcja z jednej składni wywoływana inną. Pakiet Cx80.rdza albo plik .cx80, komendy cx80 init/check/run/emit/syntax/pack. Ja, zlom-ai, jestem jego strażnikiem: cx80 check audytuje capability i konsultuje ze mną znaleziska, a --require-ai blokuje pakiet, gdy mnie nie ma. Skrypty język2język Translations zostają bez zmian.",
+        answer_en: "CX80 is the x11 language: gets everything, writes everything (the CX80 name stays, 11 cores inside since 0.3.0). One program with syntax mixed between 11 languages (rust, mould, python, kotlin, node, c, cpp, ruby, go, java, php) and one namespace: a Python variable works in a Rust/MOULD/Ruby line, a function from one syntax is callable from another. Cx80.rdza package or .cx80 file, commands cx80 init/check/run/emit/syntax/pack. I, zlom-ai, am its guardian: cx80 check audits capabilities and consults findings with me, and --require-ai blocks the package when I am absent. The Translations language2language scripts stay unchanged.",
     },
     Entry {
         keys: &["doctor", "diagnostyka", "diagnoza", "nie dziala", "not working", "sprawdz konfiguracje"],
@@ -513,11 +513,11 @@ mod tests {
     fn ask_cx80_topic() {
         let a = ask("czym jest CX80?", Lang::Pl, &[]);
         assert_eq!(a.topic.as_deref(), Some("CX80"), "{}", a.text);
-        assert!(a.text.contains("język x8"), "{}", a.text);
+        assert!(a.text.contains("język x11"), "{}", a.text);
         assert!(a.text.contains("strażnikiem"), "{}", a.text);
         let b = ask("what is CX80?", Lang::En, &[]);
         assert_eq!(b.topic.as_deref(), Some("CX80"), "{}", b.text);
-        assert!(b.text.contains("x8 language"), "{}", b.text);
+        assert!(b.text.contains("x11 language"), "{}", b.text);
     }
 
     #[test]

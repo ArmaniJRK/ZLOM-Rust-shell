@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- CX80 0.3.0: trzy nowe rdzenie Go, Java i PHP tak samo jak
+  pozostałe (src/cores/{go,java,php}.rs: reguły, wykrywanie,
+  parse/emit/check, snippet 42) — razem 11 rdzeni, język x11,
+  nazwa CX80 zostaje (Forge 0.3.0 buduje 9 języków, CX80 0.3.0
+  miesza 11 w jednym programie). Mieszanie i sekcje @go/@java/@php,
+  emit kompletnych programów (package main / klasa Main / <?php)
+  własnymi generatorami, engine test 110 kierunków, strażnik
+  z wzorcami Go/Java/PHP, init z 11 modułami. Translations i 56
+  skryptów język2język bez zmian; wykonanie dalej przez Rust.
+
 - Mała paczka bezpieczeństwa/audytu: zlom-ai 0.2.1 jako
   aplikacja audytująca (audit all/security/modules, trend,
   historia, harmonogram okresowego testowania domyślnie

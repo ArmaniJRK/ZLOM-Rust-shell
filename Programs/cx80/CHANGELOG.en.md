@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.0
+
+- Three new cores: Go, Java and PHP, just like the rest
+  (src/cores/{go,java,php}.rs: syntax rules, detection scoring,
+  parsing into the shared AST/IR, emit, check, 42 proof snippet).
+  11 cores in total, the x11 language; the CX80 name stays (the
+  C+x8+0 brand) — Forge 0.3.0 builds 9 languages, CX80 0.3.0
+  mixes 11 in one program.
+- New-core syntax in the IR subset: Go fmt.Println/Printf/Sprintf,
+  x := 1, var x int, func f(a int) int, for i := 0;..., for cond,
+  []int{1, 2}, len, nil; Java System.out.println/printf,
+  int/String/boolean/var, public static methods and main,
+  int[] t = {1, 2}, t.length, String.format; PHP optional <?php,
+  echo, $x, function f($a), foreach, count($t), dot
+  concatenation, "$x" and "{$x}" interpolation. Mixing with the
+  rest and @go/@java/@php sections in one namespace; duplicate
+  function = BLOCK.
+- Go/Java/PHP emit via dedicated complete-program generators
+  (package main with imports, public class Main, a <?php file),
+  translate any->any through the IR, engine test: 11 cores and
+  110 core-to-core directions with reparse. The engine API now
+  uses CoreLanguage (11 languages) instead of
+  translations::Language.
+- Guardian: capability patterns for Go (os/exec, net/http,
+  os.Open/Create, syscall), Java (ProcessBuilder,
+  Runtime.getRuntime, java.net, Files.write) and PHP (shell_exec,
+  passthru, eval, remote file_get_contents/fopen/include). Init
+  creates 11 modules, przyklad.cx80 prints 42 in eleven syntaxes.
+- Limits: Go/Java/PHP only in CX80, Translations still 8
+  languages and 56 scripts unchanged; IR subset (goroutines/
+  channels, Java classes/generics/threads beyond the Main
+  wrapper, PHP classes/namespaces/composer = a clear error with a
+  line number); execution compiles to Rust, not native runtimes.
+
 ## 0.2.0
 
 - CX80 is an engine with 8 language cores: separate modules

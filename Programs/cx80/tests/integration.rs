@@ -65,7 +65,7 @@ fn run_env(dir: &Path, args: &[&str], env: &[(&str, &str)], stdin: Option<&str>)
 }
 
 #[test]
-fn init_8_modules_check_ok_and_run_42() {
+fn init_11_modules_check_ok_and_run_42() {
     let dir = tempdir("init");
     let out = run(&dir, &["init", "demo"]);
     assert_eq!(out.code, 0, "{}", out.stderr);
@@ -78,6 +78,9 @@ fn init_8_modules_check_ok_and_run_42() {
         "src/c.c",
         "src/cpp.cpp",
         "src/ruby.rb",
+        "src/go.go",
+        "src/java.java",
+        "src/php.php",
         "Cx80.rdza",
         "przyklad.cx80",
     ] {
@@ -90,7 +93,7 @@ fn init_8_modules_check_ok_and_run_42() {
     let run_out = run(&dir, &["run", "demo"]);
     assert_eq!(run_out.code, 0, "{}", run_out.stderr);
     for lang in [
-        "rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby",
+        "rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby", "go", "java", "php",
     ] {
         assert!(
             run_out.stdout.contains(&format!("{lang}: 42")),
@@ -116,11 +119,11 @@ fn przyklad_mixed_syntax_runs_and_syntax_map() {
             out.stdout
         );
     }
-    assert!(out.stdout.matches("42").count() >= 8, "{}", out.stdout);
+    assert!(out.stdout.matches("42").count() >= 11, "{}", out.stdout);
     let syntax = run(&dir, &["syntax", "demo/przyklad.cx80"]);
     assert_eq!(syntax.code, 0, "{}", syntax.stderr);
     for origin in [
-        "mould", "node", "ruby", "c", "cpp", "rust", "kotlin", "python",
+        "mould", "node", "ruby", "c", "cpp", "rust", "kotlin", "python", "go", "java", "php",
     ] {
         assert!(
             syntax.stdout.contains(origin),
@@ -412,8 +415,8 @@ fn emit_rust_python_mould_reparse() {
                 .unwrap_or_else(|e| panic!("emit {lang} nie parsuje się przez Translations: {e}"));
         }
     }
-    // emit każdego z 8 języków działa
-    for lang in ["kotlin", "node", "c", "cpp", "ruby"] {
+    // emit każdego z pozostałych języków działa, w tym go/java/php
+    for lang in ["kotlin", "node", "c", "cpp", "ruby", "go", "java", "php"] {
         let out = run(&dir, &["emit", lang, "demo/przyklad.cx80"]);
         assert_eq!(out.code, 0, "emit {lang}: {}", out.stderr);
         assert!(!out.stdout.is_empty());
@@ -449,13 +452,13 @@ fn mould_core_and_languages_and_help() {
     let langs = run(&dir, &["languages"]);
     assert_eq!(langs.code, 0);
     for lang in [
-        "rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby",
+        "rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby", "go", "java", "php",
     ] {
         assert!(langs.stdout.contains(lang), "{}", langs.stdout);
     }
     assert!(langs.stdout.contains("język2język"), "{}", langs.stdout);
     let help = run(&dir, &["-h"]);
-    assert!(help.stdout.contains("język x8"), "{}", help.stdout);
+    assert!(help.stdout.contains("język x11"), "{}", help.stdout);
     assert!(help.stdout.contains("język2język"), "{}", help.stdout);
 }
 
@@ -481,9 +484,9 @@ fn engine_cores_cli_and_self_test() {
     let dir = tempdir("silnik");
     let cores = run(&dir, &["cores"]);
     assert_eq!(cores.code, 0, "{}", cores.stderr);
-    assert!(cores.stdout.contains("8 rdzeni"), "{}", cores.stdout);
+    assert!(cores.stdout.contains("11 rdzeni"), "{}", cores.stdout);
     for lang in [
-        "rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby",
+        "rust", "mould", "python", "kotlin", "node", "c", "cpp", "ruby", "go", "java", "php",
     ] {
         assert!(cores.stdout.contains(lang), "{}", cores.stdout);
     }
@@ -512,33 +515,78 @@ fn engine_cores_cli_and_self_test() {
 
     let engine = run(&dir, &["silnik"]);
     assert_eq!(engine.code, 0, "{}", engine.stderr);
-    assert!(engine.stdout.contains("8 rdzeni"), "{}", engine.stdout);
+    assert!(engine.stdout.contains("11 rdzeni"), "{}", engine.stdout);
     assert!(engine.stdout.contains("język2język"), "{}", engine.stdout);
 
     let test = run(&dir, &["engine", "test", "--json"]);
     assert_eq!(test.code, 0, "{}{}", test.stdout, test.stderr);
     assert!(test.stdout.contains("\"ok\": true"), "{}", test.stdout);
-    assert_eq!(test.stdout.matches("\"proof_ok\": true").count(), 8);
+    assert_eq!(test.stdout.matches("\"proof_ok\": true").count(), 11);
 }
 
 #[test]
 fn engine_library_embedding_api() {
     let engine = cx80::Engine::new();
-    assert_eq!(engine.cores().len(), 8);
+    assert_eq!(engine.cores().len(), 11);
     let program = engine
         .parse_mixed("x = 20\nlet y = x + 22;\nprint[y]\n", "mix.cx80")
         .unwrap();
-    let python = engine.emit(cx80::Language::Python, &program).unwrap();
+    let python = engine.emit(cx80::CoreLanguage::Python, &program).unwrap();
     assert!(python.contains("print(y)"), "{python}");
     let rust = engine
         .translate(
-            cx80::Language::Python,
-            cx80::Language::Rust,
+            cx80::CoreLanguage::Python,
+            cx80::CoreLanguage::Rust,
             "x = 20 + 22\nprint(x)\n",
         )
         .unwrap();
     assert!(rust.contains("println!"), "{rust}");
-    let report = engine.pipeline("x = 42\nputs x\n", Some(cx80::Language::Mould));
+    let report = engine.pipeline("x = 42\nputs x\n", Some(cx80::CoreLanguage::Mould));
     assert!(report.ok(), "{:?}", report.stages);
     assert!(report.output.unwrap().contains("print[x]"));
+}
+
+#[test]
+fn guard_blocks_go_java_php_danger_without_capability() {
+    let dir = tempdir("guard-nowe");
+    for (file, src) in [
+        ("groza-go.cx80", "import \"os/exec\"\nx := 1\nprint[x]\n"),
+        (
+            "groza-java.cx80",
+            "int x = 1;\nSystem.out.println(x);\nprint[\"ProcessBuilder\"]\n",
+        ),
+        ("groza-php.cx80", "$x = 1;\necho shell_exec(\"id\");\n"),
+    ] {
+        std::fs::write(dir.join(file), src).unwrap();
+        let check = run(&dir, &["check", file]);
+        assert_eq!(check.code, 2, "{file}: {}{}", check.stdout, check.stderr);
+        assert!(check.stdout.contains("BLOCK"), "{file}: {}", check.stdout);
+        assert!(check.stdout.contains("exec"), "{file}: {}", check.stdout);
+    }
+}
+
+#[test]
+fn core_go_java_php_cli_info_check_emit() {
+    let dir = tempdir("rdzenie-nowe");
+    for (lang, snippet) in [
+        ("go", "total := 20 + 22\nfmt.Println(total)\n"),
+        ("java", "int total = 20 + 22;\nSystem.out.println(total);\n"),
+        ("php", "$total = 20 + 22;\necho $total . \"\\n\";\n"),
+    ] {
+        let info = run(&dir, &["core", lang, "info"]);
+        assert_eq!(info.code, 0, "{lang}: {}", info.stderr);
+        assert!(info.stdout.contains("0.3.0"), "{lang}: {}", info.stdout);
+        let file = dir.join(format!("frag.{lang}"));
+        std::fs::write(&file, snippet).unwrap();
+        let check = run(&dir, &["core", lang, "check", file.to_str().unwrap()]);
+        assert_eq!(check.code, 0, "{lang}: {}{}", check.stdout, check.stderr);
+        assert!(check.stdout.contains("OK"), "{lang}: {}", check.stdout);
+    }
+    std::fs::write(dir.join("mix.cx80"), "x = 20\nprint[x + 22]\n").unwrap();
+    let go = run(&dir, &["emit", "go", "mix.cx80"]);
+    assert!(go.stdout.contains("package main"), "{}", go.stdout);
+    let java = run(&dir, &["emit", "java", "mix.cx80"]);
+    assert!(java.stdout.contains("public class Main"), "{}", java.stdout);
+    let php = run(&dir, &["emit", "php", "mix.cx80"]);
+    assert!(php.stdout.starts_with("<?php"), "{}", php.stdout);
 }

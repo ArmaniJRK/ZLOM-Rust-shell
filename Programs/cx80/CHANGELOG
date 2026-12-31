@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0
+
+- Trzy nowe rdzenie: Go, Java i PHP tak samo jak pozostałe
+  (src/cores/{go,java,php}.rs: reguły składni, wykrywanie
+  scoringiem, parse do wspólnego AST/IR, emit, check, snippet
+  dowodowy 42). Razem 11 rdzeni, język x11; nazwa CX80 zostaje
+  (marka C+x8+0) — Forge 0.3.0 buduje 9 języków, CX80 0.3.0
+  miesza 11 w jednym programie.
+- Składnia nowych rdzeni w podzbiorze IR: Go fmt.Println/Printf/
+  Sprintf, x := 1, var x int, func f(a int) int, for i := 0;...,
+  for warunek, []int{1, 2}, len, nil; Java System.out.println/
+  printf, int/String/boolean/var, public static metody i main,
+  int[] t = {1, 2}, t.length, String.format; PHP <?php opcjonalne,
+  echo, $x, function f($a), foreach, count($t), konkatenacja
+  kropką, interpolacja "$x" i "{$x}". Mieszanie z resztą i sekcje
+  @go/@java/@php w jednej przestrzeni nazw; duplikat funkcji BLOCK.
+- Emit go/java/php własnymi generatorami kompletnych programów
+  (package main z importami, public class Main, plik <?php),
+  translate dowolny->dowolny przez IR, engine test: 11 rdzeni
+  i 110 kierunków rdzeń->rdzeń z reparse. API silnika używa teraz
+  CoreLanguage (11 języków) zamiast translations::Language.
+- Strażnik: wzorce capability Go (os/exec, net/http, os.Open/
+  Create, syscall), Java (ProcessBuilder, Runtime.getRuntime,
+  java.net, Files.write) i PHP (shell_exec, passthru, eval,
+  file_get_contents/fopen/include zdalne). Init tworzy 11 modułów,
+  przyklad.cx80 wypisuje 42 jedenastoma składniami.
+- Limity: Go/Java/PHP tylko w CX80, Translations dalej 8 języków
+  i 56 skryptów bez zmian; podzbiór IR (goroutines/channels,
+  klasy/generyki/wątki Java poza otoczką Main, klasy/namespace/
+  composer PHP = jasny błąd z linią); wykonanie przez kompilację
+  do Rusta, nie natywne runtime'y.
+
 ## 0.2.0
 
 - CX80 jest silnikiem z 8 rdzeniami języków: osobne moduły

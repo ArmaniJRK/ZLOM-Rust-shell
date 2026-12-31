@@ -1,4 +1,4 @@
-//! cx80 — CX80, język x8: kuma wszystko, pisze wszystko.
+//! cx80 — CX80, język x11: kuma wszystko, pisze wszystko.
 //! Jeden program ze składnią wymieszaną między 8 językami ZLOM,
 //! pilnowany przez zlom-ai.
 
@@ -7,15 +7,15 @@ use std::process::ExitCode;
 
 use cx80::{
     guard_watch, init_project, lang_label, pack_package, report_json, report_text, syntax,
-    unpack_pack, verify_pack, Engine, Language, Verdict, TAGLINE, VERSION,
+    unpack_pack, verify_pack, CoreLanguage, Engine, Verdict, TAGLINE, VERSION,
 };
 
 const HELP: &str = "\
-cx80 — CX80, język x8: kuma wszystko, pisze wszystko
-Silnik z 8 rdzeniami języków (cx80 cores / cx80 engine).
+cx80 — CX80, język x11: kuma wszystko, pisze wszystko
+Silnik z 11 rdzeniami języków (cx80 cores / cx80 engine).
 
-Jeden program ze składnią wymieszaną między 8 językami ZLOM
-(rust, mould, python, kotlin, node, c, cpp, ruby), jedna przestrzeń
+Jeden program ze składnią wymieszaną między 11 językami
+(rust, mould, python, kotlin, node, c, cpp, ruby, go, java, php), jedna przestrzeń
 nazw: zmienna z Pythona widoczna w linii Rusta/MOULD/Ruby/Node,
 funkcja z jednej składni wywoływalna inną (def dodaj(a, b): potem
 dodaj[1, 2]). Nawiasy () i [] wymienne, bloki {} / wcięcia / end,
@@ -24,7 +24,7 @@ Skrypty język2język Translations (py2rust, rust2mould, ...) oraz
 translate zostają bez zmian — CX80 dokłada się obok nich.
 
 UŻYCIE:
-  cx80 init NAZWA [--force]        projekt: moduły 8 języków + przyklad.cx80
+  cx80 init NAZWA [--force]        projekt: moduły 11 języków + przyklad.cx80
   cx80 check [sciezka] [--json] [--require-ai]
                                    strażnik zlom-ai: audyt + mapa składni
                                    (alias: sprawdz, guard, pilnuj)
@@ -42,7 +42,7 @@ UŻYCIE:
                                    (alias: uruchom); stdin idzie do input()
   cx80 emit <jezyk> [sciezka]      cały program czystą składnią języka
                                    (rust, mould, python, kotlin, node, c,
-                                   cpp, ruby)
+                                   cpp, ruby, go, java, php)
   cx80 translate-all <jezyk> [sciezka] -o katalog
                                    emit do pliku <nazwa>.<ext> w katalogu
   cx80 pack [sciezka] -o plik.cx80.rdza
@@ -52,17 +52,17 @@ UŻYCIE:
                                    rozpakuj (alias: rozpakuj)
   cx80 verify plik.cx80.rdza       sumy SHA-256 i spójność (alias: zweryfikuj)
   cx80 list [sciezka]              moduły pakietu (alias: lista)
-  cx80 languages                   8 języków CX80 (alias: jezyki)
+  cx80 languages                   11 języków CX80 (alias: jezyki)
   cx80 index [--json]              index programów/modułów SWAPSRV
                                    (autostart serwera przy starcie;
                                    SWAPSRV_AUTOSTART=0 wyłącza)
-  cx80 cores [--json]              8 rdzeni silnika CX80 (alias: rdzenie)
+  cx80 cores [--json]              11 rdzeni silnika CX80 (alias: rdzenie)
   cx80 core <jezyk> info           reguły rdzenia języka
   cx80 core <jezyk> check <plik>   check fragmentu rdzeniem (bez wykonywania)
   cx80 core <jezyk> emit <plik>    plik pomieszany czystą składnią rdzenia
-  cx80 engine                      silnik CX80: architektura 8 rdzeni
+  cx80 engine                      silnik CX80: architektura 11 rdzeni
                                    (alias: silnik)
-  cx80 engine test [--json]        self-test rdzeni: parse, emit do 7
+  cx80 engine test [--json]        self-test rdzeni: parse, emit do 10
                                    pozostałych, reparse, dowód 42
   cx80 mould check|info|emit|run plik.mould
                                    rdzeń MOULD obok rdzenia Rust
@@ -175,7 +175,7 @@ fn main() -> ExitCode {
                 Ok(pkg_name) => {
                     println!("CX80: utworzono pakiet {pkg_name} w {name}/");
                     println!(
-                        "  moduły 8 języków: {name}/src/ (jeden program, jedna przestrzeń nazw)"
+                        "  moduły 11 języków: {name}/src/ (jeden program, jedna przestrzeń nazw)"
                     );
                     println!("  pomieszany przykład: {name}/przyklad.cx80");
                     println!("  dalej: cx80 check {name} && cx80 run {name}");
@@ -261,7 +261,7 @@ fn main() -> ExitCode {
                     .map(|b| (name, b))
             }) {
                 Ok((name, built)) => {
-                    println!("CX80 build: {name} (jeden program, składnia x8)");
+                    println!("CX80 build: {name} (jeden program, składnia x11)");
                     println!("  binarka: {}", built.binary.display());
                     println!("  rust: {}", built.rust_source.display());
                     println!("  deskryptor: {}", built.descriptor.display());
@@ -305,7 +305,7 @@ fn main() -> ExitCode {
             let Some(lang_word) = positional.first() else {
                 return usage_err("emit wymaga języka: cx80 emit rust|python|mould|... [sciezka]");
             };
-            let Some(target) = Language::from_name(lang_word) else {
+            let Some(target) = CoreLanguage::from_name(lang_word) else {
                 return usage_err(&format!(
                     "nieznany język '{lang_word}' (rust, mould, python, kotlin, node, c, cpp, ruby)"
                 ));
@@ -330,7 +330,7 @@ fn main() -> ExitCode {
             let Some(lang_word) = positional.first() else {
                 return usage_err("translate-all wymaga języka i -o katalog");
             };
-            let Some(target) = Language::from_name(lang_word) else {
+            let Some(target) = CoreLanguage::from_name(lang_word) else {
                 return usage_err(&format!("nieznany język '{lang_word}'"));
             };
             let Some(out_dir) = flag_value(&flags, "-o") else {
@@ -472,17 +472,20 @@ fn main() -> ExitCode {
             }
         }
         "languages" | "jezyki" => {
-            println!("CX80 miesza składnię 8 języków (jedna przestrzeń nazw):");
-            for lang in Language::all() {
+            println!("CX80 miesza składnię 11 języków (jedna przestrzeń nazw):");
+            for lang in CoreLanguage::all() {
                 let aliases = match lang {
-                    Language::JavaScript => "node, javascript, js",
-                    Language::Python => "python, py",
-                    Language::Rust => "rust, rs",
-                    Language::Kotlin => "kotlin, kt",
-                    Language::Ruby => "ruby, rb",
-                    Language::Cpp => "cpp, c++",
-                    Language::C => "c",
-                    Language::Mould => "mould",
+                    CoreLanguage::Node => "node, javascript, js",
+                    CoreLanguage::Python => "python, py",
+                    CoreLanguage::Rust => "rust, rs",
+                    CoreLanguage::Kotlin => "kotlin, kt",
+                    CoreLanguage::Ruby => "ruby, rb",
+                    CoreLanguage::Cpp => "cpp, c++",
+                    CoreLanguage::C => "c",
+                    CoreLanguage::Mould => "mould",
+                    CoreLanguage::Go => "go, golang",
+                    CoreLanguage::Java => "java",
+                    CoreLanguage::Php => "php",
                 };
                 println!(
                     "  {:8} .{:<6} ({})",
@@ -543,7 +546,7 @@ fn main() -> ExitCode {
             };
             let Some(core) = engine.core_named(lang_word) else {
                 return usage_err(&format!(
-                    "nieznany rdzeń '{lang_word}' (rust, mould, python, kotlin, node, c, cpp, ruby)"
+                    "nieznany rdzeń '{lang_word}' (rust, mould, python, kotlin, node, c, cpp, ruby, go, java, php)"
                 ));
             };
             let action = positional.get(1).map(|s| s.as_str()).unwrap_or("info");
@@ -641,7 +644,7 @@ fn main() -> ExitCode {
             match positional.first().map(|s| s.as_str()) {
                 None | Some("info") => {
                     println!("CX80 silnik {VERSION} — {TAGLINE}");
-                    println!("Architektura: 8 rdzeni języków -> wspólne AST/IR CX80 -> emit/build");
+                    println!("Architektura: 11 rdzeni języków -> wspólne AST/IR CX80 -> emit/build");
                     for core in engine.cores() {
                         let r = core.rules();
                         println!(

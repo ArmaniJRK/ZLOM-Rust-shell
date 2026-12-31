@@ -3,19 +3,17 @@
 //! traittem `LanguageCore` (frontend pomieszanej składni -> wspólne
 //! AST/IR CX80 -> Translations), ale reguły i scoring są tego rdzenia.
 
-use translations::Language;
+use super::{CoreLanguage, CoreRules, LanguageCore};
 
-use super::{CoreRules, LanguageCore};
-
-/// Rdzeń języka rust w silniku CX80 (jeden z 8).
+/// Rdzeń języka rust w silniku CX80 (jeden z 11).
 pub struct RustCore;
 
 pub const RULES: CoreRules = CoreRules {
-    language: Language::Rust,
+    language: CoreLanguage::Rust,
     label: "rust",
     aliases: &["rs"],
     extensions: &["rs"],
-    version: "0.2.0",
+    version: "0.3.0",
     print_forms: &["println!(\"...\", x)", "println!(x)", "print!(\"...\", x)"],
     assign_forms: &["let x = 1;", "let mut x: i64 = 1;"],
     function_forms: &["fn f(a) { }", "fn f(a) -> i64 { }"],

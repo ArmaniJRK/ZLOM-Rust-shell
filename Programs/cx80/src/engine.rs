@@ -1,7 +1,7 @@
-//! Silnik CX80: 8 rdzeni języków nad wspólnym AST/IR.
+//! Silnik CX80: 11 rdzeni języków nad wspólnym AST/IR.
 //!
 //! `Engine` jest punktem osadzania CX80 w innych programach: trzyma
-//! rejestr 8 rdzeni (`cores`), parsuje składnię pomieszaną i składnię
+//! rejestr 11 rdzeni (`cores`: 8 z Translations plus go/java/php), parsuje składnię pomieszaną i składnię
 //! pojedynczego rdzenia, emituje/tłumaczy rdzeń -> IR -> rdzeń,
 //! prowadzi pipeline etapów (parse -> check -> emit/build) z raportem
 //! i hookami zdarzeń, a check pakietu idzie przez strażnika zlom-ai
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use translations::Language;
 
-use crate::cores::{self, CoreCheck, LanguageCore};
+use crate::cores::{self, CoreCheck, CoreLanguage, LanguageCore};
 use crate::syntax::{self, Program};
 use crate::{BuildOutput, Package, Report, Verdict};
 
@@ -77,9 +77,9 @@ impl PipelineReport {
 #[derive(Debug, Clone)]
 pub struct CoreTestResult {
     pub label: &'static str,
-    pub language: Language,
+    pub language: CoreLanguage,
     pub parse_ok: bool,
-    /// Emit do pozostałych 7 rdzeni + reparse: ile przeszło.
+    /// Emit do pozostałych 10 rdzeni + reparse: ile przeszło.
     pub emit_reparse_ok: usize,
     pub emit_reparse_total: usize,
     pub failures: Vec<String>,
@@ -105,7 +105,7 @@ pub struct EngineTestReport {
 
 impl EngineTestReport {
     pub fn ok(&self) -> bool {
-        self.cores.len() == 8 && self.cores.iter().all(|c| c.ok())
+        self.cores.len() == 11 && self.cores.iter().all(|c| c.ok())
     }
 
     pub fn to_text(&self) -> String {
@@ -158,7 +158,7 @@ impl EngineTestReport {
 
 type Hook = Box<dyn Fn(&EngineEvent) + Send + Sync>;
 
-/// Silnik CX80 z rejestrem 8 rdzeni języków.
+/// Silnik CX80 z rejestrem 11 rdzeni języków.
 pub struct Engine {
     cores: Vec<&'static dyn LanguageCore>,
     hooks: Vec<Hook>,
@@ -197,12 +197,12 @@ impl Engine {
         }
     }
 
-    /// Rejestr silnika: 8 rdzeni.
+    /// Rejestr silnika: 11 rdzeni.
     pub fn cores(&self) -> &[&'static dyn LanguageCore] {
         &self.cores
     }
 
-    pub fn core(&self, language: Language) -> &'static dyn LanguageCore {
+    pub fn core(&self, language: CoreLanguage) -> &'static dyn LanguageCore {
         cores::core_for_language(language)
     }
 
@@ -240,7 +240,7 @@ impl Engine {
     /// Parsuje fragment składni jednego rdzenia do wspólnego AST/IR.
     pub fn parse_as(
         &self,
-        language: Language,
+        language: CoreLanguage,
         source: &str,
         src_name: &str,
     ) -> Result<Program, String> {
@@ -255,7 +255,7 @@ impl Engine {
     }
 
     /// Check fragmentu jednym rdzeniem (bez wykonywania kodu).
-    pub fn check_as(&self, language: Language, source: &str, src_name: &str) -> CoreCheck {
+    pub fn check_as(&self, language: CoreLanguage, source: &str, src_name: &str) -> CoreCheck {
         let check = self.core(language).check(source, src_name);
         self.emit_event(
             Stage::Check,
@@ -270,7 +270,7 @@ impl Engine {
     }
 
     /// Emituje wspólne AST czystą składnią rdzenia docelowego.
-    pub fn emit(&self, language: Language, program: &Program) -> Result<String, String> {
+    pub fn emit(&self, language: CoreLanguage, program: &Program) -> Result<String, String> {
         let core = self.core(language);
         let result = core.emit(program);
         self.emit_event(
@@ -282,7 +282,12 @@ impl Engine {
     }
 
     /// Tłumaczenie rdzeń -> wspólne IR -> rdzeń.
-    pub fn translate(&self, from: Language, to: Language, source: &str) -> Result<String, String> {
+    pub fn translate(
+        &self,
+        from: CoreLanguage,
+        to: CoreLanguage,
+        source: &str,
+    ) -> Result<String, String> {
         let program = self.parse_as(from, source, "translate")?;
         self.emit(to, &program)
     }
@@ -290,7 +295,7 @@ impl Engine {
     /// Pipeline źródła: parse (pomieszany) -> check (kontrolne
     /// tłumaczenie na Rust) -> emit do języka docelowego, z raportem
     /// etapów i hookami. Bez celu emit jest pomijany.
-    pub fn pipeline(&self, source: &str, target: Option<Language>) -> PipelineReport {
+    pub fn pipeline(&self, source: &str, target: Option<CoreLanguage>) -> PipelineReport {
         let mut stages: Vec<StageReport> = Vec::new();
         let program = match self.parse_mixed(source, "pipeline.cx80") {
             Ok(program) => {
@@ -406,17 +411,27 @@ impl Engine {
     }
 
     /// Emit całego pakietu składnią rdzenia docelowego.
-    pub fn emit_package(&self, pkg: &Package, target: Language) -> Result<String, String> {
+    pub fn emit_package(&self, pkg: &Package, target: CoreLanguage) -> Result<String, String> {
         let program = pkg.program()?;
         let body = self.emit(target, program)?;
         // nagłówek pakietu zamiast generycznego nagłówka rdzenia
         let comment = match target {
-            Language::Python | Language::Ruby | Language::Mould => "#",
+            CoreLanguage::Python | CoreLanguage::Ruby | CoreLanguage::Mould => "#",
             _ => "//",
         };
+        if target == CoreLanguage::Php {
+            // <?php musi zostać pierwszą linią pliku
+            let mut lines = body.lines();
+            let first = lines.next().unwrap_or("<?php");
+            let rest = lines.skip(1).collect::<Vec<_>>().join("\n");
+            return Ok(format!(
+                "{first}\n// CX80 emit: program '{}' przetłumaczony z pomieszanej składni x11 na php (silnik, rdzeń php)\n{rest}\n",
+                pkg.name
+            ));
+        }
         let stripped = body.lines().skip(1).collect::<Vec<_>>().join("\n");
         Ok(format!(
-            "{comment} CX80 emit: program '{}' przetłumaczony z pomieszanej składni x8 na {} (silnik, rdzeń {})\n{stripped}\n",
+            "{comment} CX80 emit: program '{}' przetłumaczony z pomieszanej składni x11 na {} (silnik, rdzeń {})\n{stripped}\n",
             pkg.name,
             crate::lang_label(target),
             self.core(target).label()
@@ -449,7 +464,8 @@ impl Engine {
     }
 
     /// Self-test silnika: każdy rdzeń parsuje swój snippet, emituje
-    /// do pozostałych 7 rdzeni i reparse'uje emit, a program
+    /// do pozostałych 10 rdzeni i reparse'uje emit (110 kierunków),
+    /// a program
     /// dowodowy każdego rdzenia po zbudowaniu wypisuje 42.
     pub fn self_test(&self) -> EngineTestReport {
         let mut results: Vec<CoreTestResult> = Vec::new();
@@ -531,7 +547,7 @@ impl Engine {
         &self,
         name: &str,
         source: &str,
-        language: Option<Language>,
+        language: Option<CoreLanguage>,
     ) -> Result<String, String> {
         let program = match language {
             Some(lang) => self.parse_as(lang, source, "dowod")?,
@@ -598,7 +614,7 @@ mod tests {
     #[test]
     fn engine_registry_and_translate_all_directions() {
         let engine = Engine::new();
-        assert_eq!(engine.cores().len(), 8);
+        assert_eq!(engine.cores().len(), 11);
         let mut ok = 0;
         for from in engine.cores() {
             for to in engine.cores() {
@@ -618,7 +634,7 @@ mod tests {
                 ok += 1;
             }
         }
-        assert_eq!(ok, 56);
+        assert_eq!(ok, 110);
     }
 
     #[test]
@@ -631,7 +647,7 @@ mod tests {
                 .unwrap()
                 .push(format!("{}:{}", event.stage.label(), event.ok));
         });
-        let report = engine.pipeline(crate::PRZYKLAD_CX80, Some(Language::Python));
+        let report = engine.pipeline(crate::PRZYKLAD_CX80, Some(CoreLanguage::Python));
         assert!(report.ok(), "{:?}", report.stages);
         assert!(report.output.unwrap().contains("dodaj"));
         let seen = events.lock().unwrap().clone();

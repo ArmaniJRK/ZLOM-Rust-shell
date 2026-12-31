@@ -3,19 +3,17 @@
 //! traittem `LanguageCore` (frontend pomieszanej składni -> wspólne
 //! AST/IR CX80 -> Translations), ale reguły i scoring są tego rdzenia.
 
-use translations::Language;
+use super::{CoreLanguage, CoreRules, LanguageCore};
 
-use super::{CoreRules, LanguageCore};
-
-/// Rdzeń języka node w silniku CX80 (jeden z 8).
+/// Rdzeń języka node w silniku CX80 (jeden z 11).
 pub struct NodeCore;
 
 pub const RULES: CoreRules = CoreRules {
-    language: Language::JavaScript,
+    language: CoreLanguage::Node,
     label: "node",
     aliases: &["javascript", "js", "nodejs", "node.js"],
     extensions: &["js", "mjs"],
-    version: "0.2.0",
+    version: "0.3.0",
     print_forms: &["console.log(x)", "console.log(`... ${x}`)"],
     assign_forms: &["let x = 1;", "const x = 1;", "var x = 1;"],
     function_forms: &["function f(a) { }"],
