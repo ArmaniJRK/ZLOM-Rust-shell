@@ -14,6 +14,22 @@ zlom \- powłoka w stylu bash/sh, w całości w Rust
 .br
 .B zlom watch|session|sysmon
 .br
+.B zlom cron add --every \fIczas\fR|--schedule \fIharmonogram\fR [--script \fIplik\fR] -- \fIkomenda\fR
+.br
+.B zlom cron list|run|run-due|daemon [--detach|--stop]
+.br
+.B zlom queue add [--priority \fIN\fR] [--retries \fIN\fR] -- \fIkomenda\fR
+.br
+.B zlom queue list|run|worker [--detach|--stop]
+.br
+.B zlom notify on|off|status|send|test|log
+.br
+.B zlom notify run -- \fIkomenda\fR
+.br
+.B zlom wrapper list|run|status|stop \fImodul\fR
+.br
+.B zlom wrapper discover|publish|subscribe
+.br
 .B android tools|devices|install|shell|logcat
 .br
 .B flash PARTYCJA OBRAZ [--confirm SERIAL] [--dry-run]
@@ -21,7 +37,7 @@ zlom \- powłoka w stylu bash/sh, w całości w Rust
 .B serial list|open [PORT] [BAUD]|plink HOST
 .br
 .SH OPIS
-ZLOM to powłoka z inteligentnymi podpowiedziami, multiplekserem sesji i paneli, Plugin API 2.0, sandboxem full|limits|off, narzędziami doctor/android/flash/serial (adb/fastboot/heimdall/usb_modeswitch/plink, flash własnego urządzenia z potwierdzeniem serialem, allowlista partycji, bez unlock/FRP), doctor (\-\-fix tworzy brakujące configi/katalogi 0600/0700, naprawia uprawnienia i usuwa martwe sockety mux, bez nadpisywania)/watch/session/sysmon/backup oraz auto\-tłumaczeniem skryptów obcych języków na Rust. Mysz i dotyk SGR 1006: edytor klik kursor/zaznaczanie OSC 52/kółko historia, TUI klikalne zakładki, mux przeciąganie granicy panelu i klik okna; ZLOM_MOUSE=0 wyłącza. Konfiguracja: ~/.zlom/config.rdza. W powłoce: help, man <program>.
+ZLOM to powłoka z inteligentnymi podpowiedziami, multiplekserem sesji i paneli, Plugin API 2.0, sandboxem full|limits|off, narzędziami doctor/android/flash/serial (adb/fastboot/heimdall/usb_modeswitch/plink, flash własnego urządzenia z potwierdzeniem serialem, allowlista partycji, bez unlock/FRP), doctor (\-\-fix tworzy brakujące configi/katalogi 0600/0700, naprawia uprawnienia i usuwa martwe sockety mux, bez nadpisywania)/watch/session/sysmon/backup, automatyzacją cron (zadania cykliczne \-\-every i harmonogram 5\-polowy, daemon/run\-due, ~/.zlom/cron.rdza 0600)/queue (kolejka sekwencyjna z priorytetami i ponowieniami, worker, ~/.zlom/queue.rdza)/notify (powiadomienia o błędach opt\-in: log ~/.zlom/notifications.log, dzwonek, notify\-send; watch \-\-notify\-on\-error) oraz auto\-tłumaczeniem skryptów obcych języków na Rust. Mysz i dotyk SGR 1006: edytor klik kursor/zaznaczanie OSC 52/kółko historia, TUI klikalne zakładki, mux przeciąganie granicy panelu i klik okna; ZLOM_MOUSE=0 wyłącza. Konfiguracja: ~/.zlom/config.rdza. W powłoce: help, man <program>.
 .SH OPCJE
 .TP
 .B \-h, \-\-help
@@ -39,8 +55,8 @@ piaskownica skryptu
 .B \-\-unsafe
 wyłącz strażnika destrukcyjnych komend
 .SH ŚRODOWISKO
-ZLOM_THEME, ZLOM_NO_SUGGEST, ZLOM_NO_AUTOTRANSLATE, ZLOM_SANDBOX_MODE, ZLOM_MOUSE, NO_COLOR
+ZLOM_THEME, ZLOM_NO_SUGGEST, ZLOM_NO_AUTOTRANSLATE, ZLOM_SANDBOX_MODE, ZLOM_MOUSE, ZLOM_NOTIFY, ZLOM_AUTOMATION_DIR, NO_COLOR
 .SH KODY WYJŚCIA
 0 sukces, 1 błąd, 2 błąd użycia.
 .SH ZOBACZ TAKŻE
-rdza(1), cola(1), swapsrv(1), translate(1), mouldc(1)
+rdza(1), cola(1), swapsrv(1), translate(1), mouldc(1), zlom\-edit(1), zlom\-proc(1), zlom\-db(1), zlom\-dev(1), zlom\-ai(1), zlom\-usb(1)

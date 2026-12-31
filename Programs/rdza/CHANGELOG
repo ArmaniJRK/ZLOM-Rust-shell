@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Obrazy dyskowe: `cola img build|verify|info` (FAT16/FAT32
+  natywnie w Rust, ext4 przez mke2fs, MBR, bootable/bootloader),
+  `cola iso build|verify|info` (ISO9660+Joliet, El Torito
+  BIOS/UEFI, autodetekcja isolinux/EFI), sumy .sha256,
+  `rdza install ./plik.img|./plik.iso` (FAT/ISO natywnie,
+  ext4 przez debugfs). Docs: docs/cola-images.md (+EN).
+
 - COLA android-tools: `cola apk install|run` przez adb
   (cargo-apk build + adb install -r + am start, --activity,
   -s/--dry-run, gotowy .apk bez builda), `cola android`,

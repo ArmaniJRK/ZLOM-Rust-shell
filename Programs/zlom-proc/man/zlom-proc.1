@@ -1,0 +1,84 @@
+.TH ZLOM-PROC 1 "2026-12-31" "zlom-proc 0.1.0" "ZLOM"
+.SH NAZWA
+zlom-proc \- menedżer procesów: lista, drzewo, top, start/stop/kill, priorytety, usługi użytkownika
+.SH SKŁADNIA
+.B zlom-proc [list] [--user] [--sort pid|cpu|mem|name] [--limit N] [--json]
+.br
+.B zlom-proc tree [--pid PID] [--user] [--json]
+.br
+.B zlom-proc top [--sort cpu|mem|pid|name] [--limit N] [--json]
+.br
+.B zlom-proc show <pid> [--json]
+.br
+.B zlom-proc start [--nice N] [--wait] [--log PLIK] [--dry-run] -- <polecenie> [args...]
+.br
+.B zlom-proc nice <N> [--wait] [--log PLIK] -- <polecenie> [args...]
+.br
+.B zlom-proc stop [--timeout SEK] [--force] [--yes] [--dry-run] <pid>...
+.br
+.B zlom-proc kill [-s SYGNAŁ|-SYGNAŁ] [--yes] [--dry-run] <pid>...
+.br
+.B zlom-proc renice <pid> <nice> [--dry-run]
+.br
+.B zlom-proc service list|status|start|stop|restart|enable|disable|is-active [nazwa] [--user|--system] [--yes] [--dry-run]
+.br
+.B zlom-proc service detect
+.br
+.B zlom-proc mould check|info|emit|run <plik.mould>
+.SH OPIS
+zlom-proc czyta procesy z /proc (stat, status, cmdline), pokazuje listę, drzewo rodzic\-dziecko i jednorazowy snapshot w stylu top (też JSON). Uruchamia procesy w tle w nowej sesji albo z oczekiwaniem, zatrzymuje je SIGTERM z opcjonalnym dobiciem SIGKILL, wysyła wybrane sygnały i zmienia priorytety nice własnych procesów. Usługi obsługuje domyślnie w zakresie użytkownika przez systemctl \-\-user, wykrywając działające systemd albo SysV (service); bez menedżera usług mówi to wprost. Obok rdzenia Rust działa rdzeń MOULD z kształtami Proces/Usluga i komendą mould check|info|emit|run.
+.PP
+Zasady bezpieczeństwa: nigdy pid 1 ani własny proces zlom-proc; cudzy proces tylko po potwierdzeniu interaktywnym albo z \-\-yes; renice tylko własnych procesów; akcje zmieniające usługę systemową wymagają potwierdzenia. \-\-dry-run pokazuje zamierzone działanie i nic nie wykonuje.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-V, \-\-version
+wersja
+.TP
+.B \-\-json
+wynik JSON (list, tree, top, show)
+.TP
+.B \-\-user
+tylko własne procesy; dla service zakres użytkownika (domyślny)
+.TP
+.B \-\-system
+zakres usług systemowych (service)
+.TP
+.B \-\-sort KLUCZ
+pid|cpu|mem|name
+.TP
+.B \-\-limit N
+maksymalnie N procesów; 0 bez limitu
+.TP
+.B \-\-proc KATALOG
+czytaj procfs z KATALOGU zamiast /proc
+.TP
+.B \-\-nice N
+priorytet startowanego procesu, \-20..19
+.TP
+.B \-\-wait
+start czeka na koniec dziecka i zwraca jego kod wyjścia
+.TP
+.B \-\-log PLIK
+wyjście procesu w tle dopisywane do PLIKU
+.TP
+.B \-s SYGNAŁ, \-\-signal SYGNAŁ
+sygnał dla kill: nazwa (TERM, SIGKILL, usr1) albo numer; skrót \-9, \-TERM
+.TP
+.B \-\-timeout SEK
+czas oczekiwania stop na SIGTERM (domyślnie 5)
+.TP
+.B \-\-force
+stop po timeoutcie dobija SIGKILL
+.TP
+.B \-\-yes, \-y
+potwierdzenie z góry (cudze procesy, usługi systemowe)
+.TP
+.B \-\-dry-run, \-n
+tylko pokaż zamierzone działanie
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia. Dla service przekazywany jest kod wyjścia systemctl/service; dla start \-\-wait kod wyjścia dziecka (128+sygnał).
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), translate(1), mouldc(1), swapsrv(1)

@@ -1,0 +1,11 @@
+manifest {
+    name = "zlom-ai-przyklad"
+}
+mould Pytanie {
+    temat: int;
+    pewnosc: int;
+}
+fn main[] {
+    let p = Pytanie[1, 42];
+    print[p.temat + p.pewnosc];
+}

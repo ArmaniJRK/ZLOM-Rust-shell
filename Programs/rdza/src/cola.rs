@@ -144,6 +144,7 @@ pub enum Route {
     Serial(Vec<String>),
     Usb(Vec<String>),
     Watch(Vec<String>),
+    Image(String, Vec<String>),
     Help(Option<String>),
     InstallAlias,
     Error(String),
@@ -233,6 +234,7 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
         "serial" => return Route::Serial(rest.to_vec()),
         "usb" => return Route::Usb(rest.to_vec()),
         "watch" => return Route::Watch(rest.to_vec()),
+        "img" | "iso" => return Route::Image(cmd.to_string(), rest.to_vec()),
         "chimera" => return Route::Chimera(rest.to_vec()),
         "maltego" => return Route::Maltego(rest.to_vec()),
         "apk" => {
@@ -493,6 +495,14 @@ MODUŁY:
                            obserwuje pliki projektu i ponawia komendę
                            po zmianie (cola watch --help)
   cola maltego export      encje i transformy Maltego
+  cola img build KATALOG -o PLIK.img [--fs fat16|fat32|ext4]
+                 [--size 64M] [--label NAZWA] [--partitioned]
+                 [--bootable] [--bootloader PLIK]
+  cola iso build KATALOG -o PLIK.iso [--label NAZWA] [--bootable]
+                 [--boot-image PLIK] [--efi-image PLIK]
+  cola img|iso verify|info PLIK [--sha256 SUMA]
+                 obrazy FAT/ext4/ISO9660, El Torito, suma .sha256;
+                 instalacja zawartości: rdza install ./PLIK.img
   cola --install-alias     jak postawić cola w miejscu cargo
   cola --sandbox=full|limits|off <KOMENDA>
                            sandbox builda (domyślnie limits; full =
@@ -553,6 +563,14 @@ MODULES:
                            watch project files, re-run command on
                            change (cola watch --help)
   cola maltego export      Maltego entities and transforms
+  cola img build DIR -o FILE.img [--fs fat16|fat32|ext4]
+                 [--size 64M] [--label NAME] [--partitioned]
+                 [--bootable] [--bootloader FILE]
+  cola iso build DIR -o FILE.iso [--label NAME] [--bootable]
+                 [--boot-image FILE] [--efi-image FILE]
+  cola img|iso verify|info FILE [--sha256 SUM]
+                 FAT/ext4/ISO9660 images, El Torito, .sha256 sum;
+                 install contents: rdza install ./FILE.img
   cola --install-alias     put cola in place of cargo
   cola --sandbox=full|limits|off <COMMAND>
                            build sandbox (default limits; full =
@@ -755,6 +773,7 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
         Route::Serial(extra) => crate::android_tools::serial_command(&root, &extra),
         Route::Usb(extra) => crate::android_tools::usb_command(&root, &extra),
         Route::Watch(extra) => watch_command(&root, &extra),
+        Route::Image(kind, extra) => crate::image::image_command(&kind, &extra, &root),
         Route::Chimera(extra) => {
             let mut a = extra;
             a.push("--dir".into());
@@ -767,7 +786,13 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
                 || std::env::var("LANG")
                     .map(|l| l.starts_with("en"))
                     .unwrap_or(false);
-            if matches!(
+            if matches!(topic.as_deref(), Some("img" | "iso")) {
+                if english {
+                    println!("{}", crate::image::IMAGE_HELP_EN);
+                } else {
+                    println!("{}", crate::image::IMAGE_HELP_PL);
+                }
+            } else if matches!(
                 topic.as_deref(),
                 Some("android" | "flash" | "serial" | "usb" | "apk")
             ) {

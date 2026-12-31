@@ -1,0 +1,19 @@
+[package]
+name = "zlom-edit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "ZLOM-EDIT text/code editor, Rust core + MOULD core, zero dependencies"
+license = "MIT"
+
+[lib]
+name = "zlom_edit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zlom-edit"
+path = "src/main.rs"
+
+[dependencies]
+translations = { path = "../../Translations" }
+mould = { path = "../mould" }

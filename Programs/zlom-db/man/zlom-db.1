@@ -1,0 +1,78 @@
+.TH ZLOM-DB 1 "2026" "zlom-db 0.1.0" "ZLOM"
+.SH NAZWA
+zlom-db \- lokalna baza danych środowiska ZLOM (rdzeń Rust + rdzeń MOULD)
+.SH SKŁADNIA
+.B zlom-db
+[\fB\-\-db\fR \fIPLIK\fR] [\fB\-\-ns\fR \fIPRZESTRZEŃ\fR] [\fB\-\-json\fR]
+\fIKOMENDA\fR [\fIargumenty\fR]
+.SH OPIS
+Key-value i tabele/kolekcje w przestrzeniach nazw aplikacji, config
+globalny i przestrzeni, rejestr usług, historia operacji. Baza to jeden
+plik \fB~/.zlom-db/db.rdza\fR (format własny: koperta JSON), prawa 0600,
+katalog 0700. Ścieżkę zmienia \fB\-\-db\fR albo zmienna
+\fBZLOM_DB_PATH\fR, przestrzeń \fB\-\-ns\fR albo \fBZLOM_DB_NS\fR
+(domyślnie \fBdefault\fR). \fB\-\-json\fR daje wyjście
+\fB{"ok":true,"result":...}\fR.
+.SH KOMENDY
+.TP
+.B set \fIklucz wartość...\fR | get \fIklucz\fR | delete \fIklucz\fR
+Operacje key-value w bieżącej przestrzeni.
+.TP
+.B list [\fIprefiks\fR] | search \fIwzorzec\fR
+Lista kluczy; szukanie podnapisu (bez wielkości liter) w kluczach,
+wartościach i polach rekordów.
+.TP
+.B table insert \fItabela id\fR [\fIpole=wartość\fR ...]
+Dodaje albo aktualizuje rekord kolekcji.
+.TP
+.B table get|delete \fItabela id\fR
+.TP
+.B table list [\fItabela\fR] | table search \fItabela wzorzec\fR
+.TP
+.B config set \fIklucz wartość...\fR | config get|delete \fIklucz\fR | config list
+Config globalny; z \fB\-\-ns\fR config tej przestrzeni.
+.TP
+.B service register \fInazwa adres\fR [\fIopis...\fR]
+Rejestr usług.
+.TP
+.B service list | service get \fInazwa\fR | service remove \fInazwa\fR
+.TP
+.B ns list | ns create \fInazwa\fR | ns delete \fInazwa\fR
+Przestrzenie nazw aplikacji (default nieusuwalna).
+.TP
+.B history [\fIile\fR] | stats | init
+Dziennik operacji (ostatnie 1000), statystyki, utworzenie bazy.
+.TP
+.B tx \fIplik\fR|\fB\-\fR
+Transakcja z linii tekstu (set/delete/config set/table insert/
+service register...): całość albo nic (rollback przy błędzie).
+.TP
+.B export [\fIplik\fR] | import \fIplik\fR [\fB\-\-merge\fR]
+Eksport/import JSON; import domyślnie podmienia całość,
+\fB\-\-merge\fR scala (import wygrywa przy konflikcie).
+.TP
+.B backup [\fIplik\fR] | restore \fIplik\fR
+Kopia zapasowa (domyślnie backup-<unix>.json obok bazy); restore
+to import z podmianą.
+.TP
+.B mould check|info|emit|run \fIplik.mould\fR
+Rdzeń MOULD: walidacja, informacje, emisja Rusta, uruchomienie.
+.TP
+.B \-h, \-\-help | \-\-version
+.SH ZAPISY I TRANSAKCJE
+Każda mutacja: blokada pliku (db.rdza.lock, przeterminowana po 30 s
+przejmowana), wczytanie, zmiana, zapis atomowy (plik tymczasowy 0600,
+fsync, rename). Błąd oznacza rollback \- plik nietknięty.
+.SH LIMITY
+Nazwy przestrzeni/tabel/usług: litery, cyfry, _, \-, . Klucz do 512
+bajtów, wartość do 1 MiB, plik bazy/importu do 64 MiB. Cała baza
+wczytuje się do pamięci; brak szyfrowania (chronią prawa 0600/0700).
+.SH PLIKI
+.TP
+.B ~/.zlom-db/db.rdza
+Plik bazy. Obok: db.rdza.lock (blokada), backup-*.json (kopie).
+.SH ZOBACZ TEŻ
+.BR mouldc (1),
+.BR swapsrv (1),
+.BR rdza (1),
+.BR cola (1)

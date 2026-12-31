@@ -1,5 +1,3 @@
-[Polish](https://gitlab.com/c4hwdp-group/ZLOM-Rust-shell/-/blob/main/README.md)
-
 # ZLOM — a shell in Rust
 
 ZLOM is a bash/sh-like shell written entirely in Rust.
@@ -29,6 +27,19 @@ offline anywhere cargo runs (Linux, Termux).
   from a stdin pipe (`echo code | py2rust --run`, `-o -` to
   stdout).
 
+- `Programs/zlom-edit` — ZLOM-EDIT text/code editor, syntax
+  highlighting, MOULD and Rust integration.
+- `Programs/zlom-proc` — ZLOM-PROC process manager: tree,
+  priorities, service control.
+- `Programs/zlom-db` — ZLOM-DB local database: config, history,
+  service registry, app data.
+- `Programs/zlom-dev` — ZLOM-DEV dev center: git, Rust build/tests,
+  diagnostics, RDZA/COLA integration.
+- `Programs/zlom-ai` — ZLOM-AI offline local assistant.
+- `Programs/zlom-usb` — ZLOM-USB USB device management.
+- ZLOM automation: `cron`, `queue`, `notify` error notifications.
+- Wrapper modules via SWAPSRV: `zlom wrapper run <module>`,
+  registration/heartbeat/IPC, local fallback. Docs: docs/wrappers.en.md.
 - `SECURITY.md` — security audit of all programs (2026-12-30),
   `docs/audit.md` reports in each program.
 - [DEPENDENCIES.en.md](DEPENDENCIES.en.md) — dependencies to install before building:

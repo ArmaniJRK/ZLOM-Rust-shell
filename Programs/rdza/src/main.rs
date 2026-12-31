@@ -5,8 +5,8 @@ mod build;
 mod crypto;
 mod i18n;
 pub use rdza::{
-    auto_translate, autopsy, cola, descriptor, ffi, format, meth, module_registry, mould_core,
-    release, repositories, sandbox,
+    auto_translate, autopsy, cola, descriptor, ffi, format, image, meth, module_registry,
+    mould_core, release, repositories, sandbox,
 };
 mod polish;
 mod translation_ir;
@@ -5477,6 +5477,8 @@ enum ArchiveKind {
     SingleZst,
     SingleLz4,
     AppImage,
+    Img,
+    Iso,
     Flatpak,
     Snap,
     Unknown,
@@ -5492,6 +5494,12 @@ fn detect_archive(path: &Path, bytes: &[u8]) -> ArchiveKind {
     }
     if bytes.starts_with(&[0xed, 0xab, 0xee, 0xdb]) || name.ends_with(".rpm") {
         return ArchiveKind::Rpm;
+    }
+    if name.ends_with(".iso") || (bytes.len() > 32774 && &bytes[32769..32774] == b"CD001") {
+        return ArchiveKind::Iso;
+    }
+    if name.ends_with(".img") {
+        return ArchiveKind::Img;
     }
     if name.ends_with(".appimage") {
         return ArchiveKind::AppImage;
@@ -6072,6 +6080,12 @@ fn extract_archive_file_full(
             control_dir = Some(dir);
         }
         ArchiveKind::Rpm => extract_rpm(path, dest)?,
+        ArchiveKind::Img | ArchiveKind::Iso => {
+            // Obraz dyskowy COLA: FAT/ISO9660 natywnie, ext4 przez
+            // debugfs; walidacja po ekstrakcji jak przy 7z/rar.
+            image::extract_image(path, dest)?;
+            validate_extracted(dest)?;
+        }
         ArchiveKind::AppImage | ArchiveKind::Flatpak | ArchiveKind::Snap => {
             let file_name = path
                 .file_name()
@@ -6081,7 +6095,7 @@ fn extract_archive_file_full(
         }
         ArchiveKind::Unknown => {
             return Err(format!(
-                "unknown archive format: {} (supported: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage .flatpak .snap)",
+                "unknown archive format: {} (supported: .deb .rpm .apk .tar .tar.gz .tar.bz2 .tar.xz .tar.zst .tar.lz4 .zip .7z .rar .gz .bz2 .xz .zst .lz4 .AppImage .img .iso .flatpak .snap)",
                 path.display()
             ));
         }
@@ -6352,6 +6366,8 @@ fn archive_package_identity(
         .trim_end_matches(".rpm")
         .trim_end_matches(".apk")
         .trim_end_matches(".AppImage")
+        .trim_end_matches(".img")
+        .trim_end_matches(".iso")
         .to_string();
     // nazwa-wersja na końcu nazwy pliku.
     if let Some((name, version)) = stem.rsplit_once('-') {
@@ -6535,6 +6551,9 @@ fn install_archive_file(path: &Path, opts: &AptOpts) -> Result<(), String> {
         }
         if kind == ArchiveKind::ApkAndroid {
             println!("note: Android .apk stored as app archive; RDZA does not install it into Android (use adb install)");
+        }
+        if kind == ArchiveKind::Img || kind == ArchiveKind::Iso {
+            println!("note: disk image contents installed as package files; RDZA does not write the image to a device (use cola flash for own devices)");
         }
         // Syntetyczny manifest, żeby list/remove/status działały.
         // Budowany serializerem formatu, nie format! z danymi archiwum

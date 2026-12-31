@@ -26,9 +26,12 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("declare", "declare [-a|-A|-n|-i|-r|-x|-p|-f] [nazwa[=wartość]...] — deklaracje; -A tablica asocjacyjna, -n nameref"),
     ("dirs", "dirs — stos katalogów (pushd/popd)"),
     ("doctor", "doctor [--json] [--fix] — ZLOM Doctor: diagnostyka środowiska RDZA (programy, configi, platforma, tor, PATH, dysk)"),
-    ("watch", "watch <ścieżka...> [--exec KOMENDA] [-r] [--debounce MS] — ZLOM Watch: monitorowanie plików (inotify/polling)"),
+    ("watch", "watch <ścieżka...> [--exec KOMENDA] [-r] [--debounce MS] [--notify-on-error] — ZLOM Watch: monitorowanie plików (inotify/polling)"),
     ("session", "session list|save|restore|show|delete|mux <nazwa> — ZLOM Session: sesje terminala (cwd/env/historia) + mux"),
     ("sysmon", "sysmon [--json] [--top] [--cpu-max PCT] — ZLOM Sysmon: monitoring CPU/RAM/dysk/sieć/procesy"),
+    ("cron", "cron add --every CZAS|--schedule \"MIN GODZ DZIEN MIES DZIEN_TYG\" [--script PLIK] -- KOMENDA | list|show|run|enable|disable|remove <id|nazwa> | run-due [--dry-run] | daemon [--detach|--stop] | status — zadania cykliczne (~/.zlom/cron.rdza 0600)"),
+    ("queue", "queue add [--priority N] [--retries N] [--script PLIK] -- KOMENDA | list|show|cancel|retry|remove <id|nazwa> | run [--once|--max N] | worker [--detach|--stop] | clear | status — kolejka zadań sekwencyjnych (~/.zlom/queue.rdza)"),
+    ("notify", "notify on|off|status|send [--force] TREŚĆ|test|log [N] | notify run -- KOMENDA — powiadomienia o błędach (opt-in: dzwonek, notify-send/termux-notification, ~/.zlom/notifications.log)"),
     ("disown", "disown [%id...] — usuń zadanie z listy zadań"),
     ("echo", "echo [-n] [-e] [tekst...] — wypisz tekst"),
     ("env", "env [NAZWA=wartość...] [komenda] — środowisko / uruchom z środowiskiem"),
@@ -229,6 +232,9 @@ pub fn run(
         "watch" => crate::tools::cmd_watch(args, out, err),
         "session" => crate::tools::cmd_session(Some(shell), args, out, err),
         "backup" => crate::backup::cmd_backup(Some(shell), args, out, err),
+        "cron" => crate::automation::cmd_cron(Some(shell), args, out, err),
+        "queue" => crate::automation::cmd_queue(Some(shell), args, out, err),
+        "notify" => crate::automation::cmd_notify(Some(shell), args, out, err),
         "sysmon" => crate::tools::cmd_sysmon(args, out, err),
         "android" => crate::android::cmd_android(shell, args, out, err),
         "flash" => crate::android::cmd_flash(shell, args, out, err),
@@ -868,7 +874,7 @@ fn cmd_export(shell: &mut Shell, args: &[String], out: &mut dyn Write, err: &mut
 /// Pełne strony roff są w man/*.1 (scripts/install-man.sh instaluje
 /// je do ~/.local/share/man/man1 albo $PREFIX/share/man/man1).
 const MAN_PAGES: &[(&str, &str, &str)] = &[
-    ("zlom", "zlom [-c komenda] [skrypt] [argumenty]", "Powłoka w stylu bash/sh w Rust: podpowiedzi, mux, Plugin API 2.0, sandbox full|limits|off, doctor/watch/session/sysmon/backup, auto-tłumaczenie skryptów. Opcje: -h/--help, -V/--version, --platform, --unsafe."),
+    ("zlom", "zlom [-c komenda] [skrypt] [argumenty]", "Powłoka w stylu bash/sh w Rust: podpowiedzi, mux, Plugin API 2.0, sandbox full|limits|off, doctor/watch/session/sysmon/backup, automatyzacja cron/queue/notify, auto-tłumaczenie skryptów. Opcje: -h/--help, -V/--version, --platform, --unsafe."),
     ("rdza", "rdza install|remove|update|repo|module|autopsy|meth|ffi ...", "Menedżer pakietów RDZA: repozytoria main/testing/swapsrv/mirror, transport Tor/HTTPS, podpisy, archiwa, Module Registry, Universal FFI. Opcje: -h/--help, -V/--version, --tor/--no-tor."),
     ("cola", "cola build|check|test|run|clean|apk|chimera|doctor|doc", "Natywny builder w miejscu cargo i make: manifest Cola.rdza/Cargo.rdza, rustc bez cargo i TOML, zależności path:/swapsrv: semver, workspace'y. Opcje: -h/--help, -V/--version, --release, --target."),
     ("swapsrv", "swapsrv serve|list|info|get|put|nikto|burp|replicate", "Dwukierunkowy serwer modułów i artefaktów Rust (.rlib/.so/.a/.o/binarki/.rdza), SHA-256 i podpis HMAC, publikacja za tokenem. Opcje: -h/--help, -V/--version, --kind, --platform."),

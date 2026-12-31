@@ -1945,3 +1945,405 @@ fn doctor_fix_creates_safe_defaults() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---------------------------------------------------------------------------
+// Automatyzacja: cron / queue / notify
+// ---------------------------------------------------------------------------
+
+fn automation_home(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let home = std::env::temp_dir().join(format!(
+        "zlom-automation-it-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    home
+}
+
+fn zlom_home(home: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .args(args)
+        .env("HOME", home)
+        .env_remove("ZLOM_AUTOMATION_DIR")
+        .env_remove("ZLOM_NOTIFY")
+        .output()
+        .expect("nie udało się uruchomić zlom")
+}
+
+#[test]
+fn cron_add_list_run_persists_private_state() {
+    let home = automation_home("cron");
+    let out = zlom_home(
+        &home,
+        &[
+            "cron",
+            "add",
+            "--every",
+            "5m",
+            "--name",
+            "witaj",
+            "--",
+            "echo cron-dziala >> $HOME/wynik.txt",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("dodano zadanie #1"), "{}", stdout(&out));
+
+    let out = zlom_home(&home, &["cron", "list"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("witaj"), "{}", stdout(&out));
+    assert!(stdout(&out).contains("@every 300"), "{}", stdout(&out));
+
+    // Ten sam stan widzi builtin w powłoce.
+    let out = zlom_home(&home, &["-c", "cron list --json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("\"name\":\"witaj\""), "{}", stdout(&out));
+
+    let out = zlom_home(&home, &["cron", "run", "witaj"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(home.join("wynik.txt")).unwrap(),
+        "cron-dziala\n"
+    );
+
+    // Stan prywatny: katalog 0700, plik 0600, format .rdza.
+    let store = std::fs::read_to_string(home.join(".zlom/cron.rdza")).unwrap();
+    assert!(store.contains("schedule = \"@every 300\""), "{store}");
+    assert!(store.contains("runs = 1"), "{store}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: std::path::PathBuf| {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode(home.join(".zlom")), 0o700);
+        assert_eq!(mode(home.join(".zlom/cron.rdza")), 0o600);
+    }
+
+    // disable/enable/remove.
+    assert_eq!(zlom_home(&home, &["cron", "disable", "witaj"]).status.code(), Some(0));
+    assert!(stdout(&zlom_home(&home, &["cron", "list"])).contains("wyłączone"));
+    assert_eq!(zlom_home(&home, &["cron", "enable", "1"]).status.code(), Some(0));
+    assert_eq!(zlom_home(&home, &["cron", "remove", "witaj"]).status.code(), Some(0));
+    assert!(stdout(&zlom_home(&home, &["cron", "list"])).contains("brak zadań"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cron_run_due_only_due_jobs_and_advances() {
+    let home = automation_home("run-due");
+    let out = zlom_home(
+        &home,
+        &["cron", "add", "--every", "1h", "--", "echo due >> $HOME/wynik.txt"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    // Jeszcze niewymagalne.
+    let out = zlom_home(&home, &["cron", "run-due", "--dry-run"]);
+    assert!(stdout(&out).contains("brak wymagalnych"), "{}", stdout(&out));
+    let out = zlom_home(&home, &["cron", "run-due"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!home.join("wynik.txt").exists());
+    // Cofamy next_run w pliku stanu (jakby daemon był wyłączony).
+    let path = home.join(".zlom/cron.rdza");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let start = text.find("next_run = ").unwrap() + "next_run = ".len();
+    let end = text[start..].find('\n').unwrap() + start;
+    let text = format!("{}1{}", &text[..start], &text[end..]);
+    std::fs::write(&path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = zlom_home(&home, &["cron", "run-due"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(home.join("wynik.txt")).unwrap(),
+        "due\n"
+    );
+    // Następny termin przesunięty w przyszłość: drugi run-due nic nie robi.
+    let out = zlom_home(&home, &["cron", "run-due"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(home.join("wynik.txt")).unwrap(),
+        "due\n"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn queue_priority_retry_and_statuses() {
+    let home = automation_home("queue");
+    for args in [
+        vec!["queue", "add", "--name", "niska", "--priority", "-5", "--", "echo niska >> $HOME/kolejnosc.txt"],
+        vec!["queue", "add", "--name", "wysoka", "--priority", "5", "--", "echo wysoka >> $HOME/kolejnosc.txt"],
+        vec!["queue", "add", "--name", "pada", "--retries", "1", "--retry-delay", "0", "--", "false"],
+    ] {
+        let out = zlom_home(&home, &args);
+        assert_eq!(out.status.code(), Some(0), "{args:?} stderr: {}", stderr(&out));
+    }
+    let out = zlom_home(&home, &["queue", "run"]);
+    // Zadanie "pada" ostatecznie failed po 2 próbach -> status 1.
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+    assert_eq!(
+        std::fs::read_to_string(home.join("kolejnosc.txt")).unwrap(),
+        "wysoka\nniska\n",
+        "wyższy priorytet najpierw, sekwencyjnie"
+    );
+    let list = stdout(&zlom_home(&home, &["queue", "list"]));
+    assert!(list.contains("[done]"), "{list}");
+    assert!(list.contains("[failed]"), "{list}");
+    assert!(list.contains("próby=2/2"), "{list}");
+    // retry wraca do pending, cancel anuluje, clear sprząta zakończone.
+    assert_eq!(zlom_home(&home, &["queue", "retry", "pada"]).status.code(), Some(0));
+    assert_eq!(zlom_home(&home, &["queue", "cancel", "pada"]).status.code(), Some(0));
+    let out = zlom_home(&home, &["queue", "clear"]);
+    assert!(stdout(&out).contains("usunięto 3"), "{}", stdout(&out));
+    assert!(stdout(&zlom_home(&home, &["queue", "list"])).contains("kolejka pusta"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn queue_timeout_and_sandbox_limits() {
+    let home = automation_home("timeout");
+    let out = zlom_home(
+        &home,
+        &["queue", "add", "--timeout", "1", "--name", "wolne", "--", "sleep 5"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let started = std::time::Instant::now();
+    let out = zlom_home(&home, &["queue", "run", "--once"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "timeout nie zadziałał");
+    let list = stdout(&zlom_home(&home, &["queue", "list"]));
+    assert!(list.contains("[failed]"), "{list}");
+    assert!(list.contains("status_wyjścia=124"), "{list}");
+
+    let out = zlom_home(
+        &home,
+        &[
+            "queue",
+            "add",
+            "--sandbox",
+            "limits",
+            "--timeout",
+            "10",
+            "--",
+            "echo z-piaskownicy >> $HOME/wynik.txt",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let out = zlom_home(&home, &["queue", "run"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(home.join("wynik.txt")).unwrap(),
+        "z-piaskownicy\n"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn notify_opt_in_run_wrapper_and_job_errors() {
+    let home = automation_home("notify");
+    // Ustaw kanały bez pulpitu, potem wyłącz: opt-in domyślnie off.
+    assert_eq!(
+        zlom_home(&home, &["notify", "on", "--no-desktop"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(zlom_home(&home, &["notify", "off"]).status.code(), Some(0));
+    let out = zlom_home(&home, &["notify", "status"]);
+    assert!(stdout(&out).contains("wyłączone"), "{}", stdout(&out));
+    // send bez --force przy wyłączonych = błąd, bez logu.
+    let out = zlom_home(&home, &["notify", "send", "hej"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!home.join(".zlom/notifications.log").exists());
+    // notify run: jawny wrapper powiadamia mimo globalnego off,
+    // zwraca status komendy i dzwoni na stderr.
+    let out = zlom_home(&home, &["notify", "run", "--", "false"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.contains(&0x07), "brak dzwonka: {:?}", out.stderr);
+    let log = std::fs::read_to_string(home.join(".zlom/notifications.log")).unwrap();
+    assert!(log.contains("notify run"), "{log}");
+    // Po notify on błąd zadania kolejki też trafia do logu.
+    assert_eq!(
+        zlom_home(&home, &["notify", "on", "--no-desktop"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        zlom_home(&home, &["queue", "add", "--name", "zle", "--", "false"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(zlom_home(&home, &["queue", "run"]).status.code(), Some(1));
+    let out = zlom_home(&home, &["notify", "log", "5"]);
+    assert!(stdout(&out).contains("queue #1 (zle)"), "{}", stdout(&out));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn automation_rejects_symlink_store_and_untrusted_script() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let home = automation_home("trust");
+    let zlom_dir = home.join(".zlom");
+    std::fs::create_dir_all(&zlom_dir).unwrap();
+    std::fs::set_permissions(&zlom_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let victim = home.join("victim");
+    std::fs::write(&victim, "oryginal").unwrap();
+    symlink(&victim, zlom_dir.join("cron.rdza")).unwrap();
+    let out = zlom_home(&home, &["cron", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("symlinkiem"), "{}", stderr(&out));
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "oryginal");
+    std::fs::remove_file(zlom_dir.join("cron.rdza")).unwrap();
+
+    // Skrypt zapisywalny dla innych = odrzucenie; 0600 = OK i działa.
+    let script = home.join("zadanie.zlom");
+    std::fs::write(&script, "echo ze-skryptu >> $HOME/wynik.txt\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let script_arg = script.to_string_lossy().to_string();
+    let out = zlom_home(&home, &["queue", "add", "--script", &script_arg]);
+    assert_eq!(out.status.code(), Some(2), "stdout: {}", stdout(&out));
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let out = zlom_home(&home, &["queue", "add", "--script", &script_arg]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let out = zlom_home(&home, &["queue", "run"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(home.join("wynik.txt")).unwrap(),
+        "ze-skryptu\n"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cron_daemon_detach_executes_and_stops() {
+    let home = automation_home("daemon");
+    let out = zlom_home(
+        &home,
+        &["cron", "add", "--every", "1h", "--", "echo daemon >> $HOME/wynik.txt"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    // Zadanie wymagalne od razu.
+    let path = home.join(".zlom/cron.rdza");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let start = text.find("next_run = ").unwrap() + "next_run = ".len();
+    let end = text[start..].find('\n').unwrap() + start;
+    std::fs::write(&path, format!("{}1{}", &text[..start], &text[end..])).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out = zlom_home(&home, &["cron", "daemon", "--detach", "--interval", "1"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("daemon działa w tle"), "{}", stdout(&out));
+    // Czekamy na wykonanie zadania przez daemon.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if home.join("wynik.txt").exists() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "daemon nie wykonał zadania");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let out = zlom_home(&home, &["cron", "status"]);
+    assert!(stdout(&out).contains("daemon: działa"), "{}", stdout(&out));
+    let out = zlom_home(&home, &["cron", "daemon", "--stop"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let out = zlom_home(&home, &["cron", "status"]);
+    assert!(stdout(&out).contains("daemon: nie działa"), "{}", stdout(&out));
+    assert_eq!(
+        std::fs::read_to_string(home.join("wynik.txt")).unwrap(),
+        "daemon\n"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn queue_worker_max_jobs() {
+    let home = automation_home("worker");
+    for _ in 0..2 {
+        let out = zlom_home(
+            &home,
+            &["queue", "add", "--", "echo praca >> $HOME/wynik.txt"],
+        );
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    }
+    let out = zlom_home(
+        &home,
+        &["queue", "worker", "--interval", "1", "--max-jobs", "2"],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(home.join("wynik.txt")).unwrap(),
+        "praca\npraca\n"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn watch_notify_on_error_logs() {
+    let home = automation_home("watch");
+    // Kanały bez pulpitu (test nie zależy od notify-send).
+    assert_eq!(
+        zlom_home(&home, &["notify", "on", "--no-desktop"]).status.code(),
+        Some(0)
+    );
+    let watched = home.join("plik.txt");
+    std::fs::write(&watched, "a").unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_zlom"))
+        .args([
+            "watch",
+            watched.to_str().unwrap(),
+            "--exec",
+            "false",
+            "--notify-on-error",
+            "--polling",
+            "--interval",
+            "50",
+            "--debounce",
+            "0",
+            "--max-events",
+            "1",
+            "--timeout",
+            "10",
+        ])
+        .env("HOME", &home)
+        .env_remove("ZLOM_AUTOMATION_DIR")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("watch");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    std::fs::write(&watched, "b").unwrap();
+    let out = child.wait_with_output().expect("watch wait");
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let log = std::fs::read_to_string(home.join(".zlom/notifications.log")).unwrap();
+    assert!(log.contains("watch"), "{log}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn automation_readonly_does_not_create_state() {
+    let home = automation_home("readonly");
+    for args in [
+        vec!["cron", "list"],
+        vec!["queue", "list"],
+        vec!["notify", "status"],
+        vec!["cron", "status"],
+        vec!["queue", "status"],
+    ] {
+        let out = zlom_home(&home, &args);
+        assert_eq!(out.status.code(), Some(0), "{args:?} stderr: {}", stderr(&out));
+    }
+    assert!(!home.join(".zlom").exists(), "odczyt utworzył katalog stanu");
+    let _ = std::fs::remove_dir_all(&home);
+}

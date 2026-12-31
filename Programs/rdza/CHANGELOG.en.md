@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Disk images: `cola img build|verify|info` (FAT16/FAT32
+  natively in Rust, ext4 via mke2fs, MBR, bootable/bootloader),
+  `cola iso build|verify|info` (ISO9660+Joliet, El Torito
+  BIOS/UEFI, isolinux/EFI autodetection), .sha256 checksums,
+  `rdza install ./file.img|./file.iso` (FAT/ISO natively,
+  ext4 via debugfs). Docs: docs/cola-images.en.md.
+
 - Android tools in ZLOM and COLA: `android`/`flash`/`serial`
   builtins and `cola android|flash|serial|usb` (adb/fastboot,
   heimdall, usb_modeswitch, putty/plink, picocom), device

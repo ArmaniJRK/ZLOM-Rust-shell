@@ -1,0 +1,16 @@
+# Manifest modułu wrappera (zlom wrapper run zlom-db).
+# Format i protokół: docs/wrappers.md. Rejestracja w SWAPSRV jako
+# artefakt wrapper-zlom-db, IPC: wrapper-ipc-<temat>.
+wrapper {
+    name = "zlom-db"
+    version = "0.1.0"
+    description = "Lokalna baza ZLOM: klucz-wartość, tabele, config, rejestr usług"
+    command = ["zlom-db"]
+    capabilities = ["database", "kv", "tables", "registry"]
+    publish = ["zlom-db.events"]
+    subscribe = ["zlom-db.queries"]
+    autonomous = true
+    restart = "on-failure"
+    restart_max = 3
+    heartbeat_secs = 10
+}

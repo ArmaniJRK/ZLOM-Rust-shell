@@ -163,3 +163,29 @@ Narzędzia:
   [--mem-max PCT] [--disk-max PCT]` — monitoring systemu z /proc:
   CPU, RAM, dysk, sieć, procesy; przekroczenie progu daje ALERT
   i status 2. Też `zlom sysmon`.
+- Automatyzacja (`cron`/`queue`/`notify`, też `zlom cron|queue|notify`):
+  zadania cykliczne `cron add --every 5m|--schedule "0 9 * * mon-fri"`
+  (5 pól jak crontab: listy/zakresy/kroki, nazwy dni i miesięcy,
+  aliasy `@daily` itd.; czas lokalny, pominięte uruchomienia łączą
+  się w jedno) z komendą po `--` albo własnym `--script PLIK`,
+  `cron list|show|run|enable|disable|remove`, `cron run-due`
+  i daemon `cron daemon [--detach|--stop]` (log `~/.zlom/cron.log`).
+  Kolejka `queue add [--priority N] [--retries N] [--retry-delay S]
+  [--delay S] -- KOMENDA`, `queue list|show|cancel|retry|remove|clear`,
+  sekwencyjne `queue run [--once|--max N]` i `queue worker
+  [--detach|--stop]`; statusy pending/running/done/failed/cancelled.
+  Stan w `~/.zlom/cron.rdza` i `~/.zlom/queue.rdza` (format .rdza,
+  0600 w katalogu 0700, symlinki odrzucane, cudze/zapisywalne dla
+  innych pliki i skrypty odrzucane). Zadania działają bez stdin,
+  z oczyszczonym PATH i strażnikiem ścisłym (`--unsafe` wyłącza),
+  opcjonalnie `--timeout S` (status 124) i `--sandbox limits`
+  (dla `--script` też `full`; niedostępne = jasny błąd, bez
+  cichego obniżenia). Samo dodanie zadania niczego nie uruchamia
+  w tle — daemon/worker to opt-in.
+- Powiadomienia o błędach: `notify on|off|status|send|test|log`,
+  `notify run -- KOMENDA` i `watch --notify-on-error`. Domyślnie
+  wyłączone (opt-in; `ZLOM_NOTIFY=1/0` nadpisuje). Błąd zadania
+  cron/kolejki daje wpis w `~/.zlom/notifications.log` (0600),
+  dzwonek terminala i powiadomienie pulpitu przez zaufany
+  `notify-send` albo `termux-notification`, gdy dostępny;
+  `--no-notify` przy zadaniu wyłącza je dla tego zadania.

@@ -1,0 +1,28 @@
+# Changelog
+
+## 0.1.0
+
+- Nowy program zlom-proc: menedżer procesów ekosystemu ZLOM,
+  rdzeń Rust + rdzeń MOULD obok (zależności tylko `../mould`
+  i `../../Translations`).
+- Lista procesów z /proc (stat/status/cmdline, comm ze spacjami
+  i nawiasami), widok drzewa (sieroty i cykle nie znikają),
+  snapshot top z loadavg/pamięcią i `--json`, `show <pid>`,
+  sortowanie pid|cpu|mem|name, `--user`, `--limit`, `--proc`.
+- Start w tle (nowa sesja, `--log`, `--wait` z kodem wyjścia),
+  stop SIGTERM z timeoutem i `--force` SIGKILL, kill z wyborem
+  sygnału; zasady: nigdy pid 1 ani własny proces, cudze procesy
+  tylko po potwierdzeniu albo `--yes`, wszędzie `--dry-run`.
+- Priorytety: `renice` tylko własnych procesów, `nice`/`start
+  --nice` ustawia setpriority w dziecku przed exec.
+- Usługi: wykrywanie działającego systemd / SysV / braku menedżera,
+  domyślnie `systemctl --user`, akcje systemowe zmieniające stan
+  wymagają potwierdzenia, `--dry-run` pokazuje dokładne polecenie.
+- Rdzeń MOULD (wzorzec mould_core ze SWAPSRV): wbudowane kształty
+  Proces/Usluga, `mould check|info|emit|run plik.mould` z limitami
+  czasu i wyjścia przy run.
+- `-h`/`--help`, `-V`/`--version`, man/zlom-proc.1, README
+  i CHANGELOG PL+EN, Cargo.toml + Cargo.rdza.
+- Testy: parsowanie fixture'ów /proc, budowa drzewa, zasady
+  bezpieczeństwa sygnałów i renice, wykrywanie usług, rdzeń
+  MOULD, integracja snapshot/drzewo/JSON i smoke CLI.

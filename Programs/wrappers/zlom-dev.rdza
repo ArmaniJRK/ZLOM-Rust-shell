@@ -1,0 +1,15 @@
+# Manifest modułu wrappera (zlom wrapper run zlom-dev).
+# Format i protokół: docs/wrappers.md. Rejestracja w SWAPSRV jako
+# artefakt wrapper-zlom-dev, IPC: wrapper-ipc-<temat>.
+wrapper {
+    name = "zlom-dev"
+    version = "0.1.0"
+    description = "Centrum deweloperskie: git, buildy Rust/COLA, RDZA, doctor"
+    command = ["zlom-dev"]
+    capabilities = ["git", "build", "doctor"]
+    publish = ["zlom-dev.events"]
+    subscribe = ["zlom-dev.tasks"]
+    autonomous = true
+    restart = "never"
+    heartbeat_secs = 15
+}

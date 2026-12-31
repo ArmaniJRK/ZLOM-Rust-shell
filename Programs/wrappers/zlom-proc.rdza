@@ -1,0 +1,16 @@
+# Manifest modułu wrappera (zlom wrapper run zlom-proc).
+# Format i protokół: docs/wrappers.md. Rejestracja w SWAPSRV jako
+# artefakt wrapper-zlom-proc, IPC: wrapper-ipc-<temat>.
+wrapper {
+    name = "zlom-proc"
+    version = "0.1.0"
+    description = "Menedżer procesów: /proc, drzewo, top, sygnały, usługi użytkownika"
+    command = ["zlom-proc"]
+    capabilities = ["process", "services", "signals"]
+    publish = ["zlom-proc.events"]
+    subscribe = ["zlom-proc.commands"]
+    autonomous = true
+    restart = "on-failure"
+    restart_max = 3
+    heartbeat_secs = 10
+}

@@ -1,0 +1,10 @@
+# Manifest natywny COLA (bez TOML).
+package {
+    name = "zlom-dev"
+    version = "0.1.0"
+    edition = "2021"
+}
+dependencies {
+    translations = "path:../../Translations"
+    mould = "path:../mould"
+}

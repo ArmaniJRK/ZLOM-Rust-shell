@@ -1,0 +1,14 @@
+# Manifest natywny COLA (bez TOML).
+package {
+    name = "zlom-proc"
+    version = "0.1.0"
+    edition = "2021"
+}
+dependencies {
+    translations = "path:../../Translations"
+    mould = "path:../mould"
+}
+bin {
+    name = "zlom-proc"
+    path = "src/main.rs"
+}

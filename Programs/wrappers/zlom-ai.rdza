@@ -1,0 +1,17 @@
+# Manifest modułu wrappera (zlom wrapper run zlom-ai).
+# Format i protokół: docs/wrappers.md. Rejestracja w SWAPSRV jako
+# artefakt wrapper-zlom-ai, IPC: wrapper-ipc-<temat>.
+# zlom-ai działa offline (bez sieci domyślnie); wrapper nie zmienia
+# tego — rejestracja/IPC idą tylko do lokalnego SWAPSRV albo lokalnie.
+wrapper {
+    name = "zlom-ai"
+    version = "0.1.0"
+    description = "Lokalny asystent offline: wiedza/reguły, explain/suggest/doctor"
+    command = ["zlom-ai"]
+    capabilities = ["assistant", "offline", "explain", "suggest"]
+    publish = ["zlom-ai.events"]
+    subscribe = ["zlom-ai.ask"]
+    autonomous = true
+    restart = "never"
+    heartbeat_secs = 15
+}

@@ -1,0 +1,19 @@
+[package]
+name = "zlom-dev"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "ZLOM dev center: git, Rust/COLA builds, RDZA, doctor, MOULD core"
+license = "MIT"
+
+[lib]
+name = "zlom_dev"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zlom-dev"
+path = "src/main.rs"
+
+[dependencies]
+translations = { path = "../../Translations" }
+mould = { path = "../mould" }

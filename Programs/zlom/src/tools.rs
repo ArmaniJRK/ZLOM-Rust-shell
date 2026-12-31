@@ -1282,6 +1282,8 @@ pub struct WatchOptions {
     pub max_events: Option<usize>,
     pub timeout_secs: Option<u64>,
     pub polling: bool,
+    /// Powiadom (notify) o błędzie komendy --exec (opt-in flagą).
+    pub notify_on_error: bool,
 }
 
 pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
@@ -1401,10 +1403,23 @@ pub fn run_watch(opts: &WatchOptions, out: &mut dyn Write, err: &mut dyn Write) 
                 .status();
             match status {
                 Ok(s) => {
-                    let _ = writeln!(out, "watch: komenda status {}", s.code().unwrap_or(-1));
+                    let code = s.code().unwrap_or(-1);
+                    let _ = writeln!(out, "watch: komenda status {code}");
+                    if code != 0 && opts.notify_on_error {
+                        crate::automation::notify_watch_error(
+                            &format!("{command} zakończyło się statusem {code}"),
+                            err,
+                        );
+                    }
                 }
                 Err(e) => {
                     let _ = writeln!(err, "zlom: watch: komenda: {e}");
+                    if opts.notify_on_error {
+                        crate::automation::notify_watch_error(
+                            &format!("{command}: nie udało się uruchomić: {e}"),
+                            err,
+                        );
+                    }
                 }
             }
             let _ = out.flush();
@@ -1427,6 +1442,7 @@ pub fn cmd_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
         max_events: None,
         timeout_secs: None,
         polling: false,
+        notify_on_error: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -1437,7 +1453,7 @@ pub fn cmd_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
         };
         match arg.as_str() {
             "--help" | "-h" => {
-                let _ = writeln!(out, "watch <ścieżka...> [--exec KOMENDA] [--interval MS] [--debounce MS] [-r] [--polling] [--max-events N] [--timeout S]\n  monitoruje pliki (inotify, fallback polling), po zmianie uruchamia komendę ($ZLOM_WATCH_PATH)");
+                let _ = writeln!(out, "watch <ścieżka...> [--exec KOMENDA] [--interval MS] [--debounce MS] [-r] [--polling] [--max-events N] [--timeout S] [--notify-on-error]\n  monitoruje pliki (inotify, fallback polling), po zmianie uruchamia komendę ($ZLOM_WATCH_PATH); --notify-on-error powiadamia o jej błędzie (notify)");
                 return 0;
             }
             "--exec" | "-e" => {
@@ -1469,6 +1485,7 @@ pub fn cmd_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i
             },
             "-r" | "--recursive" => opts.recursive = true,
             "--polling" => opts.polling = true,
+            "--notify-on-error" => opts.notify_on_error = true,
             "--max-events" => match take(&mut i).and_then(|v| v.parse::<usize>().ok()) {
                 Some(value) if (1..=100_000).contains(&value) => opts.max_events = Some(value),
                 _ => {

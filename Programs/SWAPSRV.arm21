@@ -11,6 +11,7 @@ server {
     token = ""
     upload = false
     audit_log = "swapsrv-audit.log"
+    mnt = "/swap"::(ex4..4096B)
 }
 
 service {

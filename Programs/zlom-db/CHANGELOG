@@ -1,0 +1,19 @@
+# Changelog
+
+## 0.1.0
+
+- ZLOM-DB: nowy program lokalnej bazy danych, rdzeń Rust + rdzeń
+  MOULD obok (wzorzec swapsrv, zależność `../mould` i
+  `../../Translations`, komenda `zlom-db mould check|info|emit|run`).
+- Key-value i tabele/kolekcje w przestrzeniach nazw aplikacji
+  (`--ns`, domyślnie `default`), config globalny i przestrzeni,
+  rejestr usług, historia operacji (ostatnie 1000).
+- CRUD: set/get/delete/list/search, table insert/get/delete/list/search,
+  config set/get/delete/list, service register/list/get/remove,
+  ns list/create/delete, history, stats, init; wyjście `--json`.
+- Plik `~/.zlom-db/db.rdza` (format własny: koperta JSON), prawa 0600,
+  katalog 0700, blokada pliku, zapisy atomowe (temp+fsync+rename),
+  transakcje z rollbackiem, w tym `tx plik|-` (całość albo nic).
+- Backup/eksport/import JSON: export, import (podmiana albo `--merge`),
+  backup, restore. `-h`/`--help`, `--version`, man/zlom-db.1,
+  README i CHANGELOG PL+EN, Cargo.toml + Cargo.rdza.

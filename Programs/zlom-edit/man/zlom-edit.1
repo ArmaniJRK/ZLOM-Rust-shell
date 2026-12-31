@@ -1,0 +1,79 @@
+.TH ZLOM-EDIT 1 "2026-12-31" "zlom-edit 0.1.0" "ZLOM"
+.SH NAZWA
+zlom-edit \- edytor tekstu/kodu z rdzeniem Rust i rdzeniem MOULD
+.SH SKŁADNIA
+.B zlom-edit [PLIK]
+.br
+.B zlom-edit cat [--no-number] [--color=auto|always|never] [--lang JĘZYK] PLIK
+.br
+.B zlom-edit highlight PLIK
+.br
+.B zlom-edit info PLIK
+.br
+.B zlom-edit insert PLIK LINIA TEKST...
+.br
+.B zlom-edit append PLIK TEKST...
+.br
+.B zlom-edit replace-line PLIK LINIA TEKST...
+.br
+.B zlom-edit delete-line PLIK LINIA
+.br
+.B zlom-edit find [-i] PLIK WZORZEC
+.br
+.B zlom-edit replace [--first] PLIK STARY NOWY
+.br
+.B zlom-edit line PLIK
+.br
+.B zlom-edit languages
+.br
+.B zlom-edit mould check|info|emit|run PLIK.mould
+.SH OPIS
+ZLOM-EDIT edytuje pliki tekstowe i kod: terminalowe TUI (tryb raw
+przez stty, ekran alternatywny, numery linii, podświetlanie składni,
+pasek statusu), tryby nieinteraktywne do skryptów oraz tryb liniowy
+ze stdin. Podświetlanie po rozszerzeniu: Rust, MOULD (nawiasy
+wywołania []), Python, JavaScript, TypeScript, C, C++, Kotlin, Ruby,
+Shell, Go, Java, Markdown, TOML/RDZA, JSON, HTML, CSS. Rdzeń MOULD
+obok rdzenia Rust waliduje, opisuje, emituje Rust i uruchamia pliki
+.mould. Bez TTY sama nazwa pliku wypisuje go z numerami linii.
+.SH KLAWISZE TUI
+Ctrl-S zapisz, Ctrl-Q wyjście (przy zmianach dwa razy), Ctrl-F szukaj,
+Ctrl-R zamień wszystkie, Ctrl-Z/Ctrl-Y cofnij/ponów, Ctrl-K kasuj
+linię, Ctrl-A/Ctrl-E początek/koniec linii, Ctrl-T sprawdź MOULD,
+Ctrl-L odśwież rozmiar terminala, strzałki/Home/End/PgUp/PgDn ruch.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-V, \-\-version
+wersja
+.TP
+.B \-n, \-\-number / \-\-no\-number
+numery linii w cat (domyślnie włączone)
+.TP
+.B \-\-color=auto|always|never
+kolory ANSI (domyślnie auto, tylko TTY)
+.TP
+.B \-\-lang JĘZYK
+wymuś język podświetlania
+.TP
+.B \-i, \-\-ignore\-case
+find bez względu na wielkość liter
+.TP
+.B \-\-first
+replace: tylko pierwsze wystąpienie
+.TP
+.B \-\-follow\-symlinks
+zapisz przez symlink w jego cel (domyślnie zapis odrzucany)
+.TP
+.B \-\-force
+zapisz mimo zmiany pliku na dysku od otwarcia
+.SH ZAPIS
+Atomowy: plik tymczasowy O_EXCL 0600 w tym samym katalogu, fsync,
+rename, fsync katalogu. Prawa istniejącego pliku zachowane, nowy
+plik dostaje 0600. Pliki binarne i powyżej 32 MiB są odrzucane.
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd albo brak trafień/zamian, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), translate(1), mouldc(1), swapsrv(1)

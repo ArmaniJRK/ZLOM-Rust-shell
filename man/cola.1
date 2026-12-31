@@ -22,8 +22,14 @@ cola \- natywny builder w miejscu cargo i make
 .br
 .B cola android|flash|serial|usb ...
 .br
+.B cola img build \fIkatalog\fR -o \fIplik.img\fR [--fs fat16|fat32|ext4] [--bootable]
+.br
+.B cola iso build \fIkatalog\fR -o \fIplik.iso\fR [--bootable] [--boot-image \fIplik\fR] [--efi-image \fIplik\fR]
+.br
+.B cola img|iso verify|info \fIplik\fR [--sha256 \fIsuma\fR]
+.br
 .SH OPIS
-COLA buduje projekty z manifestem Cola.rdza/Cargo.rdza bezpośrednio przez rustc, bez cargo i bez TOML. Zależności path: i swapsrv:nazwa@wersja (semver), workspace'y, cache przyrostowy, lockfile cola.lock.rdza. cola watch przebudowuje projekt przy zmianie plików. Android\-tools: cola apk install/run przez adb, cola flash fastboot/heimdall z potwierdzeniem serialem i allowlistą partycji (bez unlock/FRP), cola serial putty/plink/picocom, cola usb usb_modeswitch; instalacja narzędzi rdza install android\-tools. Komendy cargo deleguje do prawdziwego cargo tylko w trybie zgodności.
+COLA buduje projekty z manifestem Cola.rdza/Cargo.rdza bezpośrednio przez rustc, bez cargo i bez TOML. Zależności path: i swapsrv:nazwa@wersja (semver), workspace'y, cache przyrostowy, lockfile cola.lock.rdza. cola watch przebudowuje projekt przy zmianie plików. Android\-tools: cola apk install/run przez adb, cola flash fastboot/heimdall z potwierdzeniem serialem i allowlistą partycji (bez unlock/FRP), cola serial putty/plink/picocom, cola usb usb_modeswitch; instalacja narzędzi rdza install android\-tools. Obrazy dyskowe: cola img buduje FAT16/FAT32 natywnie w Rust i ext4 przez mke2fs, z tabelą MBR i opcją bootable; cola iso buduje ISO9660+Joliet z El Torito (BIOS/UEFI); verify sprawdza strukturę i SHA\-256, rdza install instaluje zawartość .img/.iso. Komendy cargo deleguje do prawdziwego cargo tylko w trybie zgodności.
 .SH OPCJE
 .TP
 .B \-h, \-\-help

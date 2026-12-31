@@ -1,0 +1,19 @@
+[package]
+name = "zlom-ai"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "ZLOM-AI offline local assistant: local knowledge/rules, explain/suggest/doctor; Rust core + MOULD core, no network by default"
+license = "MIT"
+
+[lib]
+name = "zlom_ai"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zlom-ai"
+path = "src/main.rs"
+
+[dependencies]
+translations = { path = "../../Translations" }
+mould = { path = "../mould" }

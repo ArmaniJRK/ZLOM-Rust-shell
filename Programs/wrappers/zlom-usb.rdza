@@ -1,0 +1,18 @@
+# Manifest modułu wrappera (zlom wrapper run zlom-usb).
+# Format i protokół: docs/wrappers.md. Rejestracja w SWAPSRV jako
+# artefakt wrapper-zlom-usb, IPC: wrapper-ipc-<temat>.
+# Manifest celowo generyczny: działa, gdy tylko binarka zlom-usb
+# pojawi się w PATH albo Programs/zlom-usb/target/{release,debug}.
+wrapper {
+    name = "zlom-usb"
+    version = "0.1.0"
+    description = "Narzędzia USB ZLOM: wykrywanie i obsługa własnych urządzeń"
+    command = ["zlom-usb"]
+    capabilities = ["usb", "devices"]
+    publish = ["zlom-usb.events"]
+    subscribe = ["zlom-usb.commands"]
+    autonomous = true
+    restart = "on-failure"
+    restart_max = 3
+    heartbeat_secs = 10
+}

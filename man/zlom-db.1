@@ -1,0 +1,25 @@
+.TH ZLOM-DB 1 "2026-12-30" "zlom-db 0.1.0" "ZLOM"
+.SH NAZWA
+zlom\-db \- lokalna baza ZLOM\-DB
+.SH SKŁADNIA
+.B zlom-db set|get|delete|list|search
+.br
+.B zlom-db table|config|service|ns
+.br
+.B zlom-db export|import|backup|restore
+.br
+.SH OPIS
+Konfiguracja, historia, rejestr usług i dane aplikacji, transakcje 0600.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+pomoc
+.TP
+.B \-\-json
+JSON
+.SH ŚRODOWISKO
+ZLOM_DB_PATH, ZLOM_DB_NS
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), swapsrv(1), translate(1), mouldc(1), zlom\-edit(1), zlom\-proc(1), zlom\-dev(1), zlom\-ai(1), zlom\-usb(1)

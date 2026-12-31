@@ -1,0 +1,32 @@
+# Changelog
+
+## 0.1.0
+
+- ZLOM-EDIT: edytor tekstu/kodu, rdzeń Rust + rdzeń MOULD obok
+  (crate'y `mould` i `translations` z tego repo, zero innych
+  zależności), manifesty Cargo.toml i Cargo.rdza jak w innych
+  programach z Programs/.
+- TUI terminalowe: tryb raw przez stty (ustawienia przywracane
+  zawsze), ekran alternatywny, numery linii, podświetlanie
+  składni, pasek statusu, Ctrl-S/Ctrl-Q/Ctrl-F/Ctrl-R,
+  Ctrl-Z/Ctrl-Y undo/redo, Ctrl-K kasuj linię, Ctrl-T sprawdź
+  MOULD, zapis pod nową nazwą dla bufora bez nazwy.
+- Tryby nieinteraktywne: cat (numery linii, kolory auto/always/
+  never, --lang), highlight (ANSI), info, insert/append/
+  replace-line/delete-line, find (linia:kolumna, -i),
+  replace (--first), languages oraz line — komendy ze stdin
+  z undo/redo/save do skryptów i testów.
+- Podświetlanie po rozszerzeniu: Rust, MOULD (nawiasy []),
+  Python, JavaScript, TypeScript, C, C++, Kotlin, Ruby, Shell,
+  Go, Java, Markdown, TOML/RDZA, JSON, HTML, CSS; komentarze
+  blokowe i napisy potrójne przez linie; strip ANSI = oryginał.
+- Rdzeń MOULD (wzorzec swapsrv/src/mould_core.rs):
+  zlom-edit mould check|info|emit|run plik.mould, limity
+  źródła 2 MiB, czasu i wyjścia, prywatny katalog 0700.
+- Bezpieczny zapis atomowy: temp O_EXCL 0600 w tym samym
+  katalogu, fsync, rename, fsync katalogu; prawa istniejącego
+  pliku zachowane, nowy plik 0600; symlink odrzucany bez
+  --follow-symlinks; zmiana na dysku od otwarcia wymaga
+  --force; binarki i pliki powyżej 32 MiB odrzucane.
+- -h/--help, -V/--version, strona man man/zlom-edit.1,
+  README.md + README.en.md, testy jednostkowe i CLI.

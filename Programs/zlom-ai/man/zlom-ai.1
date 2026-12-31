@@ -1,0 +1,101 @@
+.TH ZLOM-AI 1 "2026" "zlom-ai 0.1.0" "ZLOM"
+.SH NAZWA
+zlom-ai \- offline'owy lokalny asystent ZLOM (rdzeń Rust + rdzeń MOULD)
+.SH SKŁADNIA
+.B zlom-ai
+[\fIopcje\fR] \fIKOMENDA\fR [\fIargumenty\fR]
+.SH OPIS
+Odpowiada z wbudowanej lokalnej bazy wiedzy i reguł (PL/EN), wyjaśnia
+komendy powłoki, podpowiada następne kroki i diagnozuje własną
+konfigurację. Domyślnie zero sieci i zero telemetrii. Sieć pojawia
+się tylko po jawnej konfiguracji ollamy i wyłącznie na loopback
+(127.0.0.1, localhost, [::1]); inne adresy są odrzucane przed
+połączeniem. Bez ollamy to nie jest model językowy \- poza bazą
+wiedzy program mówi wprost, że nie wie.
+.SH KOMENDY
+.TP
+.B ask \fIpytanie...\fR
+Odpowiedź z lokalnej bazy wiedzy/reguł (alias: zapytaj). Język
+wykrywany z pytania, wymusza \fB\-\-lang pl|en\fR.
+.TP
+.B chat
+Rozmowa w terminalu (alias: czat); w środku /help, /history, /exit.
+.TP
+.B doctor [\-\-probe]
+Diagnostyka lokalna: sieć/ollama, plik modelu, plik wiedzy, prawa
+historii, rdzeń MOULD (alias: diagnoza). \fB\-\-probe\fR dodatkowo
+pyta skonfigurowaną ollamę na localhost o /api/tags. Kod wyjścia 1,
+gdy któryś test ma status FAIL.
+.TP
+.B explain command \fIkomenda...\fR
+Rozbija komendę powłoki na program, flagi, argumenty, potoki,
+łączniki i przekierowania oraz ostrzega o groźnych wzorcach
+(rm \-rf, curl | sh, dd na urządzenie, mkfs, chmod 777,
+git push \-\-force). Nic nie jest wykonywane (alias: wyjasnij).
+.TP
+.B suggest [\fIkontekst...\fR]
+Podpowiedzi następnych komend z kontekstu (np. komunikat błędu)
+i markerów bieżącego katalogu (Cargo.toml, Cargo.rdza, .git,
+pliki .mould) (alias: podpowiedz).
+.TP
+.B history [\fIile\fR] | history clear
+Ostatnie wpisy historii lokalnej albo jej wyczyszczenie
+(alias: historia).
+.TP
+.B knowledge | privacy
+Lista tematów lokalnej bazy wiedzy; zasady prywatności wprost.
+.TP
+.B mould check|info|emit|run \fIplik.mould\fR
+Rdzeń MOULD: walidacja, informacje, emisja Rusta, uruchomienie.
+.TP
+.B \-h, \-\-help | \-\-version
+.SH OPCJE
+Opcje globalne stoją przed komendą; wszystko po komendzie jest jej
+argumentem.
+.TP
+.B \-\-lang pl|en
+Język odpowiedzi (domyślnie wykrywany).
+.TP
+.B \-\-json
+Wyjście JSON.
+.TP
+.B \-\-no-history
+Nie zapisuj historii.
+.TP
+.B \-\-history-file \fIPLIK\fR
+Plik historii (domyślnie ~/.zlom-ai/history.rdza).
+.TP
+.B \-\-knowledge-file \fIPLIK\fR
+Własne wpisy wiedzy: linie "fraza => odpowiedź" (# komentarz,
+limit 1 MiB / 1000 wpisów); pierwszeństwo przed wbudowaną bazą.
+.TP
+.B \-\-model-file \fIPLIK\fR
+Opcjonalny lokalny plik modelu (.gguf, .safetensors, ...),
+walidowany i raportowany przez doctor. zlom-ai nie zawiera silnika
+inferencji \- plik obsługuje lokalna ollama.
+.TP
+.B \-\-ollama \fIURL\fR
+Opcjonalna ollama, tylko loopback: http://127.0.0.1[:port],
+http://localhost[:port] albo http://[::1][:port], bez ścieżki,
+userinfo i query. localhost łączy się wprost do 127.0.0.1, bez DNS.
+.TP
+.B \-\-ollama-model \fINAZWA\fR
+Nazwa modelu w ollamie; bez niej ask używa reguł lokalnych.
+.SH ŚRODOWISKO
+ZLOM_AI_LANG, ZLOM_AI_HISTORY, ZLOM_AI_HOME, ZLOM_AI_NO_HISTORY=1,
+ZLOM_AI_KNOWLEDGE_FILE, ZLOM_AI_MODEL_FILE, ZLOM_AI_OLLAMA,
+ZLOM_AI_OLLAMA_MODEL.
+.SH PRYWATNOŚĆ I PLIKI
+.TP
+.B ~/.zlom-ai/history.rdza
+Historia pytań, tylko lokalnie: prawa 0600, katalog 0700, ostatnie
+1000 wpisów; symlink jako plik historii jest odrzucany. Jedyny
+możliwy ruch sieciowy to skonfigurowana przez użytkownika ollama na
+loopback. Programy MOULD z \fBmould run\fR nie dostają konfiguracji
+zlom-ai w środowisku.
+.SH ZOBACZ TEŻ
+.BR mouldc (1),
+.BR swapsrv (1),
+.BR rdza (1),
+.BR cola (1),
+.BR zlom-db (1)

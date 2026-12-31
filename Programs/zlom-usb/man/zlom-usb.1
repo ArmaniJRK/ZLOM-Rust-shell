@@ -1,0 +1,65 @@
+.TH ZLOM-USB 1 "2026-12-31" "zlom-usb 0.1.0" "ZLOM"
+.SH NAZWA
+zlom-usb \- zarządzanie urządzeniami USB (rdzeń Rust + rdzeń MOULD)
+.SH SKŁADNIA
+.B zlom-usb [--json] list [--removable|--storage|--android]
+.br
+.B zlom-usb [--json] info <selektor>
+.br
+.B zlom-usb [--json] block|detect|tools
+.br
+.B zlom-usb mount|umount|eject /dev/sdb1 [--yes] [--dry-run]
+.br
+.B zlom-usb modeswitch <selektor> [--message-content HEX|--config PLIK|--eject] [--yes] [--dry-run]
+.br
+.B zlom-usb format /dev/sdb1 --fs ext4|vfat|exfat|ntfs [--label ETYKIETA] --confirm-device /dev/sdb1 [--dry-run]
+.br
+.B zlom-usb mould check|info|emit|run <plik.mould>
+.SH OPIS
+Lista urządzeń USB z /sys/bus/usb/devices wzbogacona o nazwy
+z lsusb, gdy jest w PATH; szczegóły urządzenia, nośniki
+removable/USB, wykrywanie Android ADB/fastboot, Heimdalla (tryb
+download Samsunga) i modemów do usb_modeswitch. Mount/umount/eject
+nośników removable przez udisksctl z potwierdzeniem, helper
+modeswitch, format za podwójnym potwierdzeniem zgodnym
+z urządzeniem. Program nie flashuje telefonów; adb/fastboot/
+heimdall są tylko wykrywane.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-\-version
+wersja
+.TP
+.B \-\-json
+wyjście JSON {"ok":true,"result":...} (błąd: {"ok":false,"error":...})
+.TP
+.B \-\-yes
+pomiń potwierdzenie mount/umount/eject/modeswitch (nie formatu)
+.TP
+.B \-\-dry-run
+tylko pokaż komendę, nic nie wykonuj
+.TP
+.B \-\-fs, \-\-label, \-\-confirm-device
+format: system plików, etykieta i dokładna ścieżka urządzenia
+.TP
+.B \-\-message-content, \-\-config, \-\-eject
+modeswitch: jawny komunikat hex, plik konfiguracji albo
+standardowy komunikat eject
+.SH BEZPIECZEŃSTWO
+Akcje na nośniku tylko dla urządzeń removable albo pod USB; dysk
+systemowy i krytyczne punkty montowania (/, /boot, /usr, /home)
+są odrzucane. Format wymaga --confirm-device zgodnego co do znaku
+z urządzeniem oraz ręcznego wpisania FORMAT /dev/...; samo --yes
+nie wystarcza. Bez terminala i bez --yes akcja jest odrzucana.
+Komendy zewnętrzne idą bez shella, z limitem czasu i wyjścia;
+program sam nie podnosi uprawnień.
+.SH ŚRODOWISKO
+ZLOM_USB_SYSFS, ZLOM_USB_BLOCK_SYSFS, ZLOM_USB_MOUNTS nadpisują
+korzenie sysfs/proc (testy, Termux, chroot).
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), swapsrv(1), mouldc(1), lsusb(8),
+udisksctl(1), usb_modeswitch(1)

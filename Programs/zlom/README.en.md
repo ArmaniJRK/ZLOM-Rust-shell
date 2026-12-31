@@ -164,3 +164,30 @@ Tools:
   [--mem-max PCT] [--disk-max PCT]` — system monitoring from
   /proc: CPU, RAM, disk, network, processes; threshold breach
   prints ALERT and exits 2. Also `zlom sysmon`.
+- Automation (`cron`/`queue`/`notify`, also `zlom cron|queue|notify`):
+  cyclic jobs via `cron add --every 5m|--schedule "0 9 * * mon-fri"`
+  (5 crontab-style fields: lists/ranges/steps, weekday and month
+  names, `@daily`-style aliases; local time, missed runs coalesce
+  into one) with a command after `--` or your own `--script FILE`,
+  `cron list|show|run|enable|disable|remove`, `cron run-due`, and
+  the `cron daemon [--detach|--stop]` scheduler (log
+  `~/.zlom/cron.log`). Task queue: `queue add [--priority N]
+  [--retries N] [--retry-delay S] [--delay S] -- COMMAND`,
+  `queue list|show|cancel|retry|remove|clear`, sequential
+  `queue run [--once|--max N]` and `queue worker [--detach|--stop]`;
+  statuses pending/running/done/failed/cancelled. State lives in
+  `~/.zlom/cron.rdza` and `~/.zlom/queue.rdza` (.rdza format, 0600
+  in a 0700 directory; symlinks rejected, other-owned or
+  group/other-writable state files and scripts rejected). Jobs run
+  without stdin, with a sanitized PATH and the strict guard
+  (`--unsafe` disables it), optionally `--timeout S` (exit 124)
+  and `--sandbox limits` (plus `full` for `--script`; unavailable
+  means a clear error, never a silent downgrade). Adding a job
+  starts nothing in the background — the daemon/worker is opt-in.
+- Error notifications: `notify on|off|status|send|test|log`,
+  `notify run -- COMMAND`, and `watch --notify-on-error`. Off by
+  default (opt-in; `ZLOM_NOTIFY=1/0` overrides). A failed cron or
+  queue job appends to `~/.zlom/notifications.log` (0600), rings
+  the terminal bell, and shows a desktop notification via a
+  trusted `notify-send` or `termux-notification` when available;
+  `--no-notify` on a job disables it for that job.

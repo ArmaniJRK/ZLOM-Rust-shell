@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Automation (`src/automation.rs`): `cron` builtin and CLI
+  (cyclic jobs: `--every`, 5-field crontab-style schedules
+  with lists/ranges/steps and names, `@daily`-style aliases,
+  `run-due`, `--detach/--stop` daemon), `queue` (sequential
+  task queue: priorities, `--retries`/`--retry-delay`,
+  pending/running/done/failed/cancelled statuses,
+  `--detach/--stop` worker), and `notify` (opt-in error
+  notifications: `~/.zlom/notifications.log`, terminal bell,
+  `notify-send`/`termux-notification`; `notify run --
+  COMMAND`, `watch --notify-on-error`). State in
+  `~/.zlom/cron.rdza`/`queue.rdza`/`notify.rdza` (.rdza
+  format, 0600/0700, no symlinks, own files/scripts only,
+  flock, atomic writes); jobs run with a sanitized PATH,
+  the strict guard, and optional `--timeout` and
+  `--sandbox limits|full` (full only for `--script`).
+
 - Android tools in ZLOM and COLA: `android`/`flash`/`serial`
   builtins and `cola android|flash|serial|usb` (adb/fastboot,
   heimdall, usb_modeswitch, putty/plink, picocom), device

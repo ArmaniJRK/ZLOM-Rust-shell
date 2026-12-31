@@ -1,0 +1,30 @@
+# Changelog
+
+## 0.1.0
+
+- ZLOM-USB: nowy program zarządzania urządzeniami USB, rdzeń Rust
+  + rdzeń MOULD obok (wzorzec swapsrv, zależność `../mould`
+  i `../../Translations`, komenda `zlom-usb mould check|info|emit|run`).
+- Lista urządzeń z `/sys/bus/usb/devices` wzbogacona o nazwy
+  z `lsusb`, gdy jest w PATH (`list [--removable|--storage|--android]`),
+  `info <selektor>` (nazwa sysfs, vid:pid, bus:dev, numer seryjny,
+  /dev/...), `block` (nośniki removable/USB z /sys/class/block
+  i /proc/mounts), wyjście `--json`.
+- Wykrywanie Android ADB / fastboot / Heimdall (Samsung download)
+  i modemów modeswitch po VID:PID, napisach i interfejsach
+  (FF/42/01, FF/42/03): `detect`, `tools` (lsusb/udisksctl/
+  usb_modeswitch/adb/fastboot/heimdall/eject/lsblk). Bez flashowania.
+- Mount/umount/eject nośników removable przez udisksctl
+  (eject: power-off, awaryjnie `eject`) z potwierdzeniem wpisaniem
+  urządzenia albo `--yes`, `--dry-run`; bez terminala i bez `--yes`
+  odmowa.
+- Helper `modeswitch`: znane modemy Huawei/ZTE/Alcatel/Qualcomm/
+  Sony/Sierra dostają swoją flagę usb_modeswitch, nieznane wymagają
+  `--message-content HEX`, `--config PLIK` albo `--eject`.
+- `format --fs ext4|vfat|exfat|ntfs [--label ...]`: tylko nośnik
+  removable/USB, odmontowany, `--confirm-device /dev/...` zgodne
+  co do znaku z urządzeniem plus ręczne wpisanie `FORMAT /dev/...`;
+  samo `--yes` nie wystarcza. Dysk systemowy i krytyczne punkty
+  montowania odrzucane zawsze.
+- `-h`/`--help`, `--version`, man/zlom-usb.1, README i CHANGELOG
+  PL+EN, Cargo.toml + Cargo.rdza, przykład examples/usb.mould.

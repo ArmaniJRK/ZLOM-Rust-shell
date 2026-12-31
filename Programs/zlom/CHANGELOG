@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Automatyzacja (`src/automation.rs`): builtiny i CLI `cron`
+  (zadania cykliczne: `--every`, harmonogram 5-polowy jak
+  crontab z listami/zakresami/krokami i nazwami, aliasy
+  `@daily` itd., `run-due`, daemon `--detach/--stop`),
+  `queue` (kolejka sekwencyjna: priorytety, `--retries`/
+  `--retry-delay`, statusy pending/running/done/failed/
+  cancelled, worker `--detach/--stop`) i `notify`
+  (powiadomienia o błędach opt-in: log
+  `~/.zlom/notifications.log`, dzwonek, `notify-send`/
+  `termux-notification`; `notify run -- KOMENDA`,
+  `watch --notify-on-error`). Stan `~/.zlom/cron.rdza`/
+  `queue.rdza`/`notify.rdza` w formacie .rdza (0600/0700,
+  bez symlinków, tylko własne pliki/skrypty, flock, zapis
+  atomowy); zadania z oczyszczonym PATH, strażnikiem
+  ścisłym, opcjonalnym `--timeout` i `--sandbox
+  limits|full` (full tylko dla `--script`).
+
 - Builtiny `android`/`flash`/`serial`: adb/fastboot
   (android-tools), heimdall, usb_modeswitch, putty/plink,
   picocom/minicom/screen; wykrywanie urządzeń i trybów USB,

@@ -138,6 +138,7 @@ w `serial plink`.
 | ZLOM / COLA | `heimdall` | flash Samsung (download mode, PIT) |
 | ZLOM / COLA | `usb_modeswitch`, `lsusb` (usbutils) | przełączanie modemów USB, lista USB |
 | ZLOM / COLA | `plink`/`putty`, `picocom`/`minicom`/`screen` | SSH i terminal serial |
+| COLA | `e2fsprogs` (mke2fs/debugfs) | tylko obrazy ext4: `cola img --fs ext4`, `rdza install` obrazu ext4; FAT/ISO natywnie |
 | COLA | `cargo-apk` + Android SDK/NDK | `cola apk build/check` (APK w Rust); `cola apk install/run` dokłada `adb` |
 | COLA | `make`, `cmake` (+ `ninja`), `npm`/`node`, `gradle`, `python3` | backendy budowania cudzych projektów |
 | RDZA | `bzip2`, `xz`, `zstd`, `lz4` | archiwa `.tar.bz2/.xz/.zst/.lz4` i pojedyncze pliki |

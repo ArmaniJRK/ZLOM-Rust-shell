@@ -1,0 +1,28 @@
+# Changelog
+
+## 0.1.0
+
+- ZLOM-AI: nowy program offline'owego lokalnego asystenta, rdzeń
+  Rust + rdzeń MOULD obok (wzorzec swapsrv, zależność `../mould` i
+  `../../Translations`, komenda `zlom-ai mould check|info|emit|run`).
+- Domyślnie zero sieci i zero telemetrii: odpowiedzi z lokalnej bazy
+  wiedzy i reguł PL/EN (`ask`, `chat`), uczciwy fallback poza bazą,
+  opcjonalny lokalny plik wiedzy użytkownika (`--knowledge-file`,
+  linie `fraza => odpowiedź`).
+- `explain command`: rozbicie komendy powłoki (program, flagi,
+  argumenty, potoki, przekierowania) i ostrzeżenia o groźnych
+  wzorcach (rm -rf, curl | sh, dd na urządzenie, mkfs, chmod 777,
+  git push --force, fork bomba). Nic nie jest wykonywane.
+- `suggest`: podpowiedzi następnych komend z kontekstu błędu
+  i markerów bieżącego katalogu; `doctor [--probe]`: diagnostyka
+  lokalna (sieć/ollama, model, wiedza, historia, rdzeń MOULD).
+- Opcjonalna ollama tylko po jawnej konfiguracji i tylko loopback
+  (`--ollama http://127.0.0.1:11434`, `--ollama-model`); inne adresy
+  odrzucane przed połączeniem, localhost bez DNS. Opcjonalny lokalny
+  plik modelu (`--model-file`) walidowany i raportowany przez
+  doctor; inferencję robi lokalna ollama (brak wbudowanego silnika).
+- Historia lokalna `~/.zlom-ai/history.rdza` (0600, katalog 0700,
+  ostatnie 1000 wpisów, symlink odrzucany), `--no-history`,
+  `history [ile]|clear`. Wyjście `--json`, aliasy PL, `-h`/`--help`,
+  `--version`, man/zlom-ai.1, README i CHANGELOG PL+EN,
+  Cargo.toml + Cargo.rdza, przykład examples/asystent.mould.

@@ -1,0 +1,25 @@
+.TH ZLOM-USB 1 "2026-12-30" "zlom-usb 0.1.0" "ZLOM"
+.SH NAZWA
+zlom\-usb \- zarządzanie USB ZLOM\-USB
+.SH SKŁADNIA
+.B zlom-usb list|info|block|detect
+.br
+.B zlom-usb mount|umount|eject|modeswitch
+.br
+.B zlom-usb format --confirm-device /dev/...
+.br
+.SH OPIS
+USB z sysfs, mount/eject/modeswitch, wykrywanie adb/fastboot/heimdall, format tylko removable z potwierdzeniem.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+pomoc
+.TP
+.B \-\-json
+JSON
+.SH ŚRODOWISKO
+ZLOM_USB_SYSFS
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), swapsrv(1), translate(1), mouldc(1), zlom\-edit(1), zlom\-proc(1), zlom\-db(1), zlom\-dev(1), zlom\-ai(1)

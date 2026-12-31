@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- New programs: zlom-edit, zlom-proc, zlom-db, zlom-dev,
+  zlom-ai, zlom-usb (Rust+MOULD cores, -h, man, PL+EN);
+  ZLOM automation cron/queue/notify; autonomous wrapper
+  modules via SWAPSRV (docs/wrappers.en.md).
+
+- COLA disk images: `cola img build` FAT16/FAT32 natively in
+  Rust (VFAT) and ext4 via mke2fs, MBR table, `--bootable` with
+  a bootloader or stub; `cola iso build` ISO9660+Joliet natively,
+  El Torito BIOS/UEFI; `cola img|iso verify|info` with structure
+  and SHA-256 (.sha256 file); `rdza install` installs .img/.iso
+  contents. Docs: cola-images.md (+EN).
+
 - Hardening of all applications + Windows polish: ZLOM relative
   PATH/mux guest/plugins/flash confirm/sandbox fds/session env;
   RDZA/COLA native-builder sandbox, build.rs directives, module

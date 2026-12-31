@@ -1,0 +1,15 @@
+# Manifest modułu wrappera (zlom wrapper run zlom-edit).
+# Format i protokół: docs/wrappers.md. Rejestracja w SWAPSRV jako
+# artefakt wrapper-zlom-edit, IPC: wrapper-ipc-<temat>.
+wrapper {
+    name = "zlom-edit"
+    version = "0.1.0"
+    description = "Edytor tekstu/kodu ZLOM (rdzeń Rust + MOULD)"
+    command = ["zlom-edit"]
+    capabilities = ["edit", "files", "highlight"]
+    publish = ["zlom-edit.events"]
+    subscribe = ["zlom-edit.open"]
+    autonomous = true
+    restart = "never"
+    heartbeat_secs = 15
+}

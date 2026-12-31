@@ -7,6 +7,7 @@
 
 mod android;
 mod arith;
+mod automation;
 mod audit;
 mod backup;
 mod builtins;
@@ -38,6 +39,7 @@ mod theme;
 mod tools;
 mod translate_cmd;
 mod tui;
+mod wrapper;
 
 use shell::Shell;
 use std::io::IsTerminal;
@@ -122,10 +124,30 @@ fn real_main(args: &[String]) -> i32 {
             let mut err = std::io::stderr();
             backup::cmd_backup(None, &args[1..], &mut out, &mut err)
         }
+        Some("cron") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            automation::cmd_cron(None, &args[1..], &mut out, &mut err)
+        }
+        Some("queue") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            automation::cmd_queue(None, &args[1..], &mut out, &mut err)
+        }
+        Some("notify") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            automation::cmd_notify(None, &args[1..], &mut out, &mut err)
+        }
         Some("sysmon") => {
             let mut out = std::io::stdout();
             let mut err = std::io::stderr();
             tools::cmd_sysmon(&args[1..], &mut out, &mut err)
+        }
+        Some("wrapper") => {
+            let mut out = std::io::stdout();
+            let mut err = std::io::stderr();
+            wrapper::run_cli(&args[1..], &mut out, &mut err)
         }
         Some("mux-daemon") => match (args.get(1), args.get(2)) {
             (Some(name), Some(cwd)) => mux::run_daemon_opts(
@@ -255,6 +277,18 @@ fn print_help() {
     println!("Narzędzia: zlom doctor [--json] [--fix] | watch <ścieżka> --exec KOMENDA");
     println!("           zlom session list|save|restore|mux <nazwa> | sysmon [--json] [--top]");
     println!("           zlom backup create [nazwa] [--keep N] | list | restore <nazwa> [--force]");
+    println!("Moduły:    zlom wrapper list|run|status|stop|restart <moduł> | discover");
+    println!("                        autonomiczne programy (zlom-edit/-proc/-db/-dev/-ai/-usb)");
+    println!("                        rejestracja/heartbeat/IPC przez SWAPSRV, fallback lokalny");
+    println!("Automatyzacja: cron add --every 5m|--schedule \"0 9 * * mon-fri\" [--script PLIK] -- KOMENDA");
+    println!("           cron list|show|run|enable|disable|remove <id|nazwa> | run-due [--dry-run]");
+    println!("           cron daemon [--interval S] [--detach|--stop] | status  (~/.zlom/cron.rdza 0600)");
+    println!("           queue add [--priority N] [--retries N] [--script PLIK] -- KOMENDA");
+    println!("           queue list|show|cancel|retry|remove <id|nazwa> | run [--once|--max N]");
+    println!("           queue worker [--interval S] [--detach|--stop] | clear | status (~/.zlom/queue.rdza)");
+    println!("           notify on|off|status|send|test|log | notify run -- KOMENDA");
+    println!("                        powiadomienia o błędach zadań (opt-in; dzwonek, notify-send,");
+    println!("                        ~/.zlom/notifications.log); watch --notify-on-error też powiadamia.");
     println!("                        snapshoty sesji/configu/pluginów (~/.zlom/backups, SHA-256)");
     println!("(manifest plugin.rdza, Python/Rust/native, uprawnienia i sandbox).");
     println!("  zlom mux new <nazwa> [katalog] [-d] | mux attach <nazwa> | mux list | mux windows <nazwa> | mux kill <nazwa>");

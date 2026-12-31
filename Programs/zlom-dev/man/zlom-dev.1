@@ -1,0 +1,46 @@
+.TH ZLOM-DEV 1 "2026-12-31" "zlom-dev 0.1.0" "ZLOM"
+.SH NAZWA
+zlom-dev \- centrum deweloperskie ZLOM: git, Rust/COLA, RDZA, doctor, MOULD
+.SH SKŁADNIA
+.B zlom-dev [--json] [--dir KATALOG] <KOMENDA> [OPCJE]
+.br
+.B zlom-dev info|doctor
+.br
+.B zlom-dev git status|log [-n N]|branch [NAZWA]|diff [--staged]
+.br
+.B zlom-dev git add <ŚCIEŻKA...>|commit -m WIADOMOŚĆ
+.br
+.B zlom-dev git pull [REMOTE [GAŁĄŹ]]|push --yes [REMOTE [GAŁĄŹ]]
+.br
+.B zlom-dev build|test|check|fmt|clippy [ARGUMENTY...]
+.br
+.B zlom-dev rdza search <TEKST...>|info <PAKIET>|install --yes <PAKIET...>
+.br
+.B zlom-dev cola build|test|apk|img|iso|doctor [ARGUMENTY...]
+.br
+.B zlom-dev mould check|info|emit|run <PLIK.mould>
+.br
+.B zlom-dev mould translate <JĘZYK> <PLIK.mould>
+.SH OPIS
+zlom-dev wykrywa projekt od bieżącego katalogu w górę po Cola.rdza, Cargo.rdza albo Cargo.toml i zbiera codzienną pracę deweloperską w jednym miejscu: bezpieczne wrappery git, budowanie Rusta przez cola (gdy dostępna) albo cargo, integrację RDZA i COLA (apk/img/iso), diagnostykę doctor oraz rdzeń MOULD obok rdzenia Rust.
+.SH BEZPIECZEŃSTWO
+git push i rdza install wymagają jawnego \-\-yes; bez niego nic nie jest wysyłane ani instalowane. Destrukcyjne komendy git (reset, clean, checkout, restore, rebase, merge, stash i podobne) nie są wystawiane. git pull działa tylko \-\-ff\-only, push bez \-\-force.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+krótka pomoc, kod wyjścia 0
+.TP
+.B \-V, \-\-version
+wersja
+.TP
+.B \-\-json
+wynik jako JSON (przed komendą albo po niej dla info/doctor/git/rdza/mould)
+.TP
+.B \-\-dir KATALOG, \-C KATALOG
+katalog startowy wykrywania projektu
+.SH ŚRODOWISKO
+ZLOM_DEV_GIT, ZLOM_DEV_COLA, ZLOM_DEV_CARGO, ZLOM_DEV_RDZA \- ścieżka narzędzia; pusta wartość wyłącza narzędzie.
+.SH KODY WYJŚCIA
+0 sukces, 1 błąd narzędzia albo doctor FAIL, 2 błąd użycia albo odmowa bezpieczeństwa.
+.SH ZOBACZ TAKŻE
+zlom(1), rdza(1), cola(1), mouldc(1), swapsrv(1)

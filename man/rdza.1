@@ -4,6 +4,8 @@ rdza \- menedżer pakietów RDZA
 .SH SKŁADNIA
 .B rdza install|remove|update|upgrade [pakiety]
 .br
+.B rdza install ./\fIplik.img\fR|./\fIplik.iso\fR
+.br
 .B rdza repo list|add|remove|enable|disable
 .br
 .B rdza module search|install|publish|sign|verify
@@ -13,7 +15,7 @@ rdza \- menedżer pakietów RDZA
 .B rdza ffi info|call|gen \fIdeskryptor.rdza\fR
 .br
 .SH OPIS
-RDZA instaluje pakiety i moduły z repozytoriów (main, testing, lokalne SWAPSRV, mirror) z priorytetami, transportem Tor/HTTPS i weryfikacją podpisów. Obsługuje archiwa .deb/.tar/.zip/.rpm/.apk i inne, snapshoty, audyt, Module Registry i Universal FFI. Manifest pakietu: rdza.rdza.
+RDZA instaluje pakiety i moduły z repozytoriów (main, testing, lokalne SWAPSRV, mirror) z priorytetami, transportem Tor/HTTPS i weryfikacją podpisów. Obsługuje archiwa .deb/.tar/.zip/.rpm/.apk i obrazy dyskowe .img/.iso budowane przez cola img/iso (FAT/ISO9660 natywnie, ext4 przez debugfs), snapshoty, audyt, Module Registry i Universal FFI. Manifest pakietu: rdza.rdza.
 .SH OPCJE
 .TP
 .B \-h, \-\-help

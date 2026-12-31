@@ -1,0 +1,11 @@
+manifest {
+    name = "zlom-db-przyklad"
+}
+mould Wpis {
+    id: int;
+    wartosc: int;
+}
+fn main[] {
+    let w = Wpis[1, 42];
+    print[w.id + w.wartosc];
+}

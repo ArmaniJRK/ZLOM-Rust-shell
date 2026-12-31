@@ -1,0 +1,19 @@
+[package]
+name = "zlom-proc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "ZLOM-PROC process manager: /proc listing, tree, top snapshot, signals, priorities, user services; Rust core + MOULD core"
+license = "MIT"
+
+[lib]
+name = "zlom_proc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zlom-proc"
+path = "src/main.rs"
+
+[dependencies]
+translations = { path = "../../Translations" }
+mould = { path = "../mould" }

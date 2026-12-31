@@ -1,0 +1,11 @@
+manifest {
+    name = "zlom-usb-przyklad"
+}
+mould Urzadzenie {
+    vid: int;
+    pid: int;
+}
+fn main[] {
+    let u = Urzadzenie[6353, 53261];
+    print[u.vid + u.pid];
+}

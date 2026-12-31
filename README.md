@@ -1,5 +1,3 @@
-[English](https://gitlab.com/c4hwdp-group/ZLOM-Rust-shell/-/blob/main/README.en.md)
-
 # ZLOM — powłoka w Rust
 
 ZLOM to powłoka w stylu bash/sh, w całości napisana w Rust.
@@ -27,6 +25,23 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   w kodzie, manifest `.rdza` w źródle
 - `Programs/swapsrv` — SWAPSRV, dwukierunkowy serwer modułów
   (put/get), nikto-audyt i burp proxy-audyt własnego serwera.
+- `Programs/zlom-edit` — ZLOM-EDIT, edytor tekstu i kodu TUI,
+  kolorowanie składni wielu języków, integracja MOULD i Rust.
+- `Programs/zlom-proc` — ZLOM-PROC, menedżer procesów: drzewo,
+  priorytety nice/renice, kontrola usług.
+- `Programs/zlom-db` — ZLOM-DB, lokalna baza: konfiguracja,
+  historia operacji, rejestr usług, dane aplikacji.
+- `Programs/zlom-dev` — ZLOM-DEV, centrum programistyczne: git,
+  kompilacja i testy Rust, diagnostyka, integracja RDZA/COLA.
+- `Programs/zlom-ai` — ZLOM-AI, offline lokalny asystent,
+  opcjonalna lokalna ollama tylko loopback.
+- `Programs/zlom-usb` — ZLOM-USB, zarządzanie urządzeniami USB,
+  mount/eject/modeswitch, wykrywanie adb/fastboot/heimdall.
+- Automatyzacja ZLOM: `cron` zadania cykliczne, `queue` kolejki
+  zadań, `notify` powiadomienia o błędach (opt-in).
+- Moduły wrapper: nowe programy uruchamiane autonomicznie przez
+  `zlom wrapper run <moduł>`, rejestracja/heartbeat/IPC przez
+  SWAPSRV, fallback lokalny. Docs: docs/wrappers.md (+EN).
 - Małe funkcje po polowaniu na błędy: `zlom doctor --fix`
   (configi/katalogi/uprawnienia/martwe sockety mux), `cola watch`
   (przebudowa przy zmianie plików), instalacja .deb/.tar z
@@ -106,7 +121,7 @@ Ed25519 (`key add <plik.pub>`, trust full/marginal), `audit
 Każdy program ma krótką pomoc `-h` / `--help` (kod wyjścia 0):
 `zlom`, `rdza`, `cola`, `swapsrv`, `translate`, `mouldc` oraz
 56 programów język2język (`py2rust`, `mould2py`, ...).
-Strony man (sekcja 1) dla wszystkich 62 programów są w `man/*.1`,
+Strony man (sekcja 1) dla wszystkich programów są w `man/*.1`,
 generowane przez `scripts/gen-man.py`. Instalacja:
 
 ```sh
@@ -490,7 +505,6 @@ natywnie, z sumami SHA256 i install.sh):
 `scripts/build-arm64-release.sh`, opis w
 [docs/arm64-release.md](docs/arm64-release.md).
 
-<img width="1600" height="900" alt="logo Mould" src="https://github.com/user-attachments/assets/3ac2869d-aeca-4bb3-854d-72be57e550b6" />
 
 ## Dwa rdzenie: Rust i MOULD
 

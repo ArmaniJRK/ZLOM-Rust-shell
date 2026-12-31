@@ -1,0 +1,24 @@
+# Changelog
+
+## 0.1.0
+
+- ZLOM-DEV: centrum deweloperskie, rdzeń Rust + rdzeń MOULD
+  obok (`mould_core`, wzorzec swapsrv; zależności `../mould`,
+  `../../Translations`), komenda `mould check|info|emit|run`
+  i `mould translate <język>`.
+- Wykrywanie projektu w górę katalogów: Cola.rdza, Cargo.rdza,
+  Cargo.toml (legacy OdRdza.rdza); `info` i `doctor`
+  (manifesty i ich rozjazdy, układ, README/CHANGELOG/man,
+  git: gałąź i brudne wpisy, wersje narzędzi, builder).
+- Git wrappery: status/log/branch/diff/add/commit/pull
+  (--ff-only)/push; push tylko z jawnym `--yes`, bez --force;
+  destrukcyjne komendy git niedostępne.
+- build/test/check/fmt/clippy przez cola, gdy dostępna,
+  inaczej cargo; jawne skróty `cola build|test|apk|img|iso|...`
+  bez cichego fallbacku.
+- RDZA: search/info/doctor/list oraz install tylko z `--yes`.
+- `--json` dla info/doctor/git/rdza/cola/build/mould info,
+  `--dir/-C`, `-h/--help`, `-V/--version`, man/zlom-dev.1.
+- Nadpisanie narzędzi env ZLOM_DEV_GIT/COLA/CARGO/RDZA
+  (pusta wartość wyłącza narzędzie); testy z fałszywymi
+  narzędziami i tymczasowym repo git.

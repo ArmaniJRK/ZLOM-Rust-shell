@@ -1,0 +1,18 @@
+manifest {
+    name = "zlom-proc"
+    permissions = fs_read
+}
+mould Proces {
+    pid: int;
+    ppid: int;
+    nice: int;
+    rss_kb: int;
+}
+mould Usluga {
+    pid: int;
+    aktywna: int;
+}
+fn main[] {
+    let p = Proces[100, 1, 0, 2048];
+    print[p.pid + p.rss_kb];
+}

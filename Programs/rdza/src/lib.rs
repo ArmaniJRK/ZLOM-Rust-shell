@@ -11,6 +11,7 @@ pub mod crates;
 pub mod descriptor;
 pub mod ffi;
 pub mod format;
+pub mod image;
 pub mod meth;
 pub mod module_registry;
 pub mod mould_core;
