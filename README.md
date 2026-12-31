@@ -1,4 +1,4 @@
-[ENGLISH](https://gitlab.com/c4hwdp-group/ZLOM-Rust-shell/-/blob/main/CHANGELOG.en.md?ref_type=heads)
+[English](https://gitlab.com/c4hwdp-group/ZLOM-Rust-shell/-/blob/main/README.en.md)
 
 # ZLOM — powłoka w Rust
 
