@@ -1,0 +1,26 @@
+# Changelog
+
+## 0.1.0
+
+- CX80 — język x8: kuma wszystko, pisze wszystko. Nowy program
+  Programs/cx80: jeden program ze składnią wymieszaną między
+  8 językami (rust, mould, python, kotlin, node, c, cpp, ruby),
+  jedna przestrzeń nazw, rdzeń Rust + rdzeń MOULD, -h, man, PL+EN.
+- Frontend pomieszanej składni: print wszystkich smaków,
+  przypisania let/var/val/const/samo, funkcje fn/def/function/fun
+  i C, if/while/for w blokach {}, wcięciach i end, nawiasy ()
+  i [] wymienne, komentarze #, //, /* */, interpolacje
+  f-string/${}/#{}/$x/println!/printf, listy, len, input().
+  Duplikat funkcji w jednej przestrzeni = BLOCK.
+- Pakiet Cx80.rdza z modułami-fragmentami albo jeden plik .cx80
+  (z sekcjami @jezyk albo bez); init z 8 modułami i prawdziwie
+  pomieszanym przyklad.cx80.
+- Strażnik zlom-ai: check/guard (audyt, capability, mapa składni,
+  konsultacja explain command, --require-ai, --watch z logiem
+  ~/.cx80/guard.log), werdykty OK/WARN/BLOCK.
+- build/run: jeden binarny program przez kanoniczny Python
+  i Translations do Rusta; emit do każdego z 8 języków;
+  syntax pokazuje mapę składni; pack/unpack/verify .cx80.rdza
+  z SHA-256.
+- Skrypty język2język Translations i translate bez zmian;
+  CX80 korzysta z biblioteki Translations.

@@ -1,0 +1,8 @@
+# Rdzeń MOULD programu CX80: cx80 mould check|info|emit|run
+mould Straznik {
+    jezyki: int;
+}
+fn main[] {
+    let s = Straznik[8];
+    print[s.jezyki];
+}

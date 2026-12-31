@@ -1,5 +1,3 @@
-[English](https://gitlab.com/c4hwdp-group/ZLOM-Rust-shell/-/blob/main/README.en.md)
-
 # ZLOM — powłoka w Rust
 
 ZLOM to powłoka w stylu bash/sh, w całości napisana w Rust.
@@ -39,6 +37,12 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   opcjonalna lokalna ollama tylko loopback.
 - `Programs/zlom-usb` — ZLOM-USB, zarządzanie urządzeniami USB,
   mount/eject/modeswitch, wykrywanie adb/fastboot/heimdall.
+- `Programs/cx80` — CX80, język x8: kuma wszystko, pisze
+  wszystko. Składnia wymieszana między 8 językami w jednym
+  programie i jednej przestrzeni nazw, strażnik zlom-ai
+  (check/guard), emit do każdego języka, mapa składni.
+  Docs: docs/cx80.md (+EN). Skrypty język2język Translations
+  i translate zostają bez zmian.
 - Automatyzacja ZLOM: `cron` zadania cykliczne, `queue` kolejki
   zadań, `notify` powiadomienia o błędach (opt-in).
 - Moduły wrapper: nowe programy uruchamiane autonomicznie przez

@@ -1,0 +1,52 @@
+.TH CX80 1 "2026-12-31" "cx80 0.1.0" "ZLOM"
+.SH NAZWA
+cx80 \- CX80, język x8: kuma wszystko, pisze wszystko
+.SH SKŁADNIA
+.B cx80 init NAZWA
+.br
+.B cx80 check|guard [sciezka] [--json] [--require-ai]
+.br
+.B cx80 syntax [sciezka]
+.br
+.B cx80 build|run [sciezka]
+.br
+.B cx80 emit <jezyk> [sciezka]
+.br
+.B cx80 pack|unpack|verify ...
+.br
+.B cx80 mould check|info|emit|run plik.mould
+.SH OPIS
+Jeden program ze składnią wymieszaną między 8 językami ZLOM
+(rust, mould, python, kotlin, node, c, cpp, ruby), jedna
+przestrzeń nazw. Zmienna z Pythona widoczna w linii Rusta/MOULD/
+Ruby/Node, funkcja z jednej składni wywoływalna inną, nawiasy
+() i [] wymienne, bloki {}, wcięcia albo end. Pakiet Cx80.rdza
+albo pomieszany plik .cx80. Strażnik zlom-ai: check/guard audytuje
+capability i konsultuje znaleziska przez explain command;
+--require-ai blokuje bez strażnika. Build składa jeden binarny
+program przez Translations do Rusta; emit wypisuje program czystą
+składnią wybranego języka; syntax pokazuje mapę składni.
+Skrypty język2język Translations i translate zostają bez zmian.
+.SH OPCJE
+.TP
+.B \-h, \-\-help
+pomoc
+.TP
+.B \-\-json
+raport check jako JSON (z mapą składni)
+.TP
+.B \-\-require\-ai
+bez binarki zlom-ai werdykt BLOCK
+.TP
+.B \-\-watch, \-\-once, \-\-interval SEK
+strażnik po zmianach plików, log ~/.cx80/guard.log
+.TP
+.B \-\-force
+run: świadome ominięcie BLOCK; init/unpack: nadpisanie
+.SH ŚRODOWISKO
+CX80_ZLOM_AI_BIN, CX80_RUSTC
+.SH KODY WYJŚCIA
+check/guard: 0 OK, 1 WARN, 2 BLOCK. run: kod programu, BLOCK = 2.
+Reszta: 0 sukces, 1 błąd, 2 błąd użycia.
+.SH ZOBACZ TAKŻE
+zlom(1), zlom\-ai(1), rdza(1), cola(1), translate(1), mouldc(1)

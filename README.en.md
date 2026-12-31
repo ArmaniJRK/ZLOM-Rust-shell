@@ -1,5 +1,3 @@
-[Polish](https://gitlab.com/c4hwdp-group/ZLOM-Rust-shell/-/blob/main/README.md)
-
 # ZLOM — a shell in Rust
 
 ZLOM is a bash/sh-like shell written entirely in Rust.
@@ -39,6 +37,12 @@ offline anywhere cargo runs (Linux, Termux).
   diagnostics, RDZA/COLA integration.
 - `Programs/zlom-ai` — ZLOM-AI offline local assistant.
 - `Programs/zlom-usb` — ZLOM-USB USB device management.
+- `Programs/cx80` — CX80, the x8 language: gets everything,
+  writes everything. Syntax mixed between 8 languages in one
+  program and one namespace, zlom-ai guardian (check/guard),
+  emit to every language, syntax map. Docs: docs/cx80.en.md.
+  Translations language2language scripts and translate stay
+  unchanged.
 - ZLOM automation: `cron`, `queue`, `notify` error notifications.
 - Wrapper modules via SWAPSRV: `zlom wrapper run <module>`,
   registration/heartbeat/IPC, local fallback. Docs: docs/wrappers.en.md.

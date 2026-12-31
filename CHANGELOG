@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- CX80 — język x8: kuma wszystko, pisze wszystko. Nowy program
+  Programs/cx80: składnia wymieszana między 8 językami (rust,
+  mould, python, kotlin, node, c, cpp, ruby) w jednym programie
+  i jednej przestrzeni nazw, pakiet Cx80.rdza / plik .cx80,
+  strażnik zlom-ai (check/guard, capability, --require-ai,
+  --watch), build/run jednego binarnego programu, emit do
+  każdego języka, mapa składni, pack/unpack/verify .cx80.rdza.
+  Wrapper cx80, man, docs/cx80.md (+EN), temat wiedzy zlom-ai.
+  Skrypty język2język Translations i translate bez zmian.
+
 - Nowe programy: zlom-edit, zlom-proc, zlom-db, zlom-dev,
   zlom-ai, zlom-usb (rdzenie Rust+MOULD, -h, man, PL+EN);
   automatyzacja ZLOM cron/queue/notify; moduły wrapper

@@ -2,6 +2,10 @@
 
 ## 0.1.0
 
+- Temat wiedzy CX80 (język x8): `zlom-ai ask "czym jest CX80?"`
+  odpowiada, że to pakiet wszystkich języków w jednym programie,
+  a zlom-ai jest jego strażnikiem (cx80 check/guard).
+
 - ZLOM-AI: nowy program offline'owego lokalnego asystenta, rdzeń
   Rust + rdzeń MOULD obok (wzorzec swapsrv, zależność `../mould` i
   `../../Translations`, komenda `zlom-ai mould check|info|emit|run`).

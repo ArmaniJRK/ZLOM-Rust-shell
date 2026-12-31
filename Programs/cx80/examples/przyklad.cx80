@@ -1,0 +1,27 @@
+# CX80 — język x8: kuma wszystko, pisze wszystko
+# Skladnia wymienia sie miedzy jezykami, jedna przestrzen nazw.
+
+def dodaj(a, b):
+    return a + b
+
+# python ustawia
+x = 20
+// rust doklada, funkcja z pythona wywolana skladnia MOULD
+let y = dodaj[x, 22];
+print[y]
+console.log(y)
+puts y
+printf("C: %d\n", y)
+System.out.println(y)
+std::cout << y << std::endl;
+println!("{}", dodaj(3, 39))
+/* kotlin i python tez */
+val z = y + 0
+println("kotlin: $z")
+print(f"python: {z}")
+if y > 40
+    puts "ruby: y wieksze od 40"
+end
+for i in 0..3 {
+    print[i]
+}
