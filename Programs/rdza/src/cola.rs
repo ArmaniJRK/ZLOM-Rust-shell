@@ -139,6 +139,10 @@ pub enum Route {
     Chimera(Vec<String>),
     Maltego(Vec<String>),
     Doctor(Vec<String>),
+    Android(Vec<String>),
+    Flash(Vec<String>),
+    Serial(Vec<String>),
+    Usb(Vec<String>),
     Watch(Vec<String>),
     Help(Option<String>),
     InstallAlias,
@@ -224,6 +228,10 @@ pub fn route(args: &[String], project: ProjectKind) -> Route {
     let rest = &args[1..];
     match cmd {
         "doctor" => return Route::Doctor(rest.to_vec()),
+        "android" => return Route::Android(rest.to_vec()),
+        "flash" => return Route::Flash(rest.to_vec()),
+        "serial" => return Route::Serial(rest.to_vec()),
+        "usb" => return Route::Usb(rest.to_vec()),
         "watch" => return Route::Watch(rest.to_vec()),
         "chimera" => return Route::Chimera(rest.to_vec()),
         "maltego" => return Route::Maltego(rest.to_vec()),
@@ -462,9 +470,18 @@ KOMENDY MAKE / DESKRYPTORA Cola.rdza:
   cola <CEL> [CEL...]      cel z Makefile
   cola -C KATALOG | -f PLIK | -j N | VAR=wartość
 
-APK W RUST (cargo-apk):
+APK W RUST (cargo-apk + adb z android-tools):
   cola apk build|check|install|run
+  cola apk install [-s SERIAL] [--dry-run] [PLIK.apk]
+  cola apk run [-s SERIAL] [--activity AKTYWNOŚĆ] [--dry-run]
   cola build --apk         skrót
+  cola android tools|devices|install|shell|logcat|reboot|push|pull
+  cola flash devices|info|PARTYCJA OBRAZ [--confirm SERIAL] [--dry-run]
+  cola flash heimdall PARTYCJA OBRAZ|pit
+  cola serial list|open [PORT] [BAUD]|plink HOST|--serial PORT
+  cola usb [switch -v VID -p PID]  lsusb / usb_modeswitch
+  Flash tylko własnego urządzenia, z potwierdzeniem serialem;
+  unlock/FRP/erase odrzucane. Instalacja: rdza install android-tools
 
 MODUŁY:
   cola doctor [--offline]  toolchain: rustc/cargo/rustfmt/clippy/
@@ -513,9 +530,18 @@ MAKE / Cola.rdza DESCRIPTOR COMMANDS:
   cola <TARGET>...         Makefile target
   cola -C DIR | -f FILE | -j N | VAR=value
 
-APK IN RUST (cargo-apk):
+APK IN RUST (cargo-apk + adb from android-tools):
   cola apk build|check|install|run
+  cola apk install [-s SERIAL] [--dry-run] [FILE.apk]
+  cola apk run [-s SERIAL] [--activity ACTIVITY] [--dry-run]
   cola build --apk         shortcut
+  cola android tools|devices|install|shell|logcat|reboot|push|pull
+  cola flash devices|info|PARTITION IMAGE [--confirm SERIAL] [--dry-run]
+  cola flash heimdall PARTITION IMAGE|pit
+  cola serial list|open [PORT] [BAUD]|plink HOST|--serial PORT
+  cola usb [switch -v VID -p PID]  lsusb / usb_modeswitch
+  Flash own device only, serial confirmation; unlock/FRP/erase
+  rejected. Install: rdza install android-tools
 
 MODULES:
   cola doctor [--offline]  toolchain: rustc/cargo/rustfmt/clippy/
@@ -676,13 +702,29 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
     // cargo i bez Cargo.toml; --compat-cargo generuje Cargo.toml
     // i deleguje do cargo (legacy opt-in).
     if crate::native::is_native_project(&root)
-        && matches!(
-            rest.first().map(String::as_str),
-            Some("build" | "check" | "test" | "run" | "clean" | "doc" | "fmt" | "clippy" | "bench")
-        )
+        && (rest.is_empty()
+            || matches!(
+                rest.first().map(String::as_str),
+                Some(
+                    "build"
+                        | "check"
+                        | "test"
+                        | "run"
+                        | "clean"
+                        | "doc"
+                        | "fmt"
+                        | "clippy"
+                        | "bench"
+                )
+            ))
         && !rest.iter().any(|a| a == "--apk")
     {
-        let code = crate::native::native_command(&root, &rest[0], &rest[1..])?;
+        let (cmd, cmd_args): (&str, &[String]) = if rest.is_empty() {
+            ("build", &[])
+        } else {
+            (&rest[0], &rest[1..])
+        };
+        let code = crate::native::native_command(&root, cmd, cmd_args)?;
         if code >= 0 {
             return Ok(code);
         }
@@ -708,6 +750,10 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
             apk_command_root(&apk_args, &root).map(|()| 0)
         }
         Route::Doctor(extra) => crate::native::doctor_command(&root, &extra),
+        Route::Android(extra) => crate::android_tools::android_command(&root, &extra),
+        Route::Flash(extra) => crate::android_tools::flash_command(&root, &extra),
+        Route::Serial(extra) => crate::android_tools::serial_command(&root, &extra),
+        Route::Usb(extra) => crate::android_tools::usb_command(&root, &extra),
         Route::Watch(extra) => watch_command(&root, &extra),
         Route::Chimera(extra) => {
             let mut a = extra;
@@ -721,7 +767,16 @@ pub fn cola_command(args: &[String]) -> Result<i32, String> {
                 || std::env::var("LANG")
                     .map(|l| l.starts_with("en"))
                     .unwrap_or(false);
-            if topic.as_deref() == Some("watch") {
+            if matches!(
+                topic.as_deref(),
+                Some("android" | "flash" | "serial" | "usb" | "apk")
+            ) {
+                if english {
+                    println!("{}", crate::android_tools::ANDROID_HELP_EN);
+                } else {
+                    println!("{}", crate::android_tools::ANDROID_HELP_PL);
+                }
+            } else if topic.as_deref() == Some("watch") {
                 if english {
                     println!("{}", crate::watch::WATCH_HELP_EN);
                 } else {
@@ -870,6 +925,79 @@ pub fn apk_command(args: &[String]) -> Result<(), String> {
 
 pub fn apk_command_root(args: &[String], root: &Path) -> Result<(), String> {
     let action = args.first().map(String::as_str).unwrap_or("build");
+    // install/run: opcje android-tools (-s/--serial, --dry-run,
+    // --activity, opcjonalny gotowy .apk) zdejmujemy przed cargo-apk.
+    if matches!(action, "install" | "run") {
+        let raw = &args[1..];
+        let mut activity: Option<String> = None;
+        let mut filtered: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == "--activity" {
+                activity = Some(
+                    raw.get(i + 1)
+                        .ok_or("cola apk run: --activity wymaga wartości")?
+                        .clone(),
+                );
+                i += 2;
+            } else if let Some(v) = raw[i].strip_prefix("--activity=") {
+                activity = Some(v.to_string());
+                i += 1;
+            } else {
+                filtered.push(raw[i].clone());
+                i += 1;
+            }
+        }
+        let opts = crate::android_tools::parse_opts(&filtered)?;
+        // Gotowy .apk jako pierwszy argument pozycyjny: bez builda.
+        let given_apk = opts
+            .rest
+            .first()
+            .filter(|a| a.ends_with(".apk"))
+            .map(PathBuf::from);
+        let apk = match &given_apk {
+            Some(apk) => {
+                if !root.join(apk).is_file() && !apk.is_file() {
+                    return Err(format!("cola apk {action}: brak pliku {}", apk.display()));
+                }
+                apk.clone()
+            }
+            None => {
+                if !is_apk_project(root) {
+                    return Err(
+                        "cola apk: brak sekcji [package.metadata.android] w Cargo.toml                          (patrz examples/cola-apk) albo podaj gotowy PLIK.apk"
+                            .into(),
+                    );
+                }
+                if opts.dry_run {
+                    println!("[cola:apk] cargo apk build --release (dry-run)");
+                    root.join("target/release/apk/app.apk")
+                } else {
+                    run_tool("cargo", &["apk", "build", "--release"], root)?;
+                    find_apk(root)
+                        .ok_or("cola apk: nie znaleziono pliku .apk w target/ po buildzie")?
+                }
+            }
+        };
+        let code = crate::android_tools::adb_install(root, &apk, &opts)?;
+        if code != 0 {
+            return Err(format!(
+                "cola apk {action}: adb install zakończył się kodem {code}"
+            ));
+        }
+        if action == "run" {
+            let activity = activity
+                .or_else(|| crate::android_tools::apk_activity(root))
+                .ok_or(
+                    "cola apk run: nie znam aktywności; podaj --activity pakiet/.MainActivity",
+                )?;
+            let code = crate::android_tools::adb_start(root, &activity, &opts)?;
+            if code != 0 {
+                return Err(format!("cola apk run: adb shell am start kod {code}"));
+            }
+        }
+        return Ok(());
+    }
     let extra: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     if !is_apk_project(root) {
         return Err(
@@ -889,13 +1017,6 @@ pub fn apk_command_root(args: &[String], root: &Path) -> Result<(), String> {
     match action {
         "build" => run("cargo", with_extra(&["apk", "build", "--release"])),
         "check" => run("cargo", with_extra(&["apk", "check"])),
-        "run" => run("cargo", with_extra(&["apk", "run", "--release"])),
-        "install" => {
-            run("cargo", with_extra(&["apk", "build", "--release"]))?;
-            let apk = find_apk(root)
-                .ok_or("cola apk: nie znaleziono pliku .apk w target/ po buildzie")?;
-            run_tool("adb", &["install", "-r", &apk.to_string_lossy()], root)
-        }
         other => Err(format!(
             "usage: cola apk <build|check|install|run> [--dir KATALOG] (nieznana akcja: {other})"
         )),
@@ -1329,5 +1450,28 @@ mod tests {
             route(&args(&["deps"]), proj(true, false, false)),
             Route::Descriptor("deps".into(), Vec::new())
         );
+    }
+
+    #[test]
+    fn android_flash_serial_usb_routes() {
+        let p = proj(false, false, false);
+        assert_eq!(
+            route(&args(&["flash", "boot", "boot.img", "--dry-run"]), p),
+            Route::Flash(args(&["boot", "boot.img", "--dry-run"]))
+        );
+        assert_eq!(
+            route(&args(&["android", "devices"]), p),
+            Route::Android(args(&["devices"]))
+        );
+        assert_eq!(
+            route(&args(&["serial", "list"]), p),
+            Route::Serial(args(&["list"]))
+        );
+        assert_eq!(
+            route(&args(&["usb", "switch", "-v", "12d1"]), p),
+            Route::Usb(args(&["switch", "-v", "12d1"]))
+        );
+        assert!(HELP_PL.contains("cola flash") && HELP_EN.contains("cola flash"));
+        assert!(HELP_PL.contains("cola serial") && HELP_EN.contains("cola serial"));
     }
 }

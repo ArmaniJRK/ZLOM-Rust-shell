@@ -80,12 +80,27 @@ another user by token: read-only guest, owner by socket UID.
 Windows and PTY panes, per-cell SGR colors, scrollback (1000
 lines, `ZLOM_MUX_SCROLLBACK`), Ctrl-B [ copy mode (k/j/h/l,
 v select, y copy via OSC 52, PgUp/PgDn, g/G, q), Ctrl-B ]
-paste, SGR mouse (click focus, wheel scroll, drag selects),
+paste, SGR 1006 mouse and touch (click focus, wheel scroll,
+drag selects, dragging a border resizes the pane, clicking a
+window on the status bar selects it, double-click a pane zooms,
+vertical swipe pages),
 alternate screen for full-screen programs, wide Unicode chars.
 Prefix Ctrl-B: %/" split, o next pane, x close, c new window,
 n/p, 0-9, , rename, & close window, </> move window, d detach.
 Limits: combining marks skipped, restore does not bring back
 processes or scrollback, size follows the smallest owner client.
+
+Mouse and touch: SGR 1006 reports (modes 1000/1002/1006); in
+Termux a tap is a click, a finger drag is a drag, a fast move is
+a swipe, and pinch-zoom is handled by Termux itself (font size),
+never sent to the app. Line editor: click places the cursor
+(also in wrapped lines), drag selects text and copies it via
+OSC 52, double-click/long-press selects a word, wheel and
+up/down swipe walk history, left/right swipe moves by word,
+right click accepts the suggestion. TUI: clickable tabs and
+rows (double-click = Enter), wheel, swipe switches view/page,
+right click = Esc. `ZLOM_MOUSE=0` disables it and restores
+terminal selection (long-press in Termux).
 
 Platforms: tested on Linux x86_64 and Termux aarch64 (Moto G54);
 declared android-arm/arm64, termux-arm, linux-i386; prepared

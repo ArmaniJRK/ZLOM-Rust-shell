@@ -5,6 +5,7 @@
 //!
 //! Tryby: interaktywny REPL, `zlom -c "komenda"`, `zlom skrypt.zlom`.
 
+mod android;
 mod arith;
 mod audit;
 mod backup;
@@ -19,6 +20,7 @@ mod history_file;
 mod i18n;
 mod lexer;
 mod mould_core;
+mod mouse;
 mod mux;
 mod os;
 mod parser;
@@ -248,6 +250,12 @@ fn print_help() {
     println!("przyjmuje, Tab dopełnia,");
     println!("ZLOM_NO_SUGGEST=1 wyłącza), podświetlanie składni (ZLOM_NO_COLOR");
     println!("albo NO_COLOR wyłącza), Ctrl-R = szukanie w historii wstecz.");
+    println!("Mysz i dotyk (SGR 1006, Termux: stuknięcie/przeciągnięcie):");
+    println!("klik stawia kursor, przeciągnięcie zaznacza i kopiuje (OSC 52),");
+    println!("2x klik słowo, kółko/swipe historia, TUI klikalne zakładki,");
+    println!("mux: klik fokus, przeciąganie granicy = rozmiar panelu,");
+    println!("klik okna na pasku statusu, 2x klik panel = zoom.");
+    println!("Wyłączenie: ZLOM_MOUSE=0 (zaznaczanie terminala wraca).");
     println!("Prompt: ZLOM_THEME=plain|color|minimal|atom, prawy prompt z godziną");
     println!("i gałęzią gita (ZLOM_NO_RPROMPT=1 wyłącza).");
     println!("Audyt: ZLOM_AUDIT=1 dopisuje komendy ze znacznikiem czasu do");

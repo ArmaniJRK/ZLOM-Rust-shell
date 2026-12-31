@@ -27,16 +27,26 @@
 //! - Zadania: id/stan/komenda z `shell.jobs`, `r` odświeża przez
 //!   `shell.poll_jobs()`.
 //!
+//! Mysz/dotyk (SGR 1006 z `mouse.rs`, wyłączalne `ZLOM_MOUSE=0`
+//! albo `ZLOM_NO_MOUSE=1`): klik w zakładkę przełącza widok, klik
+//! w wiersz wybiera, podwójny klik/stuknięcie działa jak Enter,
+//! kółko przewija wybór (Shift = strona), swipe góra/dół = strona
+//! wyboru, swipe lewo/prawo = następny/poprzedni widok, prawy klik
+//! działa jak Esc, długie przytrzymanie wiersza wybiera i pokazuje
+//! go w statusie.
+//!
 //! `q`/Esc/Ctrl-C wychodzą z [`TuiAction::None`]; Esc w trybie
 //! szukania najpierw wychodzi z szukania (filtr zostaje, `/` wraca do
 //! edycji zapytania, Ctrl-U je czyści). Terminal (ekran alternatywny,
 //! kursor, tryb kanoniczny) przywraca strażnik przy Drop, więc także
 //! przy błędzie i panice.
 
+use crate::mouse::{self, Gesture, GestureTracker, MouseEvent, MouseKind, SwipeDir};
 use crate::shell::Shell;
 use crate::sys;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// Wynik TUI dla wołającego builtina: nic, wykonaj komendę z historii
 /// albo zmień katalog roboczy powłoki.
@@ -132,6 +142,9 @@ pub enum Key {
     CtrlW,
     /// Zmiana rozmiaru terminala wykryta przy oczekiwaniu na klawisz.
     Resize,
+    /// Zdarzenie myszy/dotyku (SGR 1006); obsługuje je
+    /// [`TuiState::handle_mouse`], bo potrzebuje rozmiaru i czasu.
+    Mouse(MouseEvent),
     Unknown,
 }
 
@@ -159,6 +172,8 @@ pub struct TuiState {
     pub jobs: Vec<JobRow>,
     pub job_selected: usize,
     pub status: String,
+    /// Rozpoznawanie gestów myszy/dotyku (tap/double/swipe/long).
+    gestures: GestureTracker,
 }
 
 impl TuiState {
@@ -177,6 +192,7 @@ impl TuiState {
             jobs,
             job_selected: 0,
             status: "Gotowe.".to_string(),
+            gestures: GestureTracker::new(),
         };
         state.reload_files();
         state
@@ -224,6 +240,10 @@ impl TuiState {
     /// Obsługuje klawisz. Bez IO terminala; jedyny efekt uboczny to
     /// przeładowanie listy plików przy chodzeniu po katalogach.
     pub fn handle_key(&mut self, key: Key) -> KeyOutcome {
+        if matches!(key, Key::Mouse(_)) {
+            // Mysz obsługuje handle_mouse (rozmiar + czas gestów).
+            return KeyOutcome::None;
+        }
         if self.searching {
             return self.handle_search_key(key);
         }
@@ -299,6 +319,146 @@ impl TuiState {
                 Tab::History => KeyOutcome::None,
             },
             _ => KeyOutcome::None,
+        }
+    }
+
+    /// Przełącza widok myszą/dotykiem; wyjście z Historii kończy
+    /// szukanie (jak Tab w trybie szukania).
+    fn switch_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab != Tab::History {
+            self.searching = false;
+        }
+    }
+
+    fn selected(&self) -> usize {
+        match self.tab {
+            Tab::History => self.history_selected,
+            Tab::Files => self.file_selected,
+            Tab::Jobs => self.job_selected,
+        }
+    }
+
+    /// Indeks wpisu listy pod wierszem ekranu `y` (1-based), przy
+    /// układzie i przewijaniu dokładnie jak w [`build_frame`];
+    /// None poza listą albo przy pustej liście.
+    fn row_index_at(&self, y: usize, height: usize) -> Option<usize> {
+        let layout = layout(height);
+        if layout.list_height == 0
+            || y < layout.list_first_row
+            || y >= layout.list_first_row + layout.list_height
+        {
+            return None;
+        }
+        let len = self.list_len();
+        if len == 0 {
+            return None;
+        }
+        let selected = clamp_index(self.selected(), len);
+        let start = scroll_start(Some(selected), layout.list_height);
+        let index = start + (y - layout.list_first_row);
+        (index < len).then_some(index)
+    }
+
+    /// Obsługuje zdarzenie myszy/dotyku przy rozmiarze terminala
+    /// `width`x`height` i czasie monotonicznym `now_ms` (gesty).
+    /// Klik zakładki przełącza widok, klik wiersza wybiera,
+    /// podwójny aktywuje jak Enter, kółko przesuwa wybór o 3
+    /// (Shift o 10), swipe góra/dół o stronę listy, swipe
+    /// lewo/prawo przełącza widok (następny/poprzedni), prawy klik
+    /// działa jak Esc (w szukaniu najpierw je kończy), długie
+    /// przytrzymanie wiersza wybiera i pokazuje go w statusie.
+    pub fn handle_mouse(
+        &mut self,
+        event: MouseEvent,
+        width: usize,
+        height: usize,
+        now_ms: u64,
+    ) -> KeyOutcome {
+        match event.kind() {
+            MouseKind::WheelUp | MouseKind::WheelDown if event.pressed => {
+                let step: isize = if event.shift() { 10 } else { 3 };
+                let delta = if event.kind() == MouseKind::WheelUp {
+                    -step
+                } else {
+                    step
+                };
+                self.move_selection(delta);
+                KeyOutcome::None
+            }
+            MouseKind::WheelLeft if event.pressed => {
+                self.switch_tab(self.tab.prev());
+                KeyOutcome::None
+            }
+            MouseKind::WheelRight if event.pressed => {
+                self.switch_tab(self.tab.next());
+                KeyOutcome::None
+            }
+            MouseKind::Right if event.pressed => {
+                if self.searching {
+                    self.searching = false;
+                    KeyOutcome::None
+                } else {
+                    KeyOutcome::Quit(TuiAction::None)
+                }
+            }
+            MouseKind::Left | MouseKind::Drag => match self.gestures.feed(event, now_ms) {
+                Some(gesture) => self.handle_gesture(gesture, width, height),
+                None => KeyOutcome::None,
+            },
+            _ => KeyOutcome::None,
+        }
+    }
+
+    fn handle_gesture(&mut self, gesture: Gesture, width: usize, height: usize) -> KeyOutcome {
+        match gesture {
+            Gesture::Tap { x, y, double } => {
+                if x > width || y > height {
+                    return KeyOutcome::None;
+                }
+                if y == 1 {
+                    if let Some(tab) = tab_at_x(x, width) {
+                        self.switch_tab(tab);
+                    }
+                    return KeyOutcome::None;
+                }
+                if let Some(index) = self.row_index_at(y, height) {
+                    *self.selected_mut() = index;
+                    if double {
+                        return self.activate();
+                    }
+                }
+                KeyOutcome::None
+            }
+            Gesture::LongPress { x, y } => {
+                if x > width || y > height {
+                    return KeyOutcome::None;
+                }
+                if y == 1 {
+                    if let Some(tab) = tab_at_x(x, width) {
+                        self.switch_tab(tab);
+                    }
+                    return KeyOutcome::None;
+                }
+                if let Some(index) = self.row_index_at(y, height) {
+                    *self.selected_mut() = index;
+                    let (rows, _) = list_rows(self);
+                    if let Some(row) = rows.get(index) {
+                        self.status = format!("Zaznaczono: {row}");
+                    }
+                }
+                KeyOutcome::None
+            }
+            Gesture::Swipe { dir, .. } => {
+                let page = layout(height).list_height.max(1) as isize;
+                match dir {
+                    SwipeDir::Up => self.move_selection(-page),
+                    SwipeDir::Down => self.move_selection(page),
+                    SwipeDir::Left => self.switch_tab(self.tab.next()),
+                    SwipeDir::Right => self.switch_tab(self.tab.prev()),
+                }
+                KeyOutcome::None
+            }
         }
     }
 
@@ -706,20 +866,56 @@ fn list_rows(state: &TuiState) -> (Vec<String>, Option<usize>) {
     }
 }
 
+/// Etykiety zakładek w nagłówku; aktywna w `[...]`, nieaktywna
+/// w spacjach — szerokość ta sama, więc zakresy kliknięć stałe.
+const TAB_LABELS: [(Tab, &str); 3] = [
+    (Tab::History, "1 Historia"),
+    (Tab::Files, "2 Pliki"),
+    (Tab::Jobs, "3 Zadania"),
+];
+
+const HEADER_PREFIX: &str = " ZLOM TUI  ";
+
 fn header_line(state: &TuiState) -> String {
-    let mark = |tab: Tab, label: &str| {
-        if state.tab == tab {
-            format!("[{label}]")
-        } else {
-            format!(" {label} ")
-        }
-    };
-    format!(
-        " ZLOM TUI  {} {} {}",
-        mark(Tab::History, "1 Historia"),
-        mark(Tab::Files, "2 Pliki"),
-        mark(Tab::Jobs, "3 Zadania")
-    )
+    let marks: Vec<String> = TAB_LABELS
+        .iter()
+        .map(|(tab, label)| {
+            if state.tab == *tab {
+                format!("[{label}]")
+            } else {
+                format!(" {label} ")
+            }
+        })
+        .collect();
+    format!("{HEADER_PREFIX}{}", marks.join(" "))
+}
+
+/// Zakresy x (1-based, włącznie) zakładek w wierszu nagłówka,
+/// zgodne z [`header_line`]: prefiks, potem `[etykieta]`/` etykieta `
+/// rozdzielone jedną spacją.
+fn tab_x_ranges() -> Vec<(Tab, std::ops::RangeInclusive<usize>)> {
+    let mut x = HEADER_PREFIX.chars().count() + 1;
+    TAB_LABELS
+        .iter()
+        .map(|(tab, label)| {
+            let width = label.chars().count() + 2;
+            let range = x..=(x + width - 1);
+            x += width + 1;
+            (*tab, range)
+        })
+        .collect()
+}
+
+/// Zakładka pod kolumną `x` nagłówka (None na tytule/spacjach
+/// i poza szerokością terminala, gdzie etykieta jest ucięta).
+fn tab_at_x(x: usize, width: usize) -> Option<Tab> {
+    if x > width {
+        return None;
+    }
+    tab_x_ranges()
+        .into_iter()
+        .find(|(_, range)| range.contains(&x))
+        .map(|(tab, _)| tab)
 }
 
 fn context_line(state: &TuiState) -> String {
@@ -743,15 +939,60 @@ fn context_line(state: &TuiState) -> String {
 
 fn help_line(state: &TuiState) -> &'static str {
     if state.searching {
-        " Szukanie: pisz, strzałki wybierają, Enter wykonuje, Esc kończy szukanie"
+        " Szukanie: pisz, ↑↓ wybierają, Enter wykonuje, Esc/prawy klik kończy"
     } else {
         match state.tab {
-            Tab::History => " Tab/1/2/3 widoki  / szukaj  ↑↓/j/k wybór  Enter wykonaj  q wyjście",
-            Tab::Files => {
-                " Tab/1/2/3 widoki  ↑↓/j/k wybór  Enter cd  Backspace wyżej  r odśwież  q wyjście"
+            Tab::History => {
+                " Tab/1/2/3  / szukaj  ↑↓ wybór  Enter wykonaj  q wyjście  klik 2x/kółko/swipe"
             }
-            Tab::Jobs => " Tab/1/2/3 widoki  ↑↓/j/k wybór  r odśwież  q wyjście",
+            Tab::Files => {
+                " Tab/1/2/3  ↑↓ wybór  Enter cd  Backspace wyżej  r odśwież  q  klik/swipe"
+            }
+            Tab::Jobs => {
+                " Tab/1/2/3  ↑↓ wybór  r odśwież  q wyjście  mysz/dotyk: klik, kółko, swipe"
+            }
         }
+    }
+}
+
+/// Układ klatki przy danej wysokości: nagłówek (wiersz 1),
+/// [kontekst], lista, status, [pomoc]. Współdzielony przez
+/// rysowanie i trafianie myszą/dotykiem w wiersze listy.
+struct Layout {
+    show_context: bool,
+    show_help: bool,
+    /// Pierwszy wiersz listy (1-based).
+    list_first_row: usize,
+    list_height: usize,
+}
+
+fn layout(height: usize) -> Layout {
+    if height <= 1 {
+        return Layout {
+            show_context: false,
+            show_help: false,
+            list_first_row: 2,
+            list_height: 0,
+        };
+    }
+    let show_context = height >= 5;
+    let show_help = height >= 4;
+    let reserved = 1 + usize::from(show_context) + 1 + usize::from(show_help);
+    Layout {
+        show_context,
+        show_help,
+        list_first_row: if show_context { 3 } else { 2 },
+        list_height: height.saturating_sub(reserved),
+    }
+}
+
+/// Początek okna przewijania listy: zaznaczenie zawsze widoczne,
+/// okno przesuwa się dopiero, gdy wybór wyjdzie poza dół
+/// (jak w RDZA).
+fn scroll_start(selected: Option<usize>, list_height: usize) -> usize {
+    match selected {
+        Some(index) if list_height > 0 && index >= list_height => index + 1 - list_height,
+        _ => 0,
     }
 }
 
@@ -768,21 +1009,13 @@ fn build_frame(state: &TuiState, width: usize, height: usize) -> String {
     if height == 1 {
         return lines.join("\r\n");
     }
-    // Układ: nagłówek, [kontekst], lista, status, [pomoc].
-    let show_context = height >= 5;
-    let show_help = height >= 4;
-    let reserved = 1 + usize::from(show_context) + 1 + usize::from(show_help);
-    let list_height = height.saturating_sub(reserved);
-    if show_context {
+    let layout = layout(height);
+    let list_height = layout.list_height;
+    if layout.show_context {
         lines.push(styled_line(&context_line(state), width, LineStyle::Dim));
     }
     let (rows, selected) = list_rows(state);
-    // Przewijanie jak w RDZA: zaznaczenie zawsze widoczne, okno
-    // przesuwa się dopiero, gdy wybór wyjdzie poza dół.
-    let start = match selected {
-        Some(index) if list_height > 0 && index >= list_height => index + 1 - list_height,
-        _ => 0,
-    };
+    let start = scroll_start(selected, list_height);
     for offset in 0..list_height {
         match rows.get(start + offset) {
             Some(row) => {
@@ -806,7 +1039,7 @@ fn build_frame(state: &TuiState, width: usize, height: usize) -> String {
         format!(" {}", state.status)
     };
     lines.push(styled_line(&status, width, LineStyle::Status));
-    if show_help {
+    if layout.show_help {
         lines.push(styled_line(help_line(state), width, LineStyle::Dim));
     }
     lines.truncate(height);
@@ -824,22 +1057,33 @@ fn build_frame(state: &TuiState, width: usize, height: usize) -> String {
 struct TerminalGuard {
     _termios: sys::TermiosGuard,
     active: bool,
+    /// Czy włączyliśmy raporty myszy (trzeba je wyłączyć w Drop).
+    mouse: bool,
 }
 
 impl TerminalGuard {
     fn enter() -> Result<TerminalGuard, String> {
         let termios = sys::TermiosGuard::raw(0)
             .ok_or_else(|| "tui: nie udało się włączyć trybu raw terminala".to_string())?;
+        let mouse = mouse::mouse_enabled(
+            std::env::var("ZLOM_MOUSE").ok().as_deref(),
+            std::env::var("ZLOM_NO_MOUSE").ok().as_deref(),
+        );
         let guard = TerminalGuard {
             _termios: termios,
             active: true,
+            mouse,
         };
-        // Ekran alternatywny, ukryty kursor, czyszczenie.
+        // Ekran alternatywny, ukryty kursor, czyszczenie, mysz/dotyk.
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
-        write!(out, "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J")
-            .and_then(|()| out.flush())
-            .map_err(|e| format!("tui: nie udało się wejść w ekran alternatywny: {e}"))?;
+        write!(
+            out,
+            "\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J{}",
+            if mouse { mouse::MOUSE_ENABLE } else { "" }
+        )
+        .and_then(|()| out.flush())
+        .map_err(|e| format!("tui: nie udało się wejść w ekran alternatywny: {e}"))?;
         Ok(guard)
     }
 }
@@ -849,7 +1093,11 @@ impl Drop for TerminalGuard {
         if self.active {
             let stdout = std::io::stdout();
             let mut out = stdout.lock();
-            let _ = write!(out, "\x1b[0m\x1b[?25h\x1b[?1049l");
+            let _ = write!(
+                out,
+                "{}\x1b[0m\x1b[?25h\x1b[?1049l",
+                if self.mouse { mouse::MOUSE_DISABLE } else { "" }
+            );
             let _ = out.flush();
             self.active = false;
         }
@@ -914,6 +1162,27 @@ fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
         b'[' => {
             if bytes.len() < 2 {
                 return None;
+            }
+            // Raport myszy SGR: `[<b;x;yM/m` (mouse::parse_sgr).
+            if bytes[1] == b'<' {
+                if let Some((event, consumed)) = mouse::parse_sgr(bytes) {
+                    return Some((Key::Mouse(event), consumed));
+                }
+                // Same cyfry/`;` po `[<` = sekwencja jeszcze leci.
+                if bytes[2..]
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || *byte == b';')
+                {
+                    return None;
+                }
+                // Kompletna, ale nieprawidłowa (np. x=0): zużyj do
+                // bajtu końcowego, żeby nie wisieć na niej.
+                let end = bytes[2..]
+                    .iter()
+                    .position(|byte| !byte.is_ascii_digit() && *byte != b';')
+                    .map(|offset| offset + 2)
+                    .unwrap_or(bytes.len() - 1);
+                return Some((Key::Unknown, end + 1));
             }
             // Bajt końcowy CSI to litera albo `~`; parametry to cyfry i `;`.
             let mut end = 1;
@@ -988,7 +1257,9 @@ fn read_key() -> Option<Key> {
             } else {
                 let mut pending: Vec<u8> = Vec::new();
                 let mut key = Key::Unknown;
-                for _ in 0..8 {
+                // Limit musi pomieścić raport myszy SGR
+                // (`[<65;1234;567M` to 15 bajtów po ESC).
+                for _ in 0..32 {
                     match crate::exec::read_fd_byte(0) {
                         Some(next) => {
                             pending.push(next);
@@ -1046,6 +1317,14 @@ fn wait_key(last_size: &mut (usize, usize)) -> Option<Key> {
     }
 }
 
+/// Milisekundy monotoniczne od pierwszego wywołania (czas gestów
+/// myszy/dotyku dla `GestureTracker`).
+fn now_ms() -> u64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 /// Uruchamia TUI na stanie powłoki i zwraca akcję do wykonania przez
 /// wołającego (komenda z historii / zmiana katalogu / nic).
 /// Wymaga tty na stdin i stdout; inaczej błąd po polsku.
@@ -1071,7 +1350,11 @@ pub fn run(shell: &mut Shell) -> Result<TuiAction, String> {
             // EOF na stdin: wychodzimy bez akcji, strażnik sprząta.
             return Ok(TuiAction::None);
         };
-        match state.handle_key(key) {
+        let outcome = match key {
+            Key::Mouse(event) => state.handle_mouse(event, size.0, size.1, now_ms()),
+            key => state.handle_key(key),
+        };
+        match outcome {
             KeyOutcome::Quit(action) => return Ok(action),
             KeyOutcome::RefreshJobs => {
                 let notes = shell.poll_jobs();
@@ -1347,6 +1630,194 @@ mod tests {
         assert_eq!(decode_escape(b"["), None);
         assert_eq!(decode_escape(b"[5"), None);
         assert_eq!(decode_escape(b""), None);
+    }
+
+    fn mouse_ev(button: u16, x: usize, y: usize, pressed: bool) -> MouseEvent {
+        MouseEvent {
+            button,
+            x,
+            y,
+            pressed,
+        }
+    }
+
+    /// Pełne stuknięcie/klik lewym przyciskiem (press+release)
+    /// na terminalu 80x10: nagłówek wiersz 1, kontekst 2, lista od 3.
+    fn tap(state: &mut TuiState, x: usize, y: usize, now_ms: u64) -> KeyOutcome {
+        state.handle_mouse(mouse_ev(0, x, y, true), 80, 10, now_ms);
+        state.handle_mouse(mouse_ev(0, x, y, false), 80, 10, now_ms + 50)
+    }
+
+    fn swipe(
+        state: &mut TuiState,
+        from: (usize, usize),
+        to: (usize, usize),
+        now_ms: u64,
+    ) -> KeyOutcome {
+        state.handle_mouse(mouse_ev(0, from.0, from.1, true), 80, 10, now_ms);
+        state.handle_mouse(mouse_ev(32, to.0, to.1, true), 80, 10, now_ms + 50);
+        state.handle_mouse(mouse_ev(0, to.0, to.1, false), 80, 10, now_ms + 100)
+    }
+
+    #[test]
+    fn mouse_decoding() {
+        assert_eq!(
+            decode_escape(b"[<0;10;5M"),
+            Some((Key::Mouse(mouse_ev(0, 10, 5, true)), 9))
+        );
+        assert_eq!(
+            decode_escape(b"[<0;10;5m"),
+            Some((Key::Mouse(mouse_ev(0, 10, 5, false)), 9))
+        );
+        // Kółko w dół z Shiftem, duże współrzędne.
+        assert_eq!(
+            decode_escape(b"[<69;1234;567M"),
+            Some((Key::Mouse(mouse_ev(69, 1234, 567, true)), 14))
+        );
+        // Niekompletny raport: czekaj na resztę.
+        assert_eq!(decode_escape(b"[<"), None);
+        assert_eq!(decode_escape(b"[<0;10"), None);
+        assert_eq!(decode_escape(b"[<0;10;5"), None);
+        // Kompletny, ale nieprawidłowy: zużyty jako Unknown.
+        assert_eq!(decode_escape(b"[<0;0;5M"), Some((Key::Unknown, 8)));
+    }
+
+    #[test]
+    fn mouse_tab_click() {
+        let mut state = state_with_history();
+        // Zakresy zgodne z header_line: "[1 Historia]" itd.
+        assert_eq!(
+            tab_x_ranges(),
+            vec![
+                (Tab::History, 12..=23),
+                (Tab::Files, 25..=33),
+                (Tab::Jobs, 35..=45),
+            ]
+        );
+        let header: Vec<char> = header_line(&state).chars().collect();
+        assert_eq!(header[11], '[');
+        assert_eq!(header[24], ' ');
+        assert_eq!(tap(&mut state, 29, 1, 0), KeyOutcome::None);
+        assert_eq!(state.tab, Tab::Files);
+        assert_eq!(tap(&mut state, 40, 1, 1000), KeyOutcome::None);
+        assert_eq!(state.tab, Tab::Jobs);
+        assert_eq!(tap(&mut state, 17, 1, 2000), KeyOutcome::None);
+        assert_eq!(state.tab, Tab::History);
+        // Tytuł i spacja między zakładkami nic nie robią.
+        tap(&mut state, 5, 1, 3000);
+        tap(&mut state, 24, 1, 4000);
+        assert_eq!(state.tab, Tab::History);
+        // Klik zakładki kończy szukanie.
+        state.handle_key(Key::Char('/'));
+        assert!(state.searching);
+        tap(&mut state, 29, 1, 5000);
+        assert_eq!(state.tab, Tab::Files);
+        assert!(!state.searching);
+    }
+
+    #[test]
+    fn mouse_row_click_and_double_activate() {
+        let mut state = state_with_history();
+        // Lista od wiersza 3: wiersz 4 to drugi wpis.
+        assert_eq!(tap(&mut state, 10, 4, 0), KeyOutcome::None);
+        assert_eq!(state.history_selected, 1);
+        // Drugie stuknięcie w to samo miejsce = Enter.
+        assert_eq!(
+            tap(&mut state, 10, 4, 150),
+            KeyOutcome::Quit(TuiAction::Execute("Echo Witaj".to_string()))
+        );
+        // Klik w kontekst/status nie wybiera.
+        let mut state = state_with_history();
+        tap(&mut state, 10, 2, 0);
+        tap(&mut state, 10, 9, 1000);
+        assert_eq!(state.history_selected, 0);
+        // Klik poniżej końca listy nic nie robi.
+        tap(&mut state, 10, 8, 2000);
+        assert_eq!(state.history_selected, 0);
+        // Przewinięta lista: klik trafia w widoczny wpis.
+        let mut state = TuiState::new(
+            (0..30).map(|i| format!("komenda-{i}")).collect(),
+            PathBuf::from("/"),
+            Vec::new(),
+        );
+        state.handle_key(Key::End);
+        // Wysokość 10: lista 6 wierszy, okno od 24; wiersz 3 = wpis 24.
+        tap(&mut state, 10, 3, 0);
+        assert_eq!(state.history_selected, 24);
+    }
+
+    #[test]
+    fn mouse_wheel_moves_selection() {
+        let mut state = TuiState::new(
+            (0..30).map(|i| format!("komenda-{i}")).collect(),
+            PathBuf::from("/"),
+            Vec::new(),
+        );
+        // Kółko w dół: +3, z Shiftem: +10, w górę: -3.
+        state.handle_mouse(mouse_ev(65, 10, 5, true), 80, 10, 0);
+        assert_eq!(state.history_selected, 3);
+        state.handle_mouse(mouse_ev(69, 10, 5, true), 80, 10, 10);
+        assert_eq!(state.history_selected, 13);
+        state.handle_mouse(mouse_ev(64, 10, 5, true), 80, 10, 20);
+        assert_eq!(state.history_selected, 10);
+        // Przycięcie do końca listy, release kółka ignorowane.
+        for i in 0..10 {
+            state.handle_mouse(mouse_ev(65, 10, 5, true), 80, 10, 30 + i);
+        }
+        assert_eq!(state.history_selected, 29);
+        state.handle_mouse(mouse_ev(64, 10, 5, false), 80, 10, 100);
+        assert_eq!(state.history_selected, 29);
+    }
+
+    #[test]
+    fn mouse_swipe_tabs_and_selection() {
+        let mut state = TuiState::new(
+            (0..30).map(|i| format!("komenda-{i}")).collect(),
+            PathBuf::from("/"),
+            Vec::new(),
+        );
+        // Swipe w lewo = następny widok, w prawo = poprzedni.
+        swipe(&mut state, (30, 5), (20, 5), 0);
+        assert_eq!(state.tab, Tab::Files);
+        swipe(&mut state, (20, 5), (30, 5), 1000);
+        assert_eq!(state.tab, Tab::History);
+        // Swipe góra/dół = strona listy (wysokość 10, lista 6).
+        state.handle_key(Key::End);
+        assert_eq!(state.history_selected, 29);
+        swipe(&mut state, (10, 8), (10, 3), 2000);
+        assert_eq!(state.history_selected, 23);
+        swipe(&mut state, (10, 3), (10, 8), 3000);
+        assert_eq!(state.history_selected, 29);
+    }
+
+    #[test]
+    fn mouse_right_click_and_long_press() {
+        let mut state = state_with_history();
+        // Prawy klik w szukaniu kończy tylko szukanie, potem wychodzi.
+        state.handle_key(Key::Char('/'));
+        assert_eq!(
+            state.handle_mouse(mouse_ev(2, 10, 5, true), 80, 10, 0),
+            KeyOutcome::None
+        );
+        assert!(!state.searching);
+        // Release prawego przycisku ignorowane.
+        assert_eq!(
+            state.handle_mouse(mouse_ev(2, 10, 5, false), 80, 10, 10),
+            KeyOutcome::None
+        );
+        assert_eq!(
+            state.handle_mouse(mouse_ev(2, 10, 5, true), 80, 10, 20),
+            KeyOutcome::Quit(TuiAction::None)
+        );
+        // Długie przytrzymanie wiersza: wybór + status, bez aktywacji.
+        let mut state = state_with_history();
+        state.handle_mouse(mouse_ev(0, 10, 4, true), 80, 10, 0);
+        assert_eq!(
+            state.handle_mouse(mouse_ev(0, 10, 4, false), 80, 10, 600),
+            KeyOutcome::None
+        );
+        assert_eq!(state.history_selected, 1);
+        assert!(state.status.contains("Echo Witaj"), "{}", state.status);
     }
 
     #[test]

@@ -117,3 +117,47 @@ matching; the same crate version as a normal and a build
 dependency shares one feature set (cargo builds separate
 units); examples (`examples/`) have no build command, so
 dev-dependencies do not cover them.
+
+## Without cargo: tests, targets, features, Cargo.toml
+
+`cola test` like cargo: unit tests of the lib and every bin,
+integration tests `tests/*.rs` and `tests/*/main.rs`,
+doctests (rustdoc --test), examples compiled
+(`examples/*.rs`, `examples/*/main.rs`). Selectors `--lib
+--bins --bin NAME --tests --test NAME --doc --examples
+--example NAME --benches --bench NAME --all-targets
+--no-run --no-fail-fast`, a positional filter and harness
+args after `--` (e.g. `cola test --lib filter --
+--nocapture`). An unknown flag is an error, not a cargo
+delegation. Tests see `CARGO_BIN_EXE_<bin>` for every bin.
+Bin autodiscovery `src/bin/*.rs` and `src/bin/*/main.rs`
+(Translations: translate + 56 programs), built in parallel
+(`COLA_JOBS`). `cola run --bin NAME` / `--example NAME`,
+`cola build --examples/--all-targets`.
+
+Features like cargo: a `features` block with values (other
+features, `dep:name`, `crate/feature`), `--features a,b`,
+`--all-features`, `--no-default-features`; a typo in
+`--features` is an error. `optional` dependencies build only
+when a feature enables them.
+
+A Cargo.toml-only project also builds natively: the manifest
+is read natively ([package]/[lib]/[[bin]]/[dependencies]/
+[dev-dependencies]/[features]/[workspace], version/path/
+features/default-features/optional/package rename), with no
+cargo delegation. Git and per-target dependencies
+(`[target.'cfg(...)'.dependencies]`) are not supported.
+
+Toolchain: `rust-toolchain.toml` upward from the project
+directory selects `~/.rustup/toolchains/<channel>-*/bin/rustc`
+(also rustfmt/rustdoc/clippy-driver), like rustup but without
+cargo or the shim; `COLA_RUSTC` overrides. The cache
+fingerprint includes the rustc version, manifest, build.rs
+and dependency artifact stamps — a toolchain change no
+longer yields E0786 from a stale .rlib. Registry artifacts
+have a stamp cache (rustc/features/target/profile/checksum),
+so a repeated `cola test` does not rebuild the whole graph.
+
+The repo root has a workspace `Cargo.rdza` with all
+projects: `cola test` / `cola build` / bare `cola` at the
+root run over the members; `cola run -p rdza --bin cola`.

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- COLA android-tools: `cola apk install|run` przez adb
+  (cargo-apk build + adb install -r + am start, --activity,
+  -s/--dry-run, gotowy .apk bez builda), `cola android`,
+  `cola flash` fastboot/heimdall z potwierdzeniem serialem,
+  allowlistą partycji i --dry-run (bez unlock/FRP/erase),
+  `cola serial` putty/plink/picocom, `cola usb`
+  usb_modeswitch. Pakiety: repo/android-tools-index.json,
+  deskryptory packages/{heimdall,usb-modeswitch,putty}.
+
+- COLA bez cargo: testy jak w cargo (wszystkie biny, integracja,
+  doctesty, przykłady, selektory, CARGO_BIN_EXE_*), autodiscovery
+  src/bin, feature i optional deps, natywny odczyt Cargo.toml,
+  toolchain z rust-toolchain.toml, fingerprint z wersją rustc,
+  cache rejestru, równoległe binarki (COLA_JOBS).
+
 - Podpisywanie indeksu repo Ed25519: `rdza repo keygen` (para do
   `~/.rdza/keys`, prywatny 0600, odmowa zapisu w drzewie git),
   `rdza repo sign|verify` (pole `signature`, wiązanie z nazwą repo

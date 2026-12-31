@@ -23,7 +23,28 @@
 //! Szerokość znaków liczymy jako 1 na znak (znaki szerokie/łączące
 //! mogą rozjechać kursor — uczciwy limit); sekwencje ANSI nie liczą się
 //! do szerokości (patrz [`visible_width`]).
+//!
+//! Mysz i dotyk (SGR 1006, patrz `mouse.rs`; `ZLOM_MOUSE=0` albo
+//! `ZLOM_NO_MOUSE=1` wyłącza i przywraca zaznaczanie terminala):
+//! klik/stuknięcie stawia kursor, przeciągnięcie zaznacza tekst
+//! (inwersja) i po puszczeniu kopiuje go przez OSC 52, podwójne
+//! stuknięcie zaznacza i kopiuje słowo, długie przytrzymanie
+//! zaznacza słowo, prawy klik przyjmuje podpowiedź albo zaznacza
+//! słowo, kółko przewija historię (z Shift o 5), szybkie
+//! przesunięcie palcem (swipe) góra/dół = historia, lewo/prawo =
+//! ruch o słowo. Wolne przeciągnięcie to zaznaczanie, szybkie
+//! (do 350 ms) to swipe — inaczej zaznaczenie dłuższe niż próg
+//! swipe'a (4 komórki) byłoby niemożliwe. Wiersz promptu znamy
+//! z zapytania CPR (`ESC[6n`) na starcie i po liście dopełnień /
+//! czyszczeniu ekranu; bez odpowiedzi terminala klik liczymy
+//! tylko z kolumny (bez zawijania). Przewinięcie ekranu przez
+//! samą edycję (linia dłuższa niż ekran) może rozjechać wiersz
+//! promptu do następnego zapytania CPR — uczciwy limit.
 
+use crate::mouse::{
+    mouse_enabled, osc52_copy, Gesture, GestureTracker, MouseEvent, MouseKind, SwipeDir,
+    MOUSE_DISABLE, MOUSE_ENABLE,
+};
 use crate::prompt::Theme;
 use crate::shell::Shell;
 use crate::sys;
@@ -70,6 +91,10 @@ pub enum Key {
     /// treść wklejki wstawiamy, nigdy nie wykonujemy po drodze.
     PasteStart,
     PasteEnd,
+    /// Zdarzenie myszy/dotyku (SGR 1006). Obsługuje je
+    /// [`Editor::handle_mouse`] (potrzebuje geometrii terminala),
+    /// nie [`Editor::handle`].
+    Mouse(MouseEvent),
     Unknown,
 }
 
@@ -95,6 +120,21 @@ pub fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
     }
     match bytes[0] {
         b'[' => {
+            // Raport myszy/dotyku SGR: `[<b;x;yM/m`. Niedokończony
+            // (same cyfry i ';') = czekamy na resztę; kompletny,
+            // ale niepoprawny (np. współrzędna 0) spada do ogólnej
+            // obsługi CSI i jest konsumowany jako Unknown.
+            if bytes.starts_with(b"[<") {
+                if let Some((event, consumed)) = crate::mouse::parse_sgr(bytes) {
+                    return Some((Key::Mouse(event), consumed));
+                }
+                if bytes[2..]
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || *byte == b';')
+                {
+                    return None;
+                }
+            }
             // CSI: parametry 0x30-0x3f, pośrednie 0x20-0x2f,
             // bajt końcowy 0x40-0x7e.
             let mut i = 1;
@@ -151,7 +191,8 @@ pub fn decode_escape(bytes: &[u8]) -> Option<(Key, usize)> {
                     Some(127) => Key::Backspace,
                     _ => Key::Unknown,
                 },
-                // Shift-Tab (Z), raporty myszy (M/m), reszta: bez akcji.
+                // Shift-Tab (Z), CPR (R), reszta: bez akcji.
+                // (Mysz SGR obsłużona wyżej, przed ogólnym CSI.)
                 _ => Key::Unknown,
             };
             Some((key, consumed))
@@ -225,6 +266,20 @@ pub struct Editor {
     pub man_completions: crate::suggest::ManCompletions,
     /// Aktywny tryb Ctrl-R, jeśli trwa.
     pub reverse: Option<ReverseSearch>,
+    /// Zaznaczenie myszą/dotykiem: zakres znaków `[start, end)`
+    /// (zawsze start < end). Pisanie/Backspace/Delete je zastępują
+    /// albo kasują; ruch kursora i historia je czyszczą.
+    pub selection: Option<(usize, usize)>,
+    /// Tekst do skopiowania przez OSC 52 po obsłużeniu zdarzenia
+    /// myszy (pętla IO emituje i czyści).
+    pub pending_copy: Option<String>,
+    /// Kotwica przeciągania (pozycja naciśnięcia lewego przycisku).
+    drag_anchor: Option<usize>,
+    /// Czas naciśnięcia (ms monotoniczne wołającego): szybkie
+    /// przesunięcie = swipe, wolne = zaznaczanie.
+    press_started_ms: Option<u64>,
+    /// Rozpoznawanie gestów dotykowych (tap/double/long/swipe).
+    gestures: GestureTracker,
 }
 
 impl Editor {
@@ -239,6 +294,11 @@ impl Editor {
             suggest_commands: Vec::new(),
             man_completions: crate::suggest::ManCompletions::default(),
             reverse: None,
+            selection: None,
+            pending_copy: None,
+            drag_anchor: None,
+            press_started_ms: None,
+            gestures: GestureTracker::new(),
         }
     }
 
@@ -277,6 +337,25 @@ impl Editor {
     fn set_line(&mut self, line: &str) {
         self.buf = line.chars().collect();
         self.pos = self.buf.len();
+        self.selection = None;
+        self.drag_anchor = None;
+    }
+
+    /// Kasuje zaznaczenie (jeśli jest) i stawia kursor na jego
+    /// początku. True, gdy coś skasowano.
+    fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection.take() else {
+            return false;
+        };
+        self.drag_anchor = None;
+        let start = start.min(self.buf.len());
+        let end = end.min(self.buf.len());
+        if start >= end {
+            return false;
+        }
+        self.buf.drain(start..end);
+        self.pos = start;
+        true
     }
 
     /// Obsługuje klawisz. `history` = historia sesji (do góra/dół,
@@ -296,8 +375,29 @@ impl Editor {
                 match_index: None,
                 original: self.line(),
             });
+            self.selection = None;
+            self.drag_anchor = None;
             return Action::None;
         }
+        // Zaznaczenie myszy/dotyku: pisanie je zastępuje,
+        // Backspace/Delete/Ctrl-D kasują tylko je (bez dodatkowego
+        // znaku), wklejka zastępuje je pierwszym znakiem, a każdy
+        // inny klawisz (ruch, historia, Enter...) je czyści.
+        let selection_deleted = match key {
+            Key::Char(_) | Key::Backspace | Key::Delete => self.delete_selection(),
+            Key::CtrlD if self.selection.is_some() => {
+                self.delete_selection();
+                return Action::None;
+            }
+            // Początek wklejki i mysz (handle_mouse) zaznaczenia
+            // nie ruszają.
+            Key::PasteStart | Key::Mouse(_) => false,
+            _ => {
+                self.selection = None;
+                self.drag_anchor = None;
+                false
+            }
+        };
         match key {
             Key::Char(c) => {
                 self.buf.insert(self.pos, c);
@@ -306,14 +406,14 @@ impl Editor {
             }
             Key::Enter => Action::Submit,
             Key::Backspace => {
-                if self.pos > 0 {
+                if !selection_deleted && self.pos > 0 {
                     self.pos -= 1;
                     self.buf.remove(self.pos);
                 }
                 Action::None
             }
             Key::Delete => {
-                if self.pos < self.buf.len() {
+                if !selection_deleted && self.pos < self.buf.len() {
                     self.buf.remove(self.pos);
                 }
                 Action::None
@@ -432,13 +532,227 @@ impl Editor {
                 Action::None
             }
             // CtrlR obsłużony wyżej; CtrlG/Escape poza wyszukiwaniem
-            // nic nie robią; PasteStart/End obsługuje pętla IO.
+            // nic nie robią (Escape czyści zaznaczenie wyżej);
+            // PasteStart/End i Mouse obsługuje pętla IO
+            // (Mouse przez handle_mouse z geometrią terminala).
             Key::CtrlR
             | Key::CtrlG
             | Key::Escape
             | Key::PasteStart
             | Key::PasteEnd
+            | Key::Mouse(_)
             | Key::Unknown => Action::None,
+        }
+    }
+
+    /// Obsługuje zdarzenie myszy/dotyku. `prompt_width` = widoczna
+    /// szerokość promptu, `term_width` = kolumny terminala,
+    /// `prompt_row` = wiersz (1-based), w którym zaczyna się prompt
+    /// (z CPR; None = nieznany, klik liczymy tylko z kolumny, bez
+    /// zawijania i bez odrzucania klików nad promptem),
+    /// `now_ms` = czas monotoniczny wołającego (gesty).
+    /// Kopiowanie zgłasza przez [`Editor::pending_copy`].
+    pub fn handle_mouse(
+        &mut self,
+        event: MouseEvent,
+        prompt_width: usize,
+        term_width: usize,
+        prompt_row: Option<usize>,
+        history: &[String],
+        now_ms: u64,
+    ) -> Action {
+        /// Szybciej niż to (ms) przesunięcie o >= 4 komórki to
+        /// swipe; wolniej to przeciąganie zaznaczenia.
+        const SWIPE_MAX_MS: u64 = 350;
+        self.pos = self.pos.min(self.buf.len());
+        self.tab_pending = false;
+        if self.reverse.is_some() {
+            // W Ctrl-R mysz nic nie robi (prompt wyszukiwania ma
+            // inną geometrię); tracker karmimy, żeby gest nie
+            // „wyciekł” po wyjściu z wyszukiwania.
+            self.gestures.feed(event, now_ms);
+            return Action::None;
+        }
+        let term_width = term_width.max(1);
+        match event.kind() {
+            MouseKind::WheelUp
+            | MouseKind::WheelDown
+            | MouseKind::WheelLeft
+            | MouseKind::WheelRight => {
+                if !event.pressed || event.ctrl() {
+                    // Ctrl+kółko zostawiamy terminalowi (zoom).
+                    return Action::None;
+                }
+                let steps = if event.shift() { 5 } else { 1 };
+                let key = match event.kind() {
+                    MouseKind::WheelUp => Key::Up,
+                    MouseKind::WheelDown => Key::Down,
+                    MouseKind::WheelLeft => Key::WordLeft,
+                    _ => Key::WordRight,
+                };
+                for _ in 0..steps {
+                    self.handle(key, history);
+                }
+                Action::None
+            }
+            MouseKind::Left if event.pressed => {
+                self.gestures.feed(event, now_ms);
+                self.press_started_ms = Some(now_ms);
+                // Klik nad promptem ignorujemy (ale gest może się
+                // jeszcze okazać swipe'em — tracker już nakarmiony).
+                if let Some(pos) =
+                    self.mouse_pos(event.x, event.y, prompt_width, term_width, prompt_row)
+                {
+                    self.pos = pos;
+                    self.selection = None;
+                    self.drag_anchor = Some(pos);
+                } else {
+                    self.drag_anchor = None;
+                }
+                Action::None
+            }
+            MouseKind::Drag if event.pressed && event.button & 0b11 == 0 => {
+                self.gestures.feed(event, now_ms);
+                if let Some(anchor) = self.drag_anchor {
+                    // Przeciągnięcie nad prompt zaznacza do początku
+                    // linii (jak w edytorach graficznych).
+                    let pos = self
+                        .mouse_pos(event.x, event.y, prompt_width, term_width, prompt_row)
+                        .unwrap_or(0);
+                    self.pos = pos;
+                    self.selection = if pos != anchor {
+                        Some((anchor.min(pos), anchor.max(pos)))
+                    } else {
+                        None
+                    };
+                }
+                Action::None
+            }
+            MouseKind::Left => {
+                // Puszczenie lewego przycisku: gest albo koniec
+                // przeciągania zaznaczenia.
+                let gesture = self.gestures.feed(event, now_ms);
+                let duration = self
+                    .press_started_ms
+                    .take()
+                    .map(|started| now_ms.saturating_sub(started))
+                    .unwrap_or(0);
+                self.drag_anchor = None;
+                match gesture {
+                    Some(Gesture::Swipe { dir, .. }) if duration <= SWIPE_MAX_MS => {
+                        self.selection = None;
+                        let key = match dir {
+                            SwipeDir::Up => Key::Up,
+                            SwipeDir::Down => Key::Down,
+                            SwipeDir::Left => Key::WordLeft,
+                            SwipeDir::Right => Key::WordRight,
+                        };
+                        self.handle(key, history);
+                    }
+                    Some(Gesture::Tap { x, y, double: true }) => {
+                        if let Some(pos) =
+                            self.mouse_pos(x, y, prompt_width, term_width, prompt_row)
+                        {
+                            if self.select_word_at(pos) {
+                                self.copy_selection();
+                            }
+                        }
+                    }
+                    Some(Gesture::LongPress { x, y }) => {
+                        if let Some(pos) =
+                            self.mouse_pos(x, y, prompt_width, term_width, prompt_row)
+                        {
+                            self.select_word_at(pos);
+                        }
+                    }
+                    // Pojedyncze stuknięcie (kursor postawiony przy
+                    // naciśnięciu), wolne przeciągnięcie i puszczenie
+                    // bez gestu: zaznaczenie, jeśli jest, kopiujemy.
+                    _ => self.copy_selection(),
+                }
+                Action::None
+            }
+            MouseKind::Right if event.pressed => {
+                // Prawy klik: przyjmij ducha podpowiedzi, a gdy go
+                // nie ma, zaznacz słowo pod kursorem myszy.
+                if self.accept_suggestion(history) {
+                    self.selection = None;
+                    self.drag_anchor = None;
+                } else if let Some(pos) =
+                    self.mouse_pos(event.x, event.y, prompt_width, term_width, prompt_row)
+                {
+                    self.pos = pos;
+                    self.select_word_at(pos);
+                }
+                Action::None
+            }
+            // Środkowy przycisk, puszczenia prawego/środkowego,
+            // przeciąganie innym przyciskiem: bez akcji.
+            _ => Action::None,
+        }
+    }
+
+    /// Pozycja w linii dla komórki terminala (x, y 1-based).
+    /// Linia zawija się co `term_width` kolumn, więc pozycja to
+    /// `wiersz_względny * term_width + (x - 1) - prompt_width`,
+    /// przycięta do długości linii; klik w prompt = początek.
+    /// None = klik nad wierszem promptu (ignorujemy). Bez znanego
+    /// `prompt_row` liczymy tylko z kolumny.
+    fn mouse_pos(
+        &self,
+        x: usize,
+        y: usize,
+        prompt_width: usize,
+        term_width: usize,
+        prompt_row: Option<usize>,
+    ) -> Option<usize> {
+        let row_offset = match prompt_row {
+            Some(row) => y.checked_sub(row)?,
+            None => 0,
+        };
+        let raw = row_offset
+            .saturating_mul(term_width.max(1))
+            .saturating_add(x.saturating_sub(1));
+        Some(raw.saturating_sub(prompt_width).min(self.buf.len()))
+    }
+
+    /// Zaznacza słowo (ciąg nie-białych znaków) przy pozycji `pos`;
+    /// klik tuż za słowem albo na końcu linii zaznacza słowo przed
+    /// kursorem. Kursor ląduje na końcu zaznaczenia.
+    /// True, gdy zaznaczono.
+    fn select_word_at(&mut self, pos: usize) -> bool {
+        let is_space = |c: char| matches!(c, ' ' | '\t' | '\n');
+        let mut index = pos.min(self.buf.len());
+        if index == self.buf.len() || is_space(self.buf[index]) {
+            if index > 0 && !is_space(self.buf[index - 1]) {
+                index -= 1;
+            } else {
+                self.selection = None;
+                return false;
+            }
+        }
+        let mut start = index;
+        while start > 0 && !is_space(self.buf[start - 1]) {
+            start -= 1;
+        }
+        let mut end = index + 1;
+        while end < self.buf.len() && !is_space(self.buf[end]) {
+            end += 1;
+        }
+        self.selection = Some((start, end));
+        self.pos = end;
+        true
+    }
+
+    /// Zgłasza zaznaczenie do skopiowania (OSC 52 w pętli IO).
+    /// Zaznaczenie zostaje — pisanie je zastąpi, ruch wyczyści.
+    fn copy_selection(&mut self) {
+        if let Some((start, end)) = self.selection {
+            let start = start.min(self.buf.len());
+            let end = end.min(self.buf.len());
+            if start < end {
+                self.pending_copy = Some(self.buf[start..end].iter().collect());
+            }
         }
     }
 
@@ -884,6 +1198,8 @@ pub fn apply_completion(editor: &mut Editor, ctx: &CompletionContext) -> Option<
 }
 
 fn replace_word(editor: &mut Editor, start: usize, replacement: &str) {
+    editor.selection = None;
+    editor.drag_anchor = None;
     let tail: Vec<char> = editor.buf[editor.pos..].to_vec();
     editor.buf.truncate(start);
     editor.buf.extend(replacement.chars());
@@ -1299,12 +1615,29 @@ fn redraw(
         shell.get_var("NO_COLOR"),
         shell.get_var("ZLOM_NO_COLOR"),
     );
-    let rendered = if color {
-        highlight_themed(&line, ctx, theme, mode)
-    } else {
-        line.clone()
+    // Zaznaczenie myszy/dotykiem rysujemy inwersją (ESC[7m) na
+    // czystej linii — podświetlanie składni pod inwersją i tak
+    // byłoby nieczytelne, a segmenty ANSI utrudniłyby overlay.
+    let rendered = match editor.selection {
+        Some((start, end)) if start < end => {
+            let chars: Vec<char> = line.chars().collect();
+            let start = start.min(chars.len());
+            let end = end.min(chars.len());
+            format!(
+                "{}\x1b[7m{}\x1b[27m{}",
+                chars[..start].iter().collect::<String>(),
+                chars[start..end].iter().collect::<String>(),
+                chars[end..].iter().collect::<String>()
+            )
+        }
+        _ if color => highlight_themed(&line, ctx, theme, mode),
+        _ => line.clone(),
     };
-    let ghost = sanitize_display(&editor.suggestion(&shell.history).unwrap_or_default());
+    let ghost = if editor.selection.is_some() {
+        String::new()
+    } else {
+        sanitize_display(&editor.suggestion(&shell.history).unwrap_or_default())
+    };
     let _ = write!(stdout, "\r\x1b[K{prompt}{rendered}");
     if !ghost.is_empty() {
         // Duch: atom = komentarzowy szary kursywą, inaczej dim.
@@ -1410,6 +1743,89 @@ fn read_paste(editor: &mut Editor, history: &[String]) {
     }
 }
 
+/// Parsuje odpowiedź CPR po ESC: `[wiersz;kolumnaR` (1-based).
+/// Zwraca wiersz kursora; None = to nie CPR.
+fn parse_cpr(bytes: &[u8]) -> Option<usize> {
+    let inner = bytes.strip_prefix(b"[")?.strip_suffix(b"R")?;
+    let (row, _col) = std::str::from_utf8(inner).ok()?.split_once(';')?;
+    row.parse().ok().filter(|row| *row > 0)
+}
+
+/// Wiersz promptu z wiersza kursora: kursor stoi za promptem
+/// i `pos` znakami linii, zawijanej co `term_width` kolumn
+/// (odroczone zawijanie: pełny wiersz to jeszcze ten sam wiersz).
+fn prompt_row_from_cursor(
+    cursor_row: usize,
+    prompt_width: usize,
+    pos: usize,
+    term_width: usize,
+) -> usize {
+    let offset = (prompt_width + pos).saturating_sub(1) / term_width.max(1);
+    cursor_row.saturating_sub(offset).max(1)
+}
+
+/// Pyta terminal o pozycję kursora (CPR, `ESC[6n`) i zwraca jego
+/// wiersz. Czeka najwyżej ~80 ms; brak odpowiedzi = None (klik
+/// myszy liczymy wtedy tylko z kolumny). Bajty wpisane z
+/// wyprzedzeniem, które przyjdą przed odpowiedzią, odkładamy do
+/// `pending_input` w kolejności — pętla IO przetworzy je potem
+/// jak zwykły wpis, nic nie ginie.
+fn query_cursor_row(
+    out: &mut dyn Write,
+    pending_input: &mut std::collections::VecDeque<u8>,
+) -> Option<usize> {
+    let _ = write!(out, "\x1b[6n");
+    let _ = out.flush();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+    // Bieżąca sekwencja escape kandydująca na CPR.
+    let mut seq: Vec<u8> = Vec::new();
+    while std::time::Instant::now() < deadline {
+        if !sys::poll_readable(0, 10) {
+            continue;
+        }
+        let Some(byte) = crate::exec::read_fd_byte(0) else {
+            break;
+        };
+        if seq.is_empty() {
+            if byte == 0x1b {
+                seq.push(byte);
+            } else {
+                pending_input.push_back(byte);
+            }
+            continue;
+        }
+        seq.push(byte);
+        if seq.len() == 2 {
+            if byte != b'[' {
+                // Alt+klawisz wpisany z wyprzedzeniem: odłóż całość.
+                pending_input.extend(seq.drain(..));
+            }
+            continue;
+        }
+        if (0x40..=0x7e).contains(&byte) {
+            // Bajt końcowy CSI: CPR albo inna sekwencja z wyprzedzeniem.
+            if byte == b'R' {
+                if let Some(row) = parse_cpr(&seq[1..]) {
+                    return Some(row);
+                }
+            }
+            pending_input.extend(seq.drain(..));
+        } else if seq.len() > 32 {
+            pending_input.extend(seq.drain(..));
+        }
+    }
+    pending_input.extend(seq);
+    None
+}
+
+/// Następny bajt wpisu: najpierw odłożone przy zapytaniu CPR,
+/// potem stdin.
+fn next_input_byte(pending_input: &mut std::collections::VecDeque<u8>) -> Option<u8> {
+    pending_input
+        .pop_front()
+        .or_else(|| crate::exec::read_fd_byte(0))
+}
+
 /// Czyta jedną fizyczną linię edytorem raw (bez prawego promptu).
 #[allow(dead_code)]
 pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
@@ -1420,7 +1836,8 @@ pub fn read_line_raw(prompt: &str, shell: &Shell) -> ReadResult {
 /// Zakłada, że stdin to tty. Przywraca termios przed powrotem (komendy
 /// działają w trybie kanonicznym, Ctrl-C/Ctrl-Z znów są sygnałami).
 /// Zmienne sterujące czytamy z powłoki: ZLOM_NO_SUGGEST=1,
-/// ZLOM_NO_COLOR / NO_COLOR (obecność wyłącza podświetlanie).
+/// ZLOM_NO_COLOR / NO_COLOR (obecność wyłącza podświetlanie),
+/// ZLOM_MOUSE=0 / ZLOM_NO_MOUSE=1 (wyłącza mysz/dotyk).
 pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell) -> ReadResult {
     let Some(_guard) = sys::TermiosGuard::raw(0) else {
         // Brak trybu raw (Windows albo nie-tty): zwykłe czytanie
@@ -1451,11 +1868,45 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
         }
     }
     let _paste_guard = PasteGuard;
+    // Mysz/dotyk (SGR 1006) na czas edycji linii; wyłączamy przy
+    // każdym wyjściu (Drop), żeby komendy i zaznaczanie terminala
+    // działały normalnie. ZLOM_MOUSE=0 / ZLOM_NO_MOUSE=1 wyłącza.
+    let mouse_on = mouse_enabled(shell.get_var("ZLOM_MOUSE"), shell.get_var("ZLOM_NO_MOUSE"));
+    struct MouseGuard(bool);
+    impl Drop for MouseGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                print!("{MOUSE_DISABLE}");
+                let _ = std::io::stdout().flush();
+            }
+        }
+    }
+    let _mouse_guard = MouseGuard(mouse_on);
     let _ = write!(out, "\x1b[?2004h");
+    if mouse_on {
+        let _ = write!(out, "{MOUSE_ENABLE}");
+    }
     redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
+    // Geometria do klików: szerokość ostatniej linii promptu
+    // i wiersz promptu z CPR (kursor stoi na początku linii).
+    // Bez odpowiedzi prompt_row = None (klik tylko z kolumny).
+    let prompt_width = visible_width(prompt.rsplit('\n').next().unwrap_or(prompt));
+    let term_width = || {
+        sys::terminal_width(1)
+            .or_else(|| sys::terminal_width(0))
+            .unwrap_or(80)
+    };
+    let mut pending_input: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    let mut prompt_row = if mouse_on {
+        query_cursor_row(&mut out, &mut pending_input)
+            .map(|row| prompt_row_from_cursor(row, prompt_width, editor.pos, term_width()))
+    } else {
+        None
+    };
+    let started = std::time::Instant::now();
     let mut pending: Vec<u8> = Vec::new();
     loop {
-        let Some(byte) = crate::exec::read_fd_byte(0) else {
+        let Some(byte) = next_input_byte(&mut pending_input) else {
             let _ = writeln!(out);
             return ReadResult::Eof;
         };
@@ -1477,13 +1928,17 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
                 // Sekwencja escape albo goły ESC (anuluje Ctrl-R).
                 // Terminale wysyłają sekwencję w całości, więc krótki
                 // poll odróżnia goły ESC od początku sekwencji.
-                if !sys::poll_readable(0, 30) {
+                // Bajty odłożone przy CPR są już w kolejce — wtedy
+                // sekwencja na pewno nie jest gołym ESC.
+                if pending_input.is_empty() && !sys::poll_readable(0, 30) {
                     Key::Escape
                 } else {
                     pending.clear();
                     let mut key = Key::Unknown;
-                    for _ in 0..32 {
-                        match crate::exec::read_fd_byte(0) {
+                    // Limit z zapasem na raport myszy SGR
+                    // (`[<64;9999;9999M` to 15 bajtów po ESC).
+                    for _ in 0..64 {
+                        match next_input_byte(&mut pending_input) {
                             Some(next) => {
                                 pending.push(next);
                                 if let Some((decoded, _)) = decode_escape(&pending) {
@@ -1511,7 +1966,7 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
                     0
                 };
                 for _ in 0..needed {
-                    if let Some(next) = crate::exec::read_fd_byte(0) {
+                    if let Some(next) = next_input_byte(&mut pending_input) {
                         bytes.push(next);
                     }
                 }
@@ -1526,7 +1981,23 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
             redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
             continue;
         }
-        match editor.handle(key, &shell.history) {
+        let action = match key {
+            Key::Mouse(event) => editor.handle_mouse(
+                event,
+                prompt_width,
+                term_width(),
+                prompt_row,
+                &shell.history,
+                started.elapsed().as_millis() as u64,
+            ),
+            _ => editor.handle(key, &shell.history),
+        };
+        // Kopiowanie zaznaczenia do schowka terminala (OSC 52).
+        if let Some(text) = editor.pending_copy.take() {
+            let _ = write!(out, "{}", osc52_copy(&text));
+            let _ = out.flush();
+        }
+        match action {
             Action::Submit => {
                 // Ostatnie rysowanie bez ducha i prawego promptu,
                 // żeby w scrollbacku została sama komenda.
@@ -1549,13 +2020,27 @@ pub fn read_line_raw_rprompt(prompt: &str, rprompt: Option<&str>, shell: &Shell)
             Action::ClearScreen => {
                 let _ = write!(out, "\x1b[H\x1b[2J");
                 redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
+                // Prompt wylądował w innym wierszu: zapytaj CPR
+                // jeszcze raz (bez odpowiedzi = wiersz nieznany).
+                if mouse_on {
+                    prompt_row = query_cursor_row(&mut out, &mut pending_input).map(|row| {
+                        prompt_row_from_cursor(row, prompt_width, editor.pos, term_width())
+                    });
+                }
             }
             Action::Complete => {
-                if let Some(candidates) = apply_completion(&mut editor, &ctx) {
+                let listed = apply_completion(&mut editor, &ctx);
+                if let Some(candidates) = &listed {
                     let _ = writeln!(out);
                     let _ = writeln!(out, "{}", candidates.join("  "));
                 }
                 redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color);
+                // Lista kandydatów przesunęła prompt w dół.
+                if mouse_on && listed.is_some() {
+                    prompt_row = query_cursor_row(&mut out, &mut pending_input).map(|row| {
+                        prompt_row_from_cursor(row, prompt_width, editor.pos, term_width())
+                    });
+                }
             }
             Action::None => redraw(&mut out, prompt, rprompt, &editor, shell, &ctx, color),
         }
@@ -1985,7 +2470,9 @@ mod tests {
         assert_eq!(decode_escape(b"[201~"), Some((Key::PasteEnd, 5)));
         assert_eq!(decode_escape(b"[Z"), Some((Key::Unknown, 2)));
         assert_eq!(decode_escape(b"[11~"), Some((Key::Unknown, 4)));
-        assert_eq!(decode_escape(b"[<0;10;20M"), Some((Key::Unknown, 10)));
+        // Raport myszy SGR dekoduje się do Key::Mouse (osobny test
+        // niżej), a niepoprawny jest konsumowany jako Unknown.
+        assert_eq!(decode_escape(b"[<0;0;20M"), Some((Key::Unknown, 9)));
         assert_eq!(decode_escape(b"[A"), Some((Key::Up, 2)));
         // Niedokończona sekwencja: czekamy na resztę.
         assert_eq!(decode_escape(b"["), None);
@@ -2032,5 +2519,206 @@ mod tests {
         ed.pos = 999;
         ed.handle(Key::Backspace, &[]);
         assert_eq!(ed.line(), "ab");
+    }
+
+    fn mouse(button: u16, x: usize, y: usize, pressed: bool) -> MouseEvent {
+        MouseEvent {
+            button,
+            x,
+            y,
+            pressed,
+        }
+    }
+
+    #[test]
+    fn mouse_decode_sgr() {
+        assert_eq!(
+            decode_escape(b"[<0;10;20M"),
+            Some((Key::Mouse(mouse(0, 10, 20, true)), 10))
+        );
+        assert_eq!(
+            decode_escape(b"[<0;10;20m"),
+            Some((Key::Mouse(mouse(0, 10, 20, false)), 10))
+        );
+        assert_eq!(
+            decode_escape(b"[<65;1;1M"),
+            Some((Key::Mouse(mouse(65, 1, 1, true)), 9))
+        );
+        // Niedokończony raport: czekamy na resztę bajtów.
+        assert_eq!(decode_escape(b"[<0;10"), None);
+        assert_eq!(decode_escape(b"[<"), None);
+    }
+
+    #[test]
+    fn mouse_click_places_cursor() {
+        // Prompt "> " (szerokość 2) w wierszu 5, terminal 80 kolumn.
+        let mut ed = Editor::new();
+        type_text(&mut ed, "echo abcdef");
+        // Kolumna 8 = pozycja 5 (8-1-2), klik w prompt = początek,
+        // klik za końcem linii przycina do końca.
+        ed.handle_mouse(mouse(0, 8, 5, true), 2, 80, Some(5), &[], 0);
+        assert_eq!(ed.pos, 5);
+        ed.handle_mouse(mouse(0, 8, 5, false), 2, 80, Some(5), &[], 50);
+        assert_eq!(ed.pos, 5);
+        ed.handle_mouse(mouse(0, 1, 5, true), 2, 80, Some(5), &[], 1000);
+        assert_eq!(ed.pos, 0);
+        ed.handle_mouse(mouse(0, 1, 5, false), 2, 80, Some(5), &[], 1050);
+        ed.handle_mouse(mouse(0, 79, 5, true), 2, 80, Some(5), &[], 2000);
+        assert_eq!(ed.pos, ed.buf.len());
+        ed.handle_mouse(mouse(0, 79, 5, false), 2, 80, Some(5), &[], 2050);
+        // Klik nad promptem ignorujemy.
+        ed.handle_mouse(mouse(0, 8, 4, true), 2, 80, Some(5), &[], 3000);
+        assert_eq!(ed.pos, ed.buf.len());
+        ed.handle_mouse(mouse(0, 8, 4, false), 2, 80, Some(5), &[], 3050);
+        assert_eq!(ed.pos, ed.buf.len());
+        // Bez znanego wiersza promptu liczy się tylko kolumna.
+        ed.handle_mouse(mouse(0, 5, 99, true), 2, 80, None, &[], 4000);
+        assert_eq!(ed.pos, 2);
+    }
+
+    #[test]
+    fn mouse_click_wrapped_line() {
+        // Terminal 10 kolumn, prompt 2: pierwszy wiersz mieści
+        // 8 znaków linii, drugi zaczyna się od pozycji 8.
+        let mut ed = Editor::new();
+        type_text(&mut ed, "0123456789abcdefghij");
+        ed.handle_mouse(mouse(0, 3, 6, true), 2, 10, Some(5), &[], 0);
+        assert_eq!(ed.pos, 10); // 1*10 + (3-1) - 2
+        ed.handle_mouse(mouse(0, 1, 6, false), 2, 10, Some(5), &[], 50);
+        ed.handle_mouse(mouse(0, 1, 6, true), 2, 10, Some(5), &[], 1000);
+        assert_eq!(ed.pos, 8); // początek drugiego wiersza
+        ed.handle_mouse(mouse(0, 1, 6, false), 2, 10, Some(5), &[], 1050);
+        ed.handle_mouse(mouse(0, 10, 7, true), 2, 10, Some(5), &[], 2000);
+        assert_eq!(ed.pos, 20); // 2*10 + 9 - 2 = 27, przycięte do 20
+    }
+
+    #[test]
+    fn mouse_drag_selects_and_copies() {
+        let mut ed = Editor::new();
+        type_text(&mut ed, "echo abc");
+        // Naciśnięcie na pozycji 0, wolne przeciągnięcie do 4
+        // (1000 ms: zaznaczanie, nie swipe), puszczenie kopiuje.
+        ed.handle_mouse(mouse(0, 3, 1, true), 2, 80, Some(1), &[], 0);
+        ed.handle_mouse(mouse(32, 7, 1, true), 2, 80, Some(1), &[], 500);
+        assert_eq!(ed.selection, Some((0, 4)));
+        assert_eq!(ed.pos, 4);
+        ed.handle_mouse(mouse(0, 7, 1, false), 2, 80, Some(1), &[], 1000);
+        assert_eq!(ed.pending_copy.as_deref(), Some("echo"));
+        // Zaznaczenie zostaje; pisanie je zastępuje.
+        ed.handle(Key::Char('X'), &[]);
+        assert_eq!(ed.line(), "X abc");
+        assert_eq!(ed.selection, None);
+        // Przeciągnięcie w lewo też zaznacza (kotwica po prawej),
+        // Backspace kasuje tylko zaznaczenie.
+        ed.handle_mouse(mouse(0, 5, 1, true), 2, 80, Some(1), &[], 2000);
+        ed.handle_mouse(mouse(32, 3, 1, true), 2, 80, Some(1), &[], 2100);
+        assert_eq!(ed.selection, Some((0, 2)));
+        ed.handle_mouse(mouse(0, 3, 1, false), 2, 80, Some(1), &[], 2200);
+        assert_eq!(ed.pending_copy.as_deref(), Some("X "));
+        ed.handle(Key::Backspace, &[]);
+        assert_eq!(ed.line(), "abc");
+        // Delete kasuje zaznaczenie bez znaku za nim.
+        ed.handle_mouse(mouse(0, 3, 1, true), 2, 80, Some(1), &[], 3000);
+        ed.handle_mouse(mouse(32, 5, 1, true), 2, 80, Some(1), &[], 3100);
+        ed.handle_mouse(mouse(0, 5, 1, false), 2, 80, Some(1), &[], 3200);
+        assert_eq!(ed.selection, Some((0, 2)));
+        ed.handle(Key::Delete, &[]);
+        assert_eq!(ed.line(), "c");
+    }
+
+    #[test]
+    fn mouse_double_tap_and_long_press_select_word() {
+        let mut ed = Editor::new();
+        type_text(&mut ed, "echo abc def");
+        // Podwójne stuknięcie w "abc" (pozycja 6 = kolumna 9):
+        // zaznacza słowo i kopiuje.
+        for (press, release) in [(0, 50), (150, 200)] {
+            ed.handle_mouse(mouse(0, 9, 1, true), 2, 80, Some(1), &[], press);
+            ed.handle_mouse(mouse(0, 9, 1, false), 2, 80, Some(1), &[], release);
+        }
+        assert_eq!(ed.selection, Some((5, 8)));
+        assert_eq!(ed.pending_copy.as_deref(), Some("abc"));
+        // Długie przytrzymanie zaznacza słowo bez kopiowania.
+        ed.pending_copy = None;
+        ed.handle_mouse(mouse(0, 12, 1, true), 2, 80, Some(1), &[], 1000);
+        ed.handle_mouse(mouse(0, 12, 1, false), 2, 80, Some(1), &[], 1700);
+        assert_eq!(ed.selection, Some((9, 12)));
+        assert_eq!(ed.pending_copy, None);
+    }
+
+    #[test]
+    fn mouse_wheel_history() {
+        let history: Vec<String> = (0..7).map(|i| format!("cmd{i}")).collect();
+        let mut ed = Editor::new();
+        type_text(&mut ed, "robocza");
+        // Kółko w górę = starszy wpis, w dół = nowszy / robocza.
+        ed.handle_mouse(mouse(64, 1, 1, true), 2, 80, Some(1), &history, 0);
+        assert_eq!(ed.line(), "cmd6");
+        ed.handle_mouse(mouse(64, 1, 1, true), 2, 80, Some(1), &history, 10);
+        assert_eq!(ed.line(), "cmd5");
+        ed.handle_mouse(mouse(65, 1, 1, true), 2, 80, Some(1), &history, 20);
+        assert_eq!(ed.line(), "cmd6");
+        ed.handle_mouse(mouse(65, 1, 1, true), 2, 80, Some(1), &history, 30);
+        assert_eq!(ed.line(), "robocza");
+        // Shift+kółko = 5 wpisów naraz (64+4 / 65+4).
+        ed.handle_mouse(mouse(68, 1, 1, true), 2, 80, Some(1), &history, 40);
+        assert_eq!(ed.line(), "cmd2");
+        ed.handle_mouse(mouse(69, 1, 1, true), 2, 80, Some(1), &history, 50);
+        assert_eq!(ed.line(), "robocza");
+    }
+
+    #[test]
+    fn mouse_swipe_history_and_words() {
+        let history = vec!["echo a".to_string(), "echo b".to_string()];
+        let mut ed = Editor::new();
+        type_text(&mut ed, "robocza");
+        // Szybkie przesunięcie palcem w górę = starszy wpis,
+        // w dół = nowszy / linia robocza.
+        ed.handle_mouse(mouse(0, 10, 10, true), 2, 80, Some(1), &history, 0);
+        ed.handle_mouse(mouse(32, 10, 7, true), 2, 80, Some(1), &history, 50);
+        ed.handle_mouse(mouse(0, 10, 5, false), 2, 80, Some(1), &history, 100);
+        assert_eq!(ed.line(), "echo b");
+        assert_eq!(ed.selection, None);
+        ed.handle_mouse(mouse(0, 10, 5, true), 2, 80, Some(1), &history, 1000);
+        ed.handle_mouse(mouse(0, 10, 10, false), 2, 80, Some(1), &history, 1100);
+        assert_eq!(ed.line(), "robocza");
+        // Swipe w lewo/prawo = ruch o słowo.
+        let mut ed = Editor::new();
+        type_text(&mut ed, "echo alfa beta");
+        ed.handle_mouse(mouse(0, 20, 1, true), 2, 80, Some(1), &[], 0);
+        ed.handle_mouse(mouse(0, 14, 1, false), 2, 80, Some(1), &[], 100);
+        assert_eq!(ed.pos, 10);
+        ed.handle_mouse(mouse(0, 8, 1, true), 2, 80, Some(1), &[], 1000);
+        ed.handle_mouse(mouse(0, 14, 1, false), 2, 80, Some(1), &[], 1100);
+        assert_eq!(ed.pos, 9);
+    }
+
+    #[test]
+    fn mouse_right_click_suggestion_or_word() {
+        let history = vec!["echo abc".to_string()];
+        let mut ed = Editor::new();
+        type_text(&mut ed, "echo a");
+        // Duch podpowiedzi widoczny: prawy klik go przyjmuje.
+        ed.handle_mouse(mouse(2, 9, 1, true), 2, 80, Some(1), &history, 0);
+        assert_eq!(ed.line(), "echo abc");
+        // Bez ducha (kursor w środku linii): zaznacza słowo.
+        ed.handle(Key::Home, &history);
+        ed.handle_mouse(mouse(2, 4, 1, true), 2, 80, Some(1), &history, 1000);
+        assert_eq!(ed.selection, Some((0, 4)));
+    }
+
+    #[test]
+    fn cpr_parse_and_prompt_row() {
+        assert_eq!(parse_cpr(b"[12;3R"), Some(12));
+        assert_eq!(parse_cpr(b"[1;1R"), Some(1));
+        assert_eq!(parse_cpr(b"[A"), None);
+        assert_eq!(parse_cpr(b"[0;1R"), None);
+        // Kursor na początku linii: wiersz promptu = wiersz kursora.
+        assert_eq!(prompt_row_from_cursor(5, 2, 0, 80), 5);
+        // Linia zawinięta: prompt 2 + 20 znaków przy 10 kolumnach
+        // = kursor 2 wiersze niżej niż prompt.
+        assert_eq!(prompt_row_from_cursor(7, 2, 20, 10), 5);
+        // Pełen wiersz (odroczone zawijanie) to jeszcze ten sam.
+        assert_eq!(prompt_row_from_cursor(5, 2, 8, 10), 5);
     }
 }

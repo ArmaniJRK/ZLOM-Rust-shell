@@ -1,0 +1,108 @@
+{
+ "packages": [
+  {
+   "name": "android-tools",
+   "version": "37.0.1",
+   "url": "https://packages.termux.dev/apt/termux-main/pool/main/a/android-tools/android-tools_37.0.1_aarch64.deb",
+   "sha256": "5009adf703150c4a4ae3398f1acf040aaa933c8ecd3aca44a7a7d35f1a097122",
+   "description": "Android platform tools",
+   "depends": {
+    "abseil-cpp": "",
+    "brotli": "",
+    "fmt": "",
+    "libc-plus-plus": "",
+    "liblz4": "",
+    "libprotobuf": "",
+    "pcre2": "",
+    "zlib": "",
+    "zstd": ""
+   },
+   "conflicts": [],
+   "provides": [
+    "adb",
+    "fastboot"
+   ],
+   "recommends": [],
+   "suggests": [],
+   "source": "https://developer.android.com/"
+  },
+  {
+   "name": "libusb",
+   "version": "1.0.30",
+   "url": "https://packages.termux.dev/apt/termux-main/pool/main/libu/libusb/libusb_1.0.30_aarch64.deb",
+   "sha256": "b8db930e478bf30e91a709da9ad2560b600a30ab2c0afd05d611b5d962a21b31",
+   "description": "A C library that provides generic access to USB devices",
+   "depends": {},
+   "conflicts": [],
+   "provides": [],
+   "recommends": [],
+   "suggests": [],
+   "source": "https://libusb.info/"
+  },
+  {
+   "name": "minicom",
+   "version": "2.11.1",
+   "url": "https://packages.termux.dev/apt/termux-main/pool/main/m/minicom/minicom_2.11.1_aarch64.deb",
+   "sha256": "59b32aa41d16fb7a2f70554419c471b7e63ab0385d45b3fb0dfbda97bc7ce7af",
+   "description": "Friendly menu driven serial communication program",
+   "depends": {
+    "libiconv": "",
+    "ncurses": ""
+   },
+   "conflicts": [],
+   "provides": [],
+   "recommends": [],
+   "suggests": [],
+   "source": "https://salsa.debian.org/minicom-team/minicom"
+  },
+  {
+   "name": "picocom",
+   "version": "2024.7.0",
+   "url": "https://packages.termux.dev/apt/termux-main/pool/main/p/picocom/picocom_2024.07_aarch64.deb",
+   "sha256": "a0e17282601bcbc14d929c67b0f5ac4e578200a4636add80c1ef2ed7b4cecc88",
+   "description": "A minimal dumb-terminal emulation program (Termux picocom 2024.07)",
+   "depends": {},
+   "conflicts": [],
+   "provides": [
+    "serial-terminal"
+   ],
+   "recommends": [],
+   "suggests": [],
+   "source": "https://gitlab.com/wsakernel/picocom"
+  },
+  {
+   "name": "screen",
+   "version": "5.0.4",
+   "url": "https://packages.termux.dev/apt/termux-main/pool/main/s/screen/screen_5.0.4_aarch64.deb",
+   "sha256": "8869d6bc58ad4752a1809fbd552871aa220d9c7db1cd85592d96952b5ce02dd7",
+   "description": "Terminal multiplexer with VT100/ANSI terminal emulation",
+   "depends": {
+    "libandroid-support": "",
+    "ncurses": "",
+    "termux-auth": ""
+   },
+   "conflicts": [],
+   "provides": [],
+   "recommends": [],
+   "suggests": [],
+   "source": "https://www.gnu.org/software/screen/"
+  },
+  {
+   "name": "usbmuxd",
+   "version": "1.1.1-p.20250201.3",
+   "url": "https://packages.termux.dev/apt/termux-main/pool/main/u/usbmuxd/usbmuxd_1.1.1-p20250201-3_aarch64.deb",
+   "sha256": "03c2d590c62594205414b5d6ab760dfaa276e75e9f7ed460f1c35c0bfa5735ef",
+   "description": "A socket daemon to multiplex connections from and to iOS devices (Termux usbmuxd 1.1.1-p20250201-3)",
+   "depends": {
+    "libimobiledevice-glue": "",
+    "libplist": "",
+    "libusb": ""
+   },
+   "conflicts": [],
+   "provides": [],
+   "recommends": [],
+   "suggests": [],
+   "source": "https://libimobiledevice.org"
+  }
+ ]
+}

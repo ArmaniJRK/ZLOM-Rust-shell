@@ -69,11 +69,38 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
             "merge", "pull", "push", "rebase", "remote", "reset", "restore", "stash", "status",
             "switch", "tag",
         ],
-        "cargo" | "cola" => &[
-            "add", "apk", "bench", "build", "check", "chimera", "clean", "clippy", "doc", "fetch",
-            "fmt", "init", "install", "login", "logout", "maltego", "metadata", "new", "package",
-            "publish", "remove", "run", "search", "test", "tree", "update",
+        "cargo" => &[
+            "add", "bench", "build", "check", "clean", "clippy", "doc", "fetch", "fmt", "init",
+            "install", "login", "logout", "metadata", "new", "package", "publish", "remove", "run",
+            "search", "test", "tree", "update",
         ],
+        "cola" => &[
+            "add", "android", "apk", "bench", "build", "check", "chimera", "clean", "clippy",
+            "doc", "doctor", "fetch", "flash", "fmt", "init", "install", "login", "logout",
+            "maltego", "metadata", "new", "package", "publish", "remove", "run", "search",
+            "serial", "test", "tree", "update", "usb", "watch",
+        ],
+        "android" => &[
+            "devices", "install", "logcat", "pull", "push", "reboot", "shell", "switch", "tools",
+            "usb",
+        ],
+        "flash" => &[
+            "boot",
+            "devices",
+            "heimdall",
+            "info",
+            "init_boot",
+            "recovery",
+            "system",
+            "vendor_boot",
+        ],
+        "serial" => &["list", "open", "plink", "putty"],
+        "adb" => &[
+            "devices", "install", "logcat", "pull", "push", "reboot", "shell",
+        ],
+        "fastboot" => &["devices", "flash", "getvar", "reboot"],
+        "heimdall" => &["detect", "flash", "print-pit"],
+        "usb_modeswitch" => &["--help"],
         "rdza" => &[
             "apply",
             "audit",
@@ -180,6 +207,7 @@ pub fn subcommands(command: &str) -> &'static [&'static str] {
 pub fn flags(command: &str) -> &'static [&'static str] {
     match command {
         "doctor" => &["--fix", "--help", "--json"],
+        "android" | "flash" | "serial" => &["--confirm", "--dry-run", "--help", "--serial", "-s"],
         "watch" => &[
             "--debounce",
             "--exec",
@@ -361,6 +389,10 @@ pub fn subcommand_flags(command: &str, sub: &str) -> &'static [&'static str] {
         ("rdza", "meth") | ("rdza", "autopsy") => &["--json"],
         ("cola", "build") => &["--apk", "--features", "--release", "--target", "-p"],
         ("cola", "apk") => &["build", "check", "install", "run"],
+        ("cola", "flash") => &["--confirm", "--dry-run", "devices", "heimdall", "info"],
+        ("cola", "android") => &["devices", "install", "logcat", "shell", "tools"],
+        ("cola", "serial") => &["list", "open", "plink"],
+        ("cola", "usb") => &["list", "switch"],
         ("swapsrv", "serve") => &["--allow-upload", "--bind", "--config", "--root", "--token"],
         ("swapsrv", "put") => &[
             "--abi",

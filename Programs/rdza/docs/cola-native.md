@@ -167,3 +167,47 @@ i build-dependency dzieli jeden zestaw features (cargo
 buduje osobne jednostki); przykłady (`examples/`) nie mają
 osobnej komendy budowania, więc dev-dependencies ich nie
 obsługują.
+
+## Bez cargo: testy, cele, feature, Cargo.toml
+
+`cola test` jak w cargo: unit testy lib i każdej binarki,
+testy integracyjne `tests/*.rs` i `tests/*/main.rs`, doctesty
+(rustdoc --test), przykłady kompilowane (`examples/*.rs`,
+`examples/*/main.rs`). Selektory `--lib --bins --bin NAZWA
+--tests --test NAZWA --doc --examples --example NAZWA
+--benches --bench NAZWA --all-targets --no-run
+--no-fail-fast`, filtr pozycyjny i argumenty harness po `--`
+(np. `cola test --lib filtr -- --nocapture`). Nieznana flaga
+to błąd, nie delegacja do cargo. Testy widzą
+`CARGO_BIN_EXE_<binarka>` dla każdej binarki projektu.
+Autodiscovery binarek `src/bin/*.rs` i `src/bin/*/main.rs`
+(Translations: translate + 56 programów), budowanych
+równolegle (`COLA_JOBS`). `cola run --bin NAZWA` /
+`--example NAZWA`, `cola build --examples/--all-targets`.
+
+Feature jak w cargo: blok `features` z wartościami (inne
+feature, `dep:nazwa`, `crate/feature`), `--features a,b`,
+`--all-features`, `--no-default-features`; literówka
+w `--features` to błąd. Zależności `optional` budowane tylko
+gdy feature je włącza.
+
+Projekt tylko z `Cargo.toml` też buduje COLA native: manifest
+czytany natywnie ([package]/[lib]/[[bin]]/[dependencies]/
+[dev-dependencies]/[features]/[workspace], wersja/path/
+features/default-features/optional/package-rename), bez
+delegacji do cargo. Zależności git i per-target
+(`[target.'cfg(...)'.dependencies]`) nie są obsługiwane.
+
+Toolchain: `rust-toolchain.toml` w górę od katalogu projektu
+wybiera `~/.rustup/toolchains/<kanał>-*/bin/rustc` (też
+rustfmt/rustdoc/clippy-driver), jak rustup, ale bez cargo
+i bez shima; `COLA_RUSTC` nadpisuje. Fingerprint cache
+zawiera wersję rustc, manifest, build.rs i stampy artefaktów
+zależności — zmiana toolchaina nie daje już E0786 ze starego
+.rlib. Artefakty rejestru crates.io mają cache ze stampem
+(rustc/features/target/profil/checksuma), więc powtórny
+`cola test` nie kompiluje całego grafu od zera.
+
+Korzeń repo ma workspace `Cargo.rdza` ze wszystkimi
+projektami: `cola test` / `cola build` / gołe `cola`
+z korzenia idą po członkach; `cola run -p rdza --bin cola`.

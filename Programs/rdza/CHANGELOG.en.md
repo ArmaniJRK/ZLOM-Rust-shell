@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Android tools in ZLOM and COLA: `android`/`flash`/`serial`
+  builtins and `cola android|flash|serial|usb` (adb/fastboot,
+  heimdall, usb_modeswitch, putty/plink, picocom), device
+  detection, own-device flashing with `--confirm <serial>`,
+  `--dry-run` with image SHA-256, partition allowlist,
+  unlock/FRP/erase rejected; `cola apk install|run` via adb.
+  RDZA packages: repo/android-tools-index.json and source
+  descriptors Programs/rdza/packages/{heimdall,usb-modeswitch,putty}.
+  Docs: docs/android-tools.en.md.
+
+- COLA without cargo: cargo-like tests (all bins, integration,
+  doctests, examples, selectors, CARGO_BIN_EXE_*), src/bin
+  autodiscovery, features and optional deps, native Cargo.toml
+  reading, toolchain from rust-toolchain.toml, rustc version in
+  the fingerprint, registry cache, parallel bins (COLA_JOBS).
+
 - Ed25519 repository index signing: `rdza repo keygen` (pair in
   `~/.rdza/keys`, private 0600, refuses to write inside a git tree),
   `rdza repo sign|verify` (`signature` field, repository/expiry

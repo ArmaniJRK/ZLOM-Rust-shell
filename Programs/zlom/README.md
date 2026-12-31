@@ -42,6 +42,19 @@ dedup kolejnych identycznych komend (też między panelami),
 synchronizacja przed promptem dokłada wpisy z innych paneli
 bez restartu i nie cofa `history -c`.
 
+Mysz i dotyk: raporty SGR 1006 (tryby 1000/1002/1006); w Termuxie
+stuknięcie = klik, przeciągnięcie palcem = drag, szybkie
+przesunięcie = swipe, pinch-zoom obsługuje sam Termux (rozmiar
+czcionki) i nie wysyła go do aplikacji. Edytor linii: klik stawia
+kursor (też w zawiniętej linii), przeciągnięcie zaznacza tekst
+i kopiuje go OSC 52 do schowka, 2x klik/długie przytrzymanie
+zaznacza słowo, kółko i swipe góra/dół chodzą po historii,
+swipe lewo/prawo = ruch o słowo, prawy klik przyjmuje podpowiedź.
+TUI: klikalne zakładki i wiersze (2x klik = Enter), kółko,
+swipe zmienia widok/stronę, prawy klik = Esc. Wyłączenie
+`ZLOM_MOUSE=0` przywraca zaznaczanie terminala (w Termuxie też
+długie przytrzymanie).
+
 Motyw Atom: `ZLOM_THEME=atom` albo `theme = "atom"` w configu
 włącza kolorowy interfejs w stylu Atom One Dark — prompt
 (fiolet/niebieski/zielony, status czerwony), podświetlanie
@@ -62,8 +75,10 @@ Udostępnianie innemu użytkownikowi tokenem: gość read-only,
 właściciel po UID socketa. Okna i panele na PTY, kolory SGR
 per komórka, scrollback (1000 linii, `ZLOM_MUX_SCROLLBACK`),
 tryb kopiowania Ctrl-B [ (k/j/h/l, v zaznacz, y kopiuj OSC 52,
-PgUp/PgDn, g/G, q), wklejanie Ctrl-B ], mysz SGR (klik fokus,
-kółko scroll, przeciąganie zaznacza), ekran alternatywny dla
+PgUp/PgDn, g/G, q), wklejanie Ctrl-B ], mysz i dotyk SGR 1006 (klik fokus,
+kółko scroll, przeciąganie zaznacza, przeciąganie granicy
+zmienia rozmiar panelu, klik okna na pasku statusu, 2x klik
+panelu = zoom, swipe pionowy przewija stronę), ekran alternatywny dla
 programów pełnoekranowych, znaki szerokie Unicode. Prefix
 Ctrl-B: %/" podział, o następny panel, x zamknij, c nowe okno,
 n/p, 0-9, , nazwa, & zamknij okno, </> przesuń okno, d detach.

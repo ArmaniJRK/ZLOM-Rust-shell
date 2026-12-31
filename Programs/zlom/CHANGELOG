@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Builtiny `android`/`flash`/`serial`: adb/fastboot
+  (android-tools), heimdall, usb_modeswitch, putty/plink,
+  picocom/minicom/screen; wykrywanie urządzeń i trybów USB,
+  flash własnego urządzenia z `--confirm <serial>`/`--dry-run`,
+  allowlista partycji, bez unlock/FRP/erase. Instalacja
+  narzędzi: `rdza install android-tools` (docs/android-tools.md).
+
+- Mysz i dotyk (SGR 1006, `src/mouse.rs`): wspólny parser raportów
+  i rozpoznawanie gestów (tap, double-tap, long-press, swipe);
+  w Termuxie dotyk przychodzi jako mysz, pinch-zoom zostaje po
+  stronie Termuxa (czcionka). Edytor: klik stawia kursor (CPR
+  ustala wiersz promptu, zawinięte linie), przeciągnięcie zaznacza
+  i kopiuje OSC 52, 2x klik/długie przytrzymanie = słowo, kółko
+  i swipe = historia, swipe lewo/prawo = słowo, prawy klik =
+  podpowiedź. TUI: klikalne zakładki/wiersze, 2x klik = Enter,
+  kółko, swipe widok/strona, prawy klik = Esc. Mux: przeciąganie
+  granicy zmienia rozmiar panelu (ratio 10-90% w układzie,
+  zapis `V50(...)`, stare układy czytelne), klik okna na pasku
+  statusu, 2x klik panelu = zoom, swipe pionowy przewija stronę.
+  Wyłączenie: `ZLOM_MOUSE=0` / `ZLOM_NO_MOUSE=1`.
+
 - Wspólna historia mux + dopełnianie ze stron man: `~/.zlom_history`
   współdzielona przez panele/sesje mux i osobne powłoki — zapis i
   przycinanie pod blokadą `flock` (`~/.zlom_history.lock`, chroni

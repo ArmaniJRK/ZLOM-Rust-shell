@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Android tools in ZLOM and COLA: `android`/`flash`/`serial`
+  builtins and `cola android|flash|serial|usb` (adb/fastboot,
+  heimdall, usb_modeswitch, putty/plink, picocom), device
+  detection, own-device flashing with `--confirm <serial>`,
+  `--dry-run` with image SHA-256, partition allowlist,
+  unlock/FRP/erase rejected; `cola apk install|run` via adb.
+  RDZA packages: repo/android-tools-index.json and source
+  descriptors Programs/rdza/packages/{heimdall,usb-modeswitch,putty}.
+  Docs: docs/android-tools.en.md.
+
+- Mouse and touch (SGR 1006, `src/mouse.rs`): shared report
+  parser and gesture recognition (tap, double-tap, long-press,
+  swipe); in Termux touch arrives as mouse events, pinch-zoom
+  stays with Termux (font size). Editor: click places the cursor
+  (CPR finds the prompt row, wrapped lines included), drag
+  selects and copies via OSC 52, double-click/long-press selects
+  a word, wheel and swipe walk history, left/right swipe moves
+  by word, right click accepts the suggestion. TUI: clickable
+  tabs/rows, double-click = Enter, wheel, swipe view/page,
+  right click = Esc. Mux: dragging a border resizes the pane
+  (10-90% ratio in the layout, saved as `V50(...)`, old layouts
+  still readable), status-bar window click, double-click pane
+  zoom, vertical swipe pages. Disable: `ZLOM_MOUSE=0` /
+  `ZLOM_NO_MOUSE=1`.
+
 - Shared mux history + man-page completions: `~/.zlom_history` is
   shared by mux panes/sessions and separate shells — writes and
   trimming under an `flock` lock (`~/.zlom_history.lock`, also

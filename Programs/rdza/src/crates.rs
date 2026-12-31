@@ -911,6 +911,229 @@ pub struct BuiltCrates {
     pub link_args: Vec<String>,
 }
 
+/// Jeden crate grafu rejestru: cache albo build script + rustc.
+/// Zwraca (artefakt, link_args z build scripta).
+#[allow(clippy::too_many_arguments)]
+fn build_one_crate(
+    id: &NodeId,
+    r: &Resolved,
+    artifacts: &BTreeMap<NodeId, PathBuf>,
+    out_root: &Path,
+    release: bool,
+    offline: bool,
+    target: Option<&str>,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let (name, vers) = id;
+    let src = download_crate(&r.entry, offline)?;
+    let toml_text = fs::read_to_string(src.join("Cargo.toml"))
+        .map_err(|e| format!("cola registry: {name}: brak Cargo.toml: {e}"))?;
+    let toml = parse_crate_toml(&toml_text);
+    let lib_rel = toml.lib_path.clone().unwrap_or_else(|| "src/lib.rs".into());
+    let lib_src = src.join(&lib_rel);
+    if !lib_src.is_file() {
+        return Err(format!(
+            "cola registry: {name} {vers}: brak lib {lib_rel} (crate tylko bin?)"
+        ));
+    }
+    let crate_name = toml
+        .lib_name
+        .clone()
+        .unwrap_or_else(|| name.replace('-', "_"));
+    // Hash grafu zależności w nazwie artefaktu: ten sam crate
+    // w grafie z dev-dependencies i bez nich może linkować
+    // inne wersje zależności (tar: rustix 0.38 vs 1.1) —
+    // wspólny plik dawał E0460 possibly newer version.
+    let graph_hash = sha256_hex(
+        format!(
+            "{:?}|{:?}",
+            r.dep_ids,
+            r.dep_externs
+                .iter()
+                .map(|(local, node)| format!("{local}={}@{}", node.0, node.1))
+                .collect::<Vec<_>>()
+        )
+        .as_bytes(),
+    )[..8]
+        .to_string();
+    let artifact = if toml.proc_macro {
+        out_root.join(format!("lib{crate_name}-{vers}-{graph_hash}.so"))
+    } else {
+        out_root.join(format!("lib{crate_name}-{vers}-{graph_hash}.rlib"))
+    };
+    // Cache artefaktu: stamp z wersją rustc, features,
+    // targetem, profilem i checksumą źródła. Trafienie =
+    // bez build scripta i rustc (link_args z cache).
+    let cache_file = artifact.with_extension("cola-cache");
+    let stamp = sha256_hex(
+        format!(
+            "{}|{name}@{vers}|{:?}|{:?}|{release}|{}|{}|{graph_hash}",
+            crate::native::rustc_version(),
+            r.features,
+            target,
+            r.entry.cksum,
+            toml.edition
+        )
+        .as_bytes(),
+    );
+    if artifact.is_file() {
+        if let Ok(cache) = fs::read_to_string(&cache_file) {
+            let mut lines = cache.lines();
+            if lines.next() == Some(stamp.as_str()) {
+                let cached_link: Vec<String> = lines
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                return Ok((artifact, cached_link));
+            }
+        }
+    }
+    let mut link_args: Vec<String> = Vec::new();
+    // Build script zgodny z cargo (env + dyrektywy).
+    let build_out = out_root.join(format!("{name}-{vers}-build-out"));
+    fs::create_dir_all(&build_out).map_err(|e| e.to_string())?;
+    let script_path = toml.build_script.as_ref().map(|b| src.join(b)).or_else(|| {
+        let p = src.join("build.rs");
+        p.is_file().then_some(p)
+    });
+    let mut script_args: Vec<String> = Vec::new();
+    let mut script_env: Vec<(String, String)> = Vec::new();
+    if let Some(script) = script_path {
+        let dep_externs: BTreeMap<String, PathBuf> = r
+            .dep_externs
+            .iter()
+            .filter_map(|(local, node)| {
+                artifacts
+                    .get(node)
+                    .map(|p| (local.replace('-', "_"), p.clone()))
+            })
+            .collect();
+        let output = run_build_script(
+            &script,
+            &src,
+            name,
+            vers,
+            &toml.edition,
+            &build_out,
+            release,
+            target,
+            &r.features,
+            &dep_externs,
+            toml.links.as_deref(),
+        )?;
+        script_args = output.rustc_args;
+        // cargo:rustc-env z build.rs (np. mime_guess:
+        // MIME_TYPES_GENERATED_PATH dla include!(env!(...))).
+        script_env = output.env;
+        link_args.extend(output.link_args);
+    }
+    // Metadane rozróżniające wersje (i zestawy features) tego
+    // samego crate'a w jednym grafie linkowania.
+    let metadata = sha256_hex(
+        format!(
+            "{name}@{vers}:{}",
+            r.features.iter().cloned().collect::<Vec<_>>().join(",")
+        )
+        .as_bytes(),
+    )[..16]
+        .to_string();
+    let mut args: Vec<String> = vec![
+        "--edition".into(),
+        toml.edition.clone(),
+        "--crate-name".into(),
+        crate_name.clone(),
+        "--crate-type".into(),
+        if toml.proc_macro {
+            "proc-macro".into()
+        } else {
+            "rlib".into()
+        },
+        "-C".into(),
+        format!("opt-level={}", if release { 3 } else { 0 }),
+        "-C".into(),
+        format!("metadata={metadata}"),
+        "--cap-lints".into(),
+        "allow".into(),
+    ];
+    if let Some(t) = target {
+        if !toml.proc_macro {
+            args.push("--target".into());
+            args.push(t.to_string());
+        }
+    }
+    for f in &r.features {
+        if f != "default" {
+            args.push("--cfg".into());
+            args.push(format!("feature=\"{f}\""));
+        }
+    }
+    if toml.proc_macro {
+        // Jak cargo: gołe `--extern proc_macro` (bez ścieżki)
+        // wpuszcza crate proc_macro do extern prelude.
+        args.push("--extern".into());
+        args.push("proc_macro".into());
+    }
+    for (local, node) in &r.dep_externs {
+        if let Some(p) = artifacts.get(node) {
+            args.push("--extern".into());
+            args.push(format!("{}={}", local.replace('-', "_"), p.display()));
+            if let Some(dir) = p.parent() {
+                args.push("-L".into());
+                args.push(format!("dependency={}", dir.display()));
+            }
+        }
+    }
+    args.extend(script_args);
+    args.push(lib_src.to_string_lossy().into_owned());
+    args.push("-o".into());
+    args.push(artifact.to_string_lossy().into_owned());
+    eprintln!(
+        "[cola:registry] rustc {name} {vers} ({})",
+        if toml.proc_macro {
+            "proc-macro"
+        } else {
+            "rlib"
+        }
+    );
+    let status = std::process::Command::new(crate::native::toolchain_tool("rustc"))
+        .args(&args)
+        .current_dir(&src)
+        .envs(script_env.iter().cloned())
+        .env("OUT_DIR", &build_out)
+        .env("CARGO_PKG_NAME", name)
+        .env("CARGO_PKG_VERSION", vers)
+        .env(
+            "CARGO_PKG_VERSION_MAJOR",
+            vers.split('.').next().unwrap_or("0"),
+        )
+        .env(
+            "CARGO_PKG_VERSION_MINOR",
+            vers.split('.').nth(1).unwrap_or("0"),
+        )
+        .env(
+            "CARGO_PKG_VERSION_PATCH",
+            vers.split('.')
+                .nth(2)
+                .unwrap_or("0")
+                .split('-')
+                .next()
+                .unwrap_or("0"),
+        )
+        .env(
+            "CARGO_PKG_VERSION_PRE",
+            vers.split_once('-').map(|(_, pre)| pre).unwrap_or(""),
+        )
+        .env("CARGO_MANIFEST_DIR", &src)
+        .status()
+        .map_err(|e| format!("cola registry: rustc {name}: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "cola registry: crate {name} {vers} nie kompiluje się natywnie"
+        ));
+    }
+    let _ = fs::write(&cache_file, format!("{stamp}\n{}", link_args.join("\n")));
+    Ok((artifact, link_args))
+}
+
 /// Buduje rozwiązane crate'y w kolejności zależności przez rustc.
 /// `out_root`: katalog artefaktów (target/cola/deps-registry).
 /// Artefakty i `-C metadata` są per (crate, wersja, features), więc
@@ -967,179 +1190,67 @@ pub fn build_resolved(
     let mut artifacts: BTreeMap<NodeId, PathBuf> = BTreeMap::new();
     let mut lock = Vec::new();
     let mut link_args = Vec::new();
+    // Poziomy topologiczne budowane równolegle (COLA_JOBS).
+    let mut depth: BTreeMap<NodeId, usize> = BTreeMap::new();
     for id in &order {
-        let (name, vers) = id;
-        let r = &resolved[id];
-        let src = download_crate(&r.entry, offline)?;
-        let toml_text = fs::read_to_string(src.join("Cargo.toml"))
-            .map_err(|e| format!("cola registry: {name}: brak Cargo.toml: {e}"))?;
-        let toml = parse_crate_toml(&toml_text);
-        let lib_rel = toml.lib_path.clone().unwrap_or_else(|| "src/lib.rs".into());
-        let lib_src = src.join(&lib_rel);
-        if !lib_src.is_file() {
-            return Err(format!(
-                "cola registry: {name} {vers}: brak lib {lib_rel} (crate tylko bin?)"
-            ));
-        }
-        let crate_name = toml
-            .lib_name
-            .clone()
-            .unwrap_or_else(|| name.replace('-', "_"));
-        let artifact = if toml.proc_macro {
-            out_root.join(format!("lib{crate_name}-{vers}.so"))
-        } else {
-            out_root.join(format!("lib{crate_name}-{vers}.rlib"))
-        };
-        // Build script zgodny z cargo (env + dyrektywy).
-        let build_out = out_root.join(format!("{name}-{vers}-build-out"));
-        fs::create_dir_all(&build_out).map_err(|e| e.to_string())?;
-        let script_path = toml.build_script.as_ref().map(|b| src.join(b)).or_else(|| {
-            let p = src.join("build.rs");
-            p.is_file().then_some(p)
+        let d = resolved[id]
+            .dep_ids
+            .iter()
+            .filter_map(|dep| depth.get(dep))
+            .map(|d| d + 1)
+            .max()
+            .unwrap_or(0);
+        depth.insert(id.clone(), d);
+    }
+    let max_depth = depth.values().copied().max().unwrap_or(0);
+    let parallelism = std::env::var("COLA_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
         });
-        let mut script_args: Vec<String> = Vec::new();
-        let mut script_env: Vec<(String, String)> = Vec::new();
-        if let Some(script) = script_path {
-            let dep_externs: BTreeMap<String, PathBuf> = r
-                .dep_externs
-                .iter()
-                .filter_map(|(local, node)| {
-                    artifacts
-                        .get(node)
-                        .map(|p| (local.replace('-', "_"), p.clone()))
-                })
-                .collect();
-            let output = run_build_script(
-                &script,
-                &src,
-                name,
-                vers,
-                &toml.edition,
-                &build_out,
-                release,
-                target,
-                &r.features,
-                &dep_externs,
-                toml.links.as_deref(),
-            )?;
-            script_args = output.rustc_args;
-            // cargo:rustc-env z build.rs (np. mime_guess:
-            // MIME_TYPES_GENERATED_PATH dla include!(env!(...))).
-            script_env = output.env;
-            link_args.extend(output.link_args);
-        }
-        // Metadane rozróżniające wersje (i zestawy features) tego
-        // samego crate'a w jednym grafie linkowania.
-        let metadata = sha256_hex(
-            format!(
-                "{name}@{vers}:{}",
-                r.features.iter().cloned().collect::<Vec<_>>().join(",")
-            )
-            .as_bytes(),
-        )[..16]
-            .to_string();
-        let mut args: Vec<String> = vec![
-            "--edition".into(),
-            toml.edition.clone(),
-            "--crate-name".into(),
-            crate_name.clone(),
-            "--crate-type".into(),
-            if toml.proc_macro {
-                "proc-macro".into()
-            } else {
-                "rlib".into()
-            },
-            "-C".into(),
-            format!("opt-level={}", if release { 3 } else { 0 }),
-            "-C".into(),
-            format!("metadata={metadata}"),
-            "--cap-lints".into(),
-            "allow".into(),
-        ];
-        if let Some(t) = target {
-            if !toml.proc_macro {
-                args.push("--target".into());
-                args.push(t.to_string());
+    for level in 0..=max_depth {
+        let ids: Vec<&NodeId> = order
+            .iter()
+            .filter(|id| depth.get(*id).copied().unwrap_or(0) == level)
+            .collect();
+        for chunk in ids.chunks(parallelism.max(1)) {
+            let snapshot = artifacts.clone();
+            let results: Vec<Result<(PathBuf, Vec<String>), String>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|id| {
+                            let r = &resolved[*id];
+                            let snapshot = &snapshot;
+                            scope.spawn(move || {
+                                build_one_crate(id, r, snapshot, out_root, release, offline, target)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .unwrap_or_else(|_| Err("cola registry: wątek rustc padł".into()))
+                        })
+                        .collect()
+                });
+            for (id, result) in chunk.iter().zip(results) {
+                let (artifact, mut links) = result?;
+                link_args.append(&mut links);
+                artifacts.insert((*id).clone(), artifact);
+                lock.push((
+                    id.0.clone(),
+                    id.1.clone(),
+                    format!("crates.io:{}", resolved[*id].entry.cksum),
+                ));
             }
         }
-        for f in &r.features {
-            if f != "default" {
-                args.push("--cfg".into());
-                args.push(format!("feature=\"{f}\""));
-            }
-        }
-        if toml.proc_macro {
-            // Jak cargo: gołe `--extern proc_macro` (bez ścieżki)
-            // wpuszcza crate proc_macro do extern prelude.
-            args.push("--extern".into());
-            args.push("proc_macro".into());
-        }
-        for (local, node) in &r.dep_externs {
-            if let Some(p) = artifacts.get(node) {
-                args.push("--extern".into());
-                args.push(format!("{}={}", local.replace('-', "_"), p.display()));
-                if let Some(dir) = p.parent() {
-                    args.push("-L".into());
-                    args.push(format!("dependency={}", dir.display()));
-                }
-            }
-        }
-        args.extend(script_args);
-        args.push(lib_src.to_string_lossy().into_owned());
-        args.push("-o".into());
-        args.push(artifact.to_string_lossy().into_owned());
-        eprintln!(
-            "[cola:registry] rustc {name} {vers} ({})",
-            if toml.proc_macro {
-                "proc-macro"
-            } else {
-                "rlib"
-            }
-        );
-        let status = std::process::Command::new(
-            std::env::var_os("COLA_RUSTC").unwrap_or_else(|| "rustc".into()),
-        )
-        .args(&args)
-        .current_dir(&src)
-        .envs(script_env.iter().cloned())
-        .env("OUT_DIR", &build_out)
-        .env("CARGO_PKG_NAME", name)
-        .env("CARGO_PKG_VERSION", vers)
-        .env(
-            "CARGO_PKG_VERSION_MAJOR",
-            vers.split('.').next().unwrap_or("0"),
-        )
-        .env(
-            "CARGO_PKG_VERSION_MINOR",
-            vers.split('.').nth(1).unwrap_or("0"),
-        )
-        .env(
-            "CARGO_PKG_VERSION_PATCH",
-            vers.split('.')
-                .nth(2)
-                .unwrap_or("0")
-                .split('-')
-                .next()
-                .unwrap_or("0"),
-        )
-        .env(
-            "CARGO_PKG_VERSION_PRE",
-            vers.split_once('-').map(|(_, pre)| pre).unwrap_or(""),
-        )
-        .env("CARGO_MANIFEST_DIR", &src)
-        .status()
-        .map_err(|e| format!("cola registry: rustc {name}: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "cola registry: crate {name} {vers} nie kompiluje się natywnie"
-            ));
-        }
-        artifacts.insert(id.clone(), artifact);
-        lock.push((
-            name.clone(),
-            vers.clone(),
-            format!("crates.io:{}", r.entry.cksum),
-        ));
     }
     let mut externs = BTreeMap::new();
     let mut dev_externs = BTreeMap::new();

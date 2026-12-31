@@ -1,0 +1,16 @@
+# Heimdall (Samsung download mode) — build ze źródeł upstream.
+# Wymaga: git, cmake, libusb-1.0, zlib. Instalacja do ~/.rdza/bin
+# przez `cola install` w tym katalogu (kroki jawne, nic w tle).
+dependencies {
+    tools = ["git", "cmake", "make"]
+    libraries = ["libusb-1.0", "zlib"]
+}
+build {
+    step { program = "sh" args = ["build.sh"] }
+}
+install {
+    step { program = "sh" args = ["install.sh"] }
+}
+clean {
+    step { program = "sh" args = ["-c", "rm -rf build src"] }
+}

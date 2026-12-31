@@ -1,0 +1,6 @@
+# Workspace COLA całego repo: cola build/test/check/bench/fmt/
+# clippy/doc z korzenia idą po wszystkich projektach natywnie,
+# bez cargo. Członkowie w kolejności zależności.
+workspace {
+    members = ["Translations", "Programs/mould", "Programs/zlom", "Programs/swapsrv", "Programs/rdza"]
+}

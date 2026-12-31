@@ -3,6 +3,7 @@
 //! Binarki `rdza` i `cola` korzystają z tych modułów; `cola` jest
 //! samodzielnym programem (`cola <akcja>`), nie podkomendą rdza.
 
+pub mod android_tools;
 pub mod auto_translate;
 pub mod autopsy;
 pub mod cola;

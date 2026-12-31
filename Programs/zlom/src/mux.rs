@@ -29,8 +29,12 @@
 //! `mux new <nazwa> --restore` (nowe procesy, ten sam układ/cwd).
 //! Schowek: zaznaczanie w trybie kopiowania (v, ruch, y) i myszą
 //! (przeciąganie), kopiowanie OSC 52 + clipboard.txt, wklejanie
-//! Ctrl-B ]. Mysz SGR: klik fokus, kółko scroll; aplikacja
-//! panelu ze zgłoszoną myszą dostaje zdarzenia sama. Ekran
+//! Ctrl-B ]. Mysz/dotyk SGR: klik fokus, kółko scroll,
+//! przeciąganie separatora zmienia proporcje podziału, klik
+//! nazwy okna w pasku statusu przełącza okno, podwójny klik
+//! panelu = zoom, szybki swipe pionowy przewija stronę;
+//! aplikacja panelu ze zgłoszoną myszą dostaje zdarzenia sama
+//! (separator i pasek statusu nadal należą do mux). Ekran
 //! alternatywny (1049/47), region przewijania, IL/DL/DCH/ICH,
 //! znaki szerokie Unicode (CJK/emoji = 2 komórki).
 //!
@@ -938,9 +942,30 @@ pub enum Layout {
     Leaf(usize),
     Split {
         vertical: bool,
+        /// Procent obszaru (bez separatora) dla gałęzi `a`,
+        /// przycinany do 10..=90 przy geometrii i zapisie.
+        ratio: u16,
         a: Box<Layout>,
         b: Box<Layout>,
     },
+}
+
+/// Domyślna proporcja nowego podziału.
+pub const DEFAULT_RATIO: u16 = 50;
+
+pub fn clamp_ratio(ratio: u16) -> u16 {
+    ratio.clamp(10, 90)
+}
+
+/// Przeciąganie separatora: ścieżka do węzła Split w drzewie
+/// układu (false = gałąź a, true = gałąź b) i obszar tego węzła
+/// z chwili naciśnięcia (przodkowie się nie zmieniają w trakcie
+/// przeciągania, więc obszar zostaje ważny do puszczenia).
+#[derive(Clone, Debug, PartialEq)]
+struct BorderDrag {
+    path: Vec<bool>,
+    vertical: bool,
+    area: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -968,6 +993,7 @@ impl Layout {
             Layout::Leaf(id) if *id == target => {
                 *self = Layout::Split {
                     vertical,
+                    ratio: DEFAULT_RATIO,
                     a: Box::new(Layout::Leaf(target)),
                     b: Box::new(Layout::Leaf(new_id)),
                 };
@@ -990,12 +1016,18 @@ impl Layout {
                     Some(Layout::Leaf(id))
                 }
             }
-            Layout::Split { vertical, a, b } => {
+            Layout::Split {
+                vertical,
+                ratio,
+                a,
+                b,
+            } => {
                 let a = a.remove(target);
                 let b = b.remove(target);
                 match (a, b) {
                     (Some(a), Some(b)) => Some(Layout::Split {
                         vertical,
+                        ratio,
                         a: Box::new(a),
                         b: Box::new(b),
                     }),
@@ -1007,13 +1039,21 @@ impl Layout {
     }
 
     /// Kodowanie układu do zapisu: L<n> liść (indeks kolejności),
-    /// V(a,b) podział pionowy, H(a,b) poziomy.
+    /// V50(a,b) podział pionowy, H35(a,b) poziomy; liczba to
+    /// procent gałęzi a. Stary zapis bez liczby (V(a,b)) czyta
+    /// `decode` jako 50, więc stare pliki układu działają dalej.
     pub fn encode(&self, order: &[usize]) -> String {
         match self {
             Layout::Leaf(id) => format!("L{}", order.iter().position(|x| x == id).unwrap_or(0)),
-            Layout::Split { vertical, a, b } => format!(
-                "{}({},{})",
+            Layout::Split {
+                vertical,
+                ratio,
+                a,
+                b,
+            } => format!(
+                "{}{}({},{})",
                 if *vertical { "V" } else { "H" },
+                clamp_ratio(*ratio),
                 a.encode(order),
                 b.encode(order)
             ),
@@ -1036,6 +1076,19 @@ impl Layout {
                 kind @ ('V' | 'H') => {
                     let vertical = *kind == 'V';
                     *pos += 1;
+                    // Opcjonalny procent: V50(...) nowy zapis,
+                    // V(...) stary (domyślnie 50).
+                    let start = *pos;
+                    while chars.get(*pos).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                        *pos += 1;
+                    }
+                    let ratio = if *pos > start {
+                        let parsed: u16 =
+                            chars[start..*pos].iter().collect::<String>().parse().ok()?;
+                        clamp_ratio(parsed)
+                    } else {
+                        DEFAULT_RATIO
+                    };
                     if chars.get(*pos) != Some(&'(') {
                         return None;
                     }
@@ -1052,6 +1105,7 @@ impl Layout {
                     *pos += 1;
                     Some(Layout::Split {
                         vertical,
+                        ratio,
                         a: Box::new(a),
                         b: Box::new(b),
                     })
@@ -1069,36 +1123,122 @@ impl Layout {
         }
     }
 
+    /// Długość gałęzi a przy podziale `len` komórek (1 komórka
+    /// na separator): procent z `len - 1`, co najmniej 1 komórka
+    /// na stronę, gdy jest na to miejsce.
+    fn split_a_len(len: usize, ratio: u16) -> usize {
+        let usable = len.saturating_sub(1);
+        let a = usable * clamp_ratio(ratio) as usize / 100;
+        if usable >= 2 {
+            a.clamp(1, usable - 1)
+        } else {
+            a
+        }
+    }
+
+    /// Obszary gałęzi (a, b) węzła Split w `area`; separator
+    /// zajmuje kolumnę/wiersz między nimi.
+    fn child_areas(vertical: bool, ratio: u16, area: Rect) -> (Rect, Rect) {
+        if vertical {
+            let w = Self::split_a_len(area.w, ratio);
+            (
+                Rect { w, ..area },
+                Rect {
+                    x: area.x + w + 1,
+                    w: area.w.saturating_sub(w + 1),
+                    ..area
+                },
+            )
+        } else {
+            let h = Self::split_a_len(area.h, ratio);
+            (
+                Rect { h, ..area },
+                Rect {
+                    y: area.y + h + 1,
+                    h: area.h.saturating_sub(h + 1),
+                    ..area
+                },
+            )
+        }
+    }
+
     pub fn rects(&self, area: Rect, out: &mut HashMap<usize, Rect>) {
         match self {
             Layout::Leaf(id) => {
                 out.insert(*id, area);
             }
-            Layout::Split { vertical, a, b } => {
-                if *vertical {
-                    let w = area.w.saturating_sub(1) / 2;
-                    a.rects(Rect { w, ..area }, out);
-                    b.rects(
-                        Rect {
-                            x: area.x + w + 1,
-                            w: area.w.saturating_sub(w + 1),
-                            ..area
-                        },
-                        out,
-                    );
-                } else {
-                    let h = area.h.saturating_sub(1) / 2;
-                    a.rects(Rect { h, ..area }, out);
-                    b.rects(
-                        Rect {
-                            y: area.y + h + 1,
-                            h: area.h.saturating_sub(h + 1),
-                            ..area
-                        },
-                        out,
-                    );
-                }
+            Layout::Split {
+                vertical,
+                ratio,
+                a,
+                b,
+            } => {
+                let (area_a, area_b) = Self::child_areas(*vertical, *ratio, area);
+                a.rects(area_a, out);
+                b.rects(area_b, out);
             }
+        }
+    }
+
+    /// Separator pod punktem (x, y) w `area`: zwraca przeciąganie
+    /// z ścieżką do węzła Split, którego separator trafiono.
+    /// Separator zewnętrzny wygrywa na przecięciu z wewnętrznym.
+    fn border_at(&self, area: Rect, x: usize, y: usize) -> Option<BorderDrag> {
+        let Layout::Split {
+            vertical,
+            ratio,
+            a,
+            b,
+        } = self
+        else {
+            return None;
+        };
+        let (area_a, area_b) = Self::child_areas(*vertical, *ratio, area);
+        let on_separator = if *vertical {
+            x == area_a.x + area_a.w && y >= area.y && y < area.y + area.h
+        } else {
+            y == area_a.y + area_a.h && x >= area.x && x < area.x + area.w
+        };
+        if on_separator {
+            return Some(BorderDrag {
+                path: Vec::new(),
+                vertical: *vertical,
+                area,
+            });
+        }
+        // Punkt w jednej z gałęzi: szukaj separatora głębiej.
+        let (child, child_area, step) =
+            if x >= area_a.x && x < area_a.x + area_a.w && y >= area_a.y && y < area_a.y + area_a.h
+            {
+                (a, area_a, false)
+            } else if x >= area_b.x
+                && x < area_b.x + area_b.w
+                && y >= area_b.y
+                && y < area_b.y + area_b.h
+            {
+                (b, area_b, true)
+            } else {
+                return None;
+            };
+        let mut drag = child.border_at(child_area, x, y)?;
+        drag.path.insert(0, step);
+        Some(drag)
+    }
+
+    /// Ustawia ratio węzła Split wskazanego ścieżką z border_at.
+    fn set_ratio_at(&mut self, path: &[bool], ratio: u16) -> bool {
+        match self {
+            Layout::Split {
+                ratio: own, a, b, ..
+            } => match path.split_first() {
+                None => {
+                    *own = clamp_ratio(ratio);
+                    true
+                }
+                Some((false, rest)) => a.set_ratio_at(rest, ratio),
+                Some((true, rest)) => b.set_ratio_at(rest, ratio),
+            },
+            Layout::Leaf(_) => false,
         }
     }
 }
@@ -1877,6 +2017,34 @@ struct Session {
     clipboard_pending: Option<String>,
     /// Ostatnio zapisany układ (autosave przy zmianie).
     saved_layout: String,
+    /// Aktywne przeciąganie separatora paneli, jeśli trwa.
+    border_drag: Option<BorderDrag>,
+    /// Naciśnięcie lewego przycisku w panelu (zaznaczanie,
+    /// swipe, forwarding do aplikacji panelu).
+    mouse_down: Option<MouseDown>,
+    /// Rozpoznawanie gestów dotyku/myszy (tap, double-tap, swipe).
+    gestures: crate::mouse::GestureTracker,
+    /// Zoom aktywnego panelu na cały obszar (podwójny klik);
+    /// wychodzi przy zmianie okna i podziale panelu.
+    zoomed: bool,
+}
+
+/// Stan naciśnięcia w panelu do czasu puszczenia przycisku.
+struct MouseDown {
+    pane: usize,
+    /// Aplikacja panelu ma własną mysz: zdarzenia idą do niej,
+    /// bez zaznaczania/swipe/zoom po stronie mux.
+    app_mouse: bool,
+    started_ms: u64,
+}
+
+/// Czas w ms do gestów (testy: zdarzenia pod rząd są
+/// szybkie, jak prawdziwy double-tap/swipe).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Session {
@@ -1888,18 +2056,27 @@ impl Session {
         self.window().map(|w| w.active)
     }
 
+    /// Obszar paneli: cały ekran bez wiersza statusu.
+    fn pane_area(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.cols,
+            h: self.rows.saturating_sub(1),
+        }
+    }
+
     fn rects(&self) -> HashMap<usize, Rect> {
         let mut out = HashMap::new();
+        if self.zoomed {
+            // Zoom: tylko aktywny panel, na cały obszar.
+            if let Some(id) = self.active_pane() {
+                out.insert(id, self.pane_area());
+            }
+            return out;
+        }
         if let Some(layout) = self.window().and_then(|w| w.layout.as_ref()) {
-            layout.rects(
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: self.cols,
-                    h: self.rows.saturating_sub(1),
-                },
-                &mut out,
-            );
+            layout.rects(self.pane_area(), &mut out);
         }
         out
     }
@@ -1907,15 +2084,14 @@ impl Session {
     fn resize_panes(&mut self) {
         // Panele wszystkich okien dostają rozmiar swojego układu,
         // żeby po przełączeniu okna proces miał poprawny winsize.
-        let area = Rect {
-            x: 0,
-            y: 0,
-            w: self.cols,
-            h: self.rows.saturating_sub(1),
-        };
+        // W zoomie aktywny panel dostaje cały obszar, a pozostałe
+        // panele bieżącego okna zachowują rozmiar z układu.
+        let area = self.pane_area();
         let mut all = HashMap::new();
-        for window in &self.windows {
-            if let Some(layout) = &window.layout {
+        for (index, window) in self.windows.iter().enumerate() {
+            if self.zoomed && index == self.active_window {
+                all.insert(window.active, area);
+            } else if let Some(layout) = &window.layout {
                 layout.rects(area, &mut all);
             }
         }
@@ -1966,6 +2142,9 @@ impl Session {
             None => window.layout = Some(Layout::Leaf(id)),
         }
         window.active = id;
+        self.zoomed = false;
+        self.border_drag = None;
+        self.mouse_down = None;
         self.resize_panes();
     }
 
@@ -1981,6 +2160,9 @@ impl Session {
         });
         self.active_window = self.windows.len() - 1;
         self.copy_mode = false;
+        self.zoomed = false;
+        self.border_drag = None;
+        self.mouse_down = None;
         self.resize_panes();
     }
 
@@ -1989,6 +2171,9 @@ impl Session {
             self.last_window = self.active_window;
             self.active_window = index;
             self.copy_mode = false;
+            self.zoomed = false;
+            self.border_drag = None;
+            self.mouse_down = None;
             self.resize_panes();
         }
     }
@@ -2014,6 +2199,9 @@ impl Session {
             self.last_window = self.active_window;
         }
         self.copy_mode = false;
+        self.zoomed = false;
+        self.border_drag = None;
+        self.mouse_down = None;
         self.resize_panes();
     }
 
@@ -2033,6 +2221,9 @@ impl Session {
         }
         self.last_window = self.active_window;
         self.copy_mode = false;
+        self.zoomed = false;
+        self.border_drag = None;
+        self.mouse_down = None;
         self.resize_panes();
     }
 
@@ -2050,6 +2241,54 @@ impl Session {
             ));
         }
         out
+    }
+
+    /// Początek paska statusu przed segmentami okien:
+    /// ` mux:NAZWA ` (frame i kliknięcie liczą od tego samego).
+    fn status_prefix(&self) -> String {
+        format!(" mux:{} ", self.name)
+    }
+
+    /// Segmenty okien paska statusu: `0:win 1:win* 2:win-`
+    /// (* aktywne, - poprzednie), rozdzielane jedną spacją.
+    fn status_windows(&self) -> Vec<String> {
+        self.windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                format!(
+                    "{}:{}{}",
+                    i,
+                    w.name,
+                    if i == self.active_window {
+                        "*"
+                    } else if i == self.last_window && self.windows.len() > 1 {
+                        "-"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .collect()
+    }
+
+    /// Okno pod kolumną `x` (0-based) paska statusu, jeśli klik
+    /// trafia w segment `i:nazwa`; spacje między segmentami i
+    /// reszta paska zwracają None. Szerokości liczone w znakach,
+    /// jak przycinanie statusu w frame().
+    fn status_window_at(&self, x: usize) -> Option<usize> {
+        if self.rename.is_some() {
+            return None;
+        }
+        let mut pos = self.status_prefix().chars().count();
+        for (i, segment) in self.status_windows().iter().enumerate() {
+            let width = segment.chars().count();
+            if x >= pos && x < pos + width {
+                return Some(i);
+            }
+            pos += width + 1; // segment + spacja rozdzielająca
+        }
+        None
     }
 
     #[allow(clippy::needless_range_loop)] // indeksy prostokatow paneli na siatce ekranu
@@ -2120,25 +2359,8 @@ impl Session {
                 render_row(&screen[y])
             ));
         }
-        let windows: Vec<String> = self
-            .windows
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                format!(
-                    "{}:{}{}",
-                    i,
-                    w.name,
-                    if i == self.active_window {
-                        "*"
-                    } else if i == self.last_window && self.windows.len() > 1 {
-                        "-"
-                    } else {
-                        ""
-                    }
-                )
-            })
-            .collect();
+        let windows = self.status_windows();
+        let zoom = if self.zoomed { " [zoom]" } else { "" };
         let active = self.active_pane().unwrap_or(0);
         let scroll = self
             .active_pane()
@@ -2152,18 +2374,20 @@ impl Session {
             )
         } else if self.copy_mode {
             format!(
-                " mux:{} {} [copy -{}/{}] k/j PgUp/PgDn g/G q=wyjście ",
-                self.name,
+                "{} {}{} [copy -{}/{}] k/j PgUp/PgDn g/G q=wyjście ",
+                self.status_prefix().trim_end(),
                 windows.join(" "),
+                zoom,
                 scroll.0,
                 scroll.1
             )
         } else {
             format!(
-                " mux:{} {} panele:{} aktywny:{}  Ctrl-B c okno, n/p, %/\" podział, [ scroll, d detach ",
-                self.name,
+                "{} {}{} panele:{} aktywny:{}  Ctrl-B c okno, n/p, %/\" podział, [ scroll, d detach ",
+                self.status_prefix().trim_end(),
                 windows.join(" "),
-                rects.len(),
+                zoom,
+                self.window().map(|w| w.leaves().len()).unwrap_or(0),
                 active
             )
         };
@@ -2377,39 +2601,259 @@ impl Session {
         }
     }
 
+    /// Wysyła zdarzenie myszy do aplikacji panelu (współrzędne
+    /// względem panelu, przycięte do jego prostokąta).
+    fn forward_mouse(&mut self, id: usize, button: u16, sx: usize, sy: usize, pressed: bool) {
+        let (rx, ry) = match self.rects().get(&id) {
+            Some(rect) => (
+                sx.saturating_sub(rect.x).min(rect.w.saturating_sub(1)) + 1,
+                sy.saturating_sub(rect.y).min(rect.h.saturating_sub(1)) + 1,
+            ),
+            None => (1, 1),
+        };
+        let seq = format!(
+            "\x1b[<{};{};{}{}",
+            button,
+            rx,
+            ry,
+            if pressed { 'M' } else { 'm' }
+        );
+        if let Some(pane) = self.panes.get_mut(&id) {
+            let _ = pane.master.write_all(seq.as_bytes());
+        }
+    }
+
+    /// Przeciąganie separatora do punktu (sx, sy): ratio węzła
+    /// z pozycji wskaźnika, potem resize paneli. Zapis układu
+    /// robi autosave daemona (layout_text zmienia się z ratio).
+    fn border_drag_to(&mut self, sx: usize, sy: usize) {
+        let Some(drag) = self.border_drag.clone() else {
+            return;
+        };
+        let (pos, start, len) = if drag.vertical {
+            (sx, drag.area.x, drag.area.w)
+        } else {
+            (sy, drag.area.y, drag.area.h)
+        };
+        let usable = len.saturating_sub(1);
+        if usable == 0 {
+            return;
+        }
+        let a_len = pos.saturating_sub(start).min(usable);
+        let ratio = ((a_len * 100 + usable / 2) / usable) as u16;
+        if let Some(layout) = self
+            .windows
+            .get_mut(self.active_window)
+            .and_then(|w| w.layout.as_mut())
+        {
+            layout.set_ratio_at(&drag.path, ratio);
+        }
+        self.resize_panes();
+    }
+
+    /// Puszczenie lewego przycisku po naciśnięciu w panelu:
+    /// szybki swipe pionowy przewija stronę, podwójny klik
+    /// przełącza zoom, inaczej zaznaczenie kopiuje się jak dotąd.
+    fn mouse_release(&mut self, button: u16, sx: usize, sy: usize) {
+        let Some(down) = self.mouse_down.take() else {
+            // Puszczenie bez zapisanego naciśnięcia (np. zaznaczenie
+            // z klawiatury): zachowanie jak przed gestami.
+            if let Some((start, end)) = self.selection {
+                if start != end {
+                    self.yank_selection();
+                } else {
+                    self.selection = None;
+                }
+            }
+            self.dirty = true;
+            return;
+        };
+        if down.app_mouse {
+            self.forward_mouse(down.pane, button, sx, sy, false);
+            self.dirty = true;
+            return;
+        }
+        let now = now_ms();
+        let gesture = self.gestures.feed(
+            crate::mouse::MouseEvent {
+                button,
+                x: sx + 1,
+                y: sy + 1,
+                pressed: false,
+            },
+            now,
+        );
+        // Szybki, głównie pionowy swipe >= 6 wierszy: przewijanie
+        // strony zamiast kopiowania zaznaczenia. Palec w dół
+        // ciągnie historię w dół (starsze linie), palec w górę
+        // wraca ku żywemu widokowi. Wolne przeciągnięcie dalej
+        // zaznacza tekst, też pionowo.
+        let swipe = match gesture {
+            Some(crate::mouse::Gesture::Swipe { dir, dx, dy })
+                if dy.abs() >= 6
+                    && dy.abs() >= dx.abs() * 2
+                    && now.saturating_sub(down.started_ms) <= 800 =>
+            {
+                Some(dir)
+            }
+            _ => None,
+        };
+        if let Some(dir) = swipe {
+            let page = self.rows.saturating_sub(2).max(1) as isize;
+            if let Some(window) = self.windows.get_mut(self.active_window) {
+                if window.leaves().contains(&down.pane) {
+                    window.active = down.pane;
+                }
+            }
+            self.copy_mode = true;
+            self.selection = None;
+            self.copy_cursor = (
+                sx.min(self.cols.saturating_sub(1)),
+                sy.min(self.rows.saturating_sub(2)),
+            );
+            if let Some(g) = self.active_grid() {
+                g.scroll_view(match dir {
+                    crate::mouse::SwipeDir::Down => page,
+                    _ => -page,
+                });
+            }
+        } else if matches!(
+            gesture,
+            Some(crate::mouse::Gesture::Tap { double: true, .. })
+        ) {
+            // Podwójny klik panelu: zoom na cały obszar / powrót.
+            if let Some(window) = self.windows.get_mut(self.active_window) {
+                if window.leaves().contains(&down.pane) {
+                    window.active = down.pane;
+                }
+            }
+            self.zoomed = !self.zoomed;
+            self.selection = None;
+            self.copy_mode = false;
+            if let Some(g) = self.active_grid() {
+                g.scroll_to_bottom();
+            }
+            self.resize_panes();
+        } else if let Some((start, end)) = self.selection {
+            if start != end {
+                self.yank_selection();
+            } else {
+                self.selection = None;
+            }
+        }
+        self.dirty = true;
+    }
+
     /// Zdarzenie myszy SGR: button, x, y (1-based), pressed.
-    /// Klik = fokus panelu, kółko = scroll, przeciąganie = zaznaczenie.
-    /// Gdy aplikacja panelu zgłosiła mysz, zdarzenie idzie do niej.
+    /// Kolejność: przeciągany separator > pasek statusu >
+    /// separator (resize, też nad panelem z własną myszą) >
+    /// aplikacja panelu ze zgłoszoną myszą > fokus/zaznaczanie/
+    /// kółko/swipe/zoom po stronie mux.
     fn mouse_event(&mut self, button: u16, x: usize, y: usize, pressed: bool) {
+        use crate::mouse::{MouseEvent, MouseKind};
         let (sx, sy) = (x.saturating_sub(1), y.saturating_sub(1));
+        let kind = MouseEvent {
+            button,
+            x,
+            y,
+            pressed,
+        }
+        .kind();
+        // Trwające przeciąganie separatora przejmuje ruch i puszczenie.
+        if self.border_drag.is_some() {
+            match kind {
+                MouseKind::Drag if pressed => self.border_drag_to(sx, sy),
+                MouseKind::Left if !pressed => {
+                    self.border_drag_to(sx, sy);
+                    self.border_drag = None;
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
+        // Pasek statusu: klik segmentu okna przełącza okno.
+        if self.rows > 0 && sy == self.rows - 1 {
+            if kind == MouseKind::Left && pressed {
+                if let Some(index) = self.status_window_at(sx) {
+                    self.select_window(index);
+                }
+            }
+            self.dirty = true;
+            return;
+        }
+        // Puszczenie i przeciąganie należą do panelu naciśnięcia,
+        // nawet gdy wskaźnik wyszedł poza jego prostokąt.
+        if kind == MouseKind::Left && !pressed && self.mouse_down.is_some() {
+            self.mouse_release(button, sx, sy);
+            return;
+        }
+        if kind == MouseKind::Drag && pressed {
+            if let Some(down) = &self.mouse_down {
+                let (pane, app_mouse) = (down.pane, down.app_mouse);
+                if app_mouse {
+                    self.forward_mouse(pane, button, sx, sy, pressed);
+                } else {
+                    self.copy_cursor = (
+                        sx.min(self.cols.saturating_sub(1)),
+                        sy.min(self.rows.saturating_sub(2)),
+                    );
+                    self.update_selection();
+                }
+                self.dirty = true;
+                return;
+            }
+        }
+        // Naciśnięcie separatora zaczyna resize i wygrywa z
+        // fokusem/zaznaczaniem oraz myszą aplikacji panelu.
+        if kind == MouseKind::Left && pressed && !self.zoomed {
+            let drag = self
+                .window()
+                .and_then(|w| w.layout.as_ref())
+                .and_then(|layout| layout.border_at(self.pane_area(), sx, sy));
+            if let Some(drag) = drag {
+                self.border_drag = Some(drag);
+                self.mouse_down = None;
+                self.selection = None;
+                self.dirty = true;
+                return;
+            }
+        }
         let rects = self.rects();
         let hit = rects
             .iter()
             .find(|(_, r)| sx >= r.x && sx < r.x + r.w && sy >= r.y && sy < r.y + r.h)
             .map(|(id, r)| (*id, *r));
-        let Some((id, rect)) = hit else { return };
-        // Aplikacja pełnoekranowa z myszą dostaje zdarzenie sama.
+        let Some((id, _rect)) = hit else {
+            if kind == MouseKind::Left && !pressed {
+                self.mouse_release(button, sx, sy);
+            }
+            return;
+        };
+        // Aplikacja pełnoekranowa z myszą dostaje zdarzenie sama
+        // (klik przy okazji ustawia fokus na jej panel).
         let app_mouse = self
             .panes
             .get(&id)
             .map(|p| p.grid.mouse_mode != 0 && p.grid.sgr_mouse)
             .unwrap_or(false);
         if app_mouse && !self.copy_mode {
-            let seq = format!(
-                "\x1b[<{};{};{}{}",
-                button,
-                sx - rect.x + 1,
-                sy - rect.y + 1,
-                if pressed { 'M' } else { 'm' }
-            );
-            if let Some(pane) = self.panes.get_mut(&id) {
-                let _ = pane.master.write_all(seq.as_bytes());
+            if let Some(window) = self.windows.get_mut(self.active_window) {
+                window.active = id;
             }
+            if kind == MouseKind::Left && pressed {
+                self.mouse_down = Some(MouseDown {
+                    pane: id,
+                    app_mouse: true,
+                    started_ms: now_ms(),
+                });
+            }
+            self.forward_mouse(id, button, sx, sy, pressed);
+            self.dirty = true;
             return;
         }
-        match button {
-            64 if pressed => {
-                // Kółko w górę: tryb kopiowania + scroll.
+        match kind {
+            MouseKind::WheelUp if pressed => {
                 if let Some(window) = self.windows.get_mut(self.active_window) {
                     window.active = id;
                 }
@@ -2419,32 +2863,55 @@ impl Session {
                     g.scroll_view(3);
                 }
             }
-            65 if pressed => {
+            MouseKind::WheelDown if pressed => {
+                let offset = self
+                    .panes
+                    .get(&id)
+                    .map(|p| p.grid.scroll_offset)
+                    .unwrap_or(0);
+                if let Some(window) = self.windows.get_mut(self.active_window) {
+                    window.active = id;
+                }
+                if offset > 0 {
+                    self.copy_mode = true;
+                }
+                self.copy_cursor = (sx, sy);
                 if let Some(g) = self.active_grid() {
                     g.scroll_view(-3);
                 }
             }
-            0 if pressed => {
+            MouseKind::Left if pressed => {
                 if let Some(window) = self.windows.get_mut(self.active_window) {
                     window.active = id;
                 }
                 self.copy_mode = true;
                 self.copy_cursor = (sx, sy);
                 self.selection = Some(((sx, sy), (sx, sy)));
+                let now = now_ms();
+                self.mouse_down = Some(MouseDown {
+                    pane: id,
+                    app_mouse: false,
+                    started_ms: now,
+                });
+                self.gestures.feed(
+                    MouseEvent {
+                        button,
+                        x,
+                        y,
+                        pressed: true,
+                    },
+                    now,
+                );
             }
-            32 => {
-                // Przeciąganie z lewym przyciskiem.
+            MouseKind::Drag if pressed => {
+                // Przeciąganie bez zapisanego naciśnięcia (np.
+                // zaznaczenie zaczęte z klawiatury w copy mode).
                 self.copy_cursor = (sx, sy);
                 self.update_selection();
             }
-            0 if !pressed => {
-                if let Some((start, end)) = self.selection {
-                    if start != end {
-                        self.yank_selection();
-                        return;
-                    }
-                    self.selection = None;
-                }
+            MouseKind::Left if !pressed => {
+                self.mouse_release(button, sx, sy);
+                return;
             }
             _ => {}
         }
@@ -2584,6 +3051,9 @@ impl Session {
         }
         self.active_window = active_window.min(self.windows.len() - 1);
         self.last_window = self.active_window;
+        self.zoomed = false;
+        self.border_drag = None;
+        self.mouse_down = None;
         self.resize_panes();
         true
     }
@@ -2732,6 +3202,9 @@ impl Session {
                         window.active = leaves[(pos + 1) % leaves.len()];
                         self.dirty = true;
                     }
+                    if self.zoomed {
+                        self.resize_panes();
+                    }
                 }
             }
             0x02 => self.write_active(&[0x02]),
@@ -2821,6 +3294,10 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
         selection: None,
         clipboard_pending: None,
         saved_layout: String::new(),
+        border_drag: None,
+        mouse_down: None,
+        gestures: crate::mouse::GestureTracker::new(),
+        zoomed: false,
     };
     // Trwała sesja: daemon żyje po zamknięciu aplikacji klienta
     // (setsid przy starcie); układ odtwarzany na życzenie.
@@ -3016,20 +3493,29 @@ pub fn run_daemon_opts(name: &str, cwd: &Path, restore: bool) -> i32 {
                     }
                     break;
                 }
-                // Mysz SGR: ESC [ < b ; x ; y M/m
+                // Mysz SGR: ESC [ < b ; x ; y M/m (wspólny parser
+                // mouse::parse_sgr; niedokończony raport czeka na
+                // resztę bajtów w buforze klienta).
                 if data[i..].starts_with(b"\x1b[<") {
-                    if let Some(end) = data[i..].iter().position(|b| *b == b'M' || *b == b'm') {
-                        let seq = String::from_utf8_lossy(&data[i + 3..i + end]).to_string();
-                        let pressed = data[i + end] == b'M';
-                        let nums: Vec<usize> =
-                            seq.split(';').map(|v| v.parse().unwrap_or(0)).collect();
-                        if nums.len() == 3 && !guest {
-                            session.mouse_event(nums[0] as u16, nums[1], nums[2], pressed);
+                    match crate::mouse::parse_sgr(&data[i + 1..]) {
+                        Some((event, used)) => {
+                            if !guest {
+                                session.mouse_event(event.button, event.x, event.y, event.pressed);
+                            }
+                            i += 1 + used;
+                            continue;
                         }
-                        i += end + 1;
-                        continue;
+                        None => {
+                            // Brak terminatora M/m = raport urwany
+                            // na granicy chunka; z terminatorem to
+                            // obca sekwencja, przepuść bajt dalej.
+                            if data[i..].iter().any(|b| *b == b'M' || *b == b'm') {
+                                // spada do obsługi bajtu poniżej
+                            } else {
+                                break;
+                            }
+                        }
                     }
-                    break;
                 }
                 // Bracketed paste: treść wklejania bez interpretacji
                 // prefixu, prosto do panelu.
@@ -3297,6 +3783,10 @@ mod tests {
             selection: None,
             clipboard_pending: None,
             saved_layout: String::new(),
+            border_drag: None,
+            mouse_down: None,
+            gestures: crate::mouse::GestureTracker::new(),
+            zoomed: false,
         }
     }
 
@@ -3411,7 +3901,7 @@ mod tests {
         layout.split(7, 9, false);
         let order = vec![5, 7, 9];
         let encoded = layout.encode(&order);
-        assert_eq!(encoded, "V(L0,H(L1,L2))");
+        assert_eq!(encoded, "V50(L0,H50(L1,L2))");
         assert_eq!(Layout::decode(&encoded, &order), Some(layout));
         assert_eq!(Layout::decode("V(L0,", &order), None);
         assert_eq!(Layout::decode("L9", &order), None);
@@ -3449,6 +3939,216 @@ mod tests {
         assert!(text.contains("window {"), "{text}");
         assert!(text.contains("layout = \"L0\""), "{text}");
         assert!(text.contains("pane { cwd ="), "{text}");
+    }
+
+    /// Sesja z jednym oknem podzielonym pionowo 50/50 (panele 0, 1),
+    /// 41x10: separator w kolumnie x=20 (0-based), panele po 20.
+    fn split_session() -> Session {
+        let mut session = test_session();
+        session.windows = vec![Window {
+            name: "jeden".into(),
+            layout: Layout::decode("V50(L0,L1)", &[0, 1]),
+            active: 0,
+        }];
+        session.cols = 41;
+        session.rows = 10;
+        session
+    }
+
+    #[test]
+    fn layout_ratio_rects_and_encode_decode_compat() {
+        let order = vec![5, 7, 9];
+        // Stary zapis bez procentu czyta się jako 50 i zapisuje nowy.
+        let old = Layout::decode("V(L0,H(L1,L2))", &order).unwrap();
+        assert_eq!(old.encode(&order), "V50(L0,H50(L1,L2))");
+        // Nowy zapis: roundtrip i geometria wg procentów.
+        let layout = Layout::decode("V35(L0,H90(L1,L2))", &order).unwrap();
+        assert_eq!(layout.encode(&order), "V35(L0,H90(L1,L2))");
+        let mut rects = HashMap::new();
+        layout.rects(
+            Rect {
+                x: 0,
+                y: 0,
+                w: 101,
+                h: 51,
+            },
+            &mut rects,
+        );
+        assert_eq!(rects[&5].w, 35);
+        assert_eq!(rects[&7].x, 36);
+        assert_eq!(rects[&7].w, 65);
+        assert_eq!(rects[&7].h, 45);
+        assert_eq!(rects[&9].y, 46);
+        assert_eq!(rects[&9].h, 5);
+        // Procent przycinany do 10..=90, śmieci odrzucane.
+        assert_eq!(
+            Layout::decode("V5(L0,L1)", &order).unwrap().encode(&order),
+            "V10(L0,L1)"
+        );
+        assert_eq!(
+            Layout::decode("V200(L0,L1)", &order)
+                .unwrap()
+                .encode(&order),
+            "V90(L0,L1)"
+        );
+        assert_eq!(Layout::decode("Vx(L0,L1)", &order), None);
+        assert_eq!(Layout::decode("V50(L0,)", &order), None);
+        // Separator zagnieżdżony: ścieżka do węzła, zewnętrzny
+        // wygrywa na przecięciu, wnętrze panelu to nie separator.
+        let mut layout = Layout::decode("V50(L0,H50(L1,L2))", &order).unwrap();
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 81,
+            h: 23,
+        };
+        let inner = layout.border_at(area, 50, 11).unwrap();
+        assert_eq!(inner.path, vec![true]);
+        assert!(!inner.vertical);
+        let outer = layout.border_at(area, 40, 11).unwrap();
+        assert!(outer.path.is_empty());
+        assert!(outer.vertical);
+        assert!(layout.border_at(area, 10, 10).is_none());
+        assert!(layout.set_ratio_at(&[true], 30));
+        assert_eq!(layout.encode(&order), "V50(L0,H30(L1,L2))");
+    }
+
+    #[test]
+    fn border_drag_resizes_panes() {
+        let mut session = split_session();
+        session.windows[0].active = 1;
+        // Naciśnięcie separatora (x=21 w 1-based): bez fokusu i zaznaczania.
+        session.mouse_event(0, 21, 1, true);
+        assert!(session.border_drag.is_some());
+        assert_eq!(session.windows[0].active, 1);
+        assert!(session.selection.is_none());
+        assert!(!session.copy_mode);
+        // Przeciągnięcie do x=30 (0-based): 30/40 = 75%.
+        session.mouse_event(32, 31, 5, true);
+        let rects = session.rects();
+        assert_eq!(rects[&0].w, 30);
+        assert_eq!(rects[&1].x, 31);
+        assert_eq!(rects[&1].w, 10);
+        session.mouse_event(0, 31, 5, false);
+        assert!(session.border_drag.is_none());
+        // Ratio trafia do zapisu układu (autosave daemona).
+        assert!(session.layout_text().contains("V75(L0,L1)"));
+        // Separator działa też, gdy panele mają własną mysz aplikacji.
+        for id in [0, 1] {
+            let grid = &mut session.panes.get_mut(&id).unwrap().grid;
+            grid.mouse_mode = 1002;
+            grid.sgr_mouse = true;
+        }
+        session.mouse_event(0, 31, 1, true);
+        assert!(session.border_drag.is_some());
+        session.mouse_event(32, 11, 1, true);
+        session.mouse_event(0, 11, 1, false);
+        assert_eq!(session.rects()[&0].w, 10);
+        assert!(session.layout_text().contains("V25(L0,L1)"));
+        // Separator poziomy: obszar 40x10, separator y=4 (0-based).
+        let mut session = split_session();
+        session.windows[0].layout = Layout::decode("H50(L0,L1)", &[0, 1]);
+        session.cols = 40;
+        session.rows = 11;
+        session.mouse_event(0, 1, 5, true);
+        assert!(session.border_drag.is_some());
+        session.mouse_event(32, 1, 8, true);
+        session.mouse_event(0, 1, 8, false);
+        assert_eq!(session.rects()[&0].h, 7);
+        assert!(session.layout_text().contains("H78(L0,L1)"));
+    }
+
+    #[test]
+    fn status_bar_click_selects_window() {
+        let mut session = test_session();
+        // Status: " mux:test 0:jeden* 1:dwa ..." (kolumny 0-based).
+        assert!(session.frame().contains(" mux:test 0:jeden* 1:dwa"));
+        assert_eq!(session.status_window_at(9), None);
+        assert_eq!(session.status_window_at(10), Some(0));
+        assert_eq!(session.status_window_at(17), Some(0));
+        assert_eq!(session.status_window_at(18), None);
+        assert_eq!(session.status_window_at(19), Some(1));
+        assert_eq!(session.status_window_at(23), Some(1));
+        assert_eq!(session.status_window_at(24), None);
+        // Klik segmentu okna 1 w wierszu statusu (y = rows, 1-based)
+        // przełącza okno i wychodzi z zoomu.
+        session.zoomed = true;
+        session.mouse_event(0, 20, 10, true);
+        assert_eq!(session.active_window, 1);
+        assert!(!session.zoomed);
+        session.mouse_event(0, 20, 10, false);
+        assert_eq!(session.active_window, 1);
+        // Klik bieżącego okna nie przełącza ani nie zdejmuje zoomu.
+        session.zoomed = true;
+        session.mouse_event(0, 20, 10, true);
+        assert_eq!(session.active_window, 1);
+        assert!(session.zoomed);
+    }
+
+    #[test]
+    fn double_click_toggles_zoom() {
+        let mut session = split_session();
+        let click = |s: &mut Session| {
+            s.mouse_event(0, 2, 2, true);
+            s.mouse_event(0, 2, 2, false);
+        };
+        click(&mut session);
+        assert!(!session.zoomed);
+        click(&mut session);
+        assert!(session.zoomed);
+        let rects = session.rects();
+        assert_eq!(rects.len(), 1);
+        assert_eq!(
+            rects[&0],
+            Rect {
+                x: 0,
+                y: 0,
+                w: 41,
+                h: 9
+            }
+        );
+        assert_eq!(session.panes[&0].grid.cols, 41);
+        assert!(session.frame().contains("[zoom]"));
+        click(&mut session);
+        click(&mut session);
+        assert!(!session.zoomed);
+        assert_eq!(session.rects().len(), 2);
+        assert_eq!(session.rects()[&0].w, 20);
+        assert!(!session.frame().contains("[zoom]"));
+    }
+
+    #[test]
+    fn swipe_scrolls_page_instead_of_yank() {
+        let mut session = test_session();
+        session.cols = 40;
+        session.rows = 10;
+        // Swipe w dół (palec w dół, 7 wierszy): strona w historię,
+        // bez kopiowania zaznaczenia.
+        session.mouse_event(0, 5, 2, true);
+        session.mouse_event(32, 5, 8, true);
+        session.mouse_event(0, 5, 9, false);
+        assert!(session.copy_mode);
+        assert!(session.selection.is_none());
+        assert!(session.clipboard_pending.is_none());
+        assert_eq!(
+            session.panes[&0].grid.scroll_offset,
+            session.panes[&0].grid.scrollback.len()
+        );
+        // Swipe w górę: strona z powrotem do żywego widoku.
+        session.mouse_event(0, 5, 9, true);
+        session.mouse_event(32, 5, 3, true);
+        session.mouse_event(0, 5, 2, false);
+        assert_eq!(session.panes[&0].grid.scroll_offset, 0);
+        assert!(session.clipboard_pending.is_none());
+        // Wolne przeciągnięcie pionowe dalej zaznacza i kopiuje.
+        session.mouse_event(0, 1, 1, true);
+        if let Some(down) = &mut session.mouse_down {
+            down.started_ms = down.started_ms.saturating_sub(5000);
+        }
+        session.mouse_event(32, 1, 8, true);
+        session.mouse_event(0, 1, 9, false);
+        assert!(session.clipboard_pending.is_some());
+        assert!(!session.copy_mode);
     }
 
     #[test]

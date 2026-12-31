@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- Android-tools w ZLOM i COLA: builtiny `android`/`flash`/`serial`
+  (adb/fastboot z android-tools, heimdall, usb_modeswitch,
+  putty/plink, picocom/minicom/screen), wykrywanie urządzeń
+  adb/fastboot/USB z trybami flash, flashowanie własnego
+  urządzenia z potwierdzeniem `--confirm <serial>`, `--dry-run`
+  z SHA-256 obrazu, allowlista partycji, unlock/FRP/erase/wipe/
+  firehose odrzucane. COLA: `cola apk install|run` przez adb
+  (build cargo-apk + adb install -r + am start), `cola android`,
+  `cola flash`, `cola serial`, `cola usb`. Pakiety RDZA:
+  `repo/android-tools-index.json` (android-tools provides
+  adb/fastboot, picocom/minicom/screen/libusb/usbmuxd z indeksu
+  Termuxa) i deskryptory źródłowe
+  `Programs/rdza/packages/{heimdall,usb-modeswitch,putty}`.
+  Docs: docs/android-tools.md (+EN), man zlom/cola, podpowiedzi.
+
+- ZLOM mysz i dotyk: SGR 1006 w edytorze (klik kursor,
+  zaznaczanie + kopiowanie OSC 52, kółko/swipe historia), TUI
+  (klikalne zakładki/wiersze) i mux (przeciąganie granicy =
+  rozmiar panelu, klik okna, 2x klik zoom, swipe strona);
+  gesty tap/double/long/swipe z dotyku Termuxa, pinch po stronie
+  Termuxa, `ZLOM_MOUSE=0` wyłącza.
+
+- COLA bez cargo: `cola test` jak w cargo (lib i każda binarka,
+  integracja, doctesty, przykłady, selektory/filtr/--no-fail-fast,
+  CARGO_BIN_EXE_*), autodiscovery src/bin (Translations 57 binarek),
+  feature --all-features/--no-default-features i optional deps,
+  projekt tylko z Cargo.toml budowany natywnie, rust-toolchain.toml
+  bez shima rustup, fingerprint z wersją rustc (koniec E0786),
+  cache artefaktów rejestru, workspace w korzeniu repo
+  (cola test z korzenia = wszystkie projekty).
+
 - Poprawki po polowaniu na błędy + małe funkcje: `zlom doctor
   --fix` tworzy brakujące configi (0600, bez nadpisywania),
   katalogi i historię, naprawia uprawnienia i usuwa martwe

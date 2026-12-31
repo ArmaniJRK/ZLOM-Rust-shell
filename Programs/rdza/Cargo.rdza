@@ -3,7 +3,7 @@
 # docs/cola-native.md.
 package {
     name = "rdza"
-    version = "0.7.0"
+    version = "0.7.0-alpha.1"
     edition = "2021"
 }
 dependencies {

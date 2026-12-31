@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 pub const BUILTINS: &[(&str, &str)] = &[
     (":", ": — nic nie rób, status 0"),
+    ("android", "android tools|devices|install|shell|logcat|reboot|push|pull|usb|switch — adb/fastboot (android-tools), heimdall, usb_modeswitch; instalacja: rdza install android-tools"),
+    ("flash", "flash devices|info|PARTYCJA OBRAZ [--confirm SERIAL] [--dry-run]|heimdall PARTYCJA OBRAZ|heimdall pit — flashowanie własnego urządzenia z potwierdzeniem, allowlista partycji, bez unlock/FRP"),
+    ("serial", "serial list|open [PORT] [BAUD]|plink HOST|--serial PORT [BAUD] — terminal serial (picocom/minicom/screen) i PuTTY/plink"),
     ("alias", "alias [nazwa='wartość'] — pokaż lub ustaw aliasy"),
     ("backup", "backup create [nazwa] [--keep N]|list|show|verify|restore <nazwa> [--force]|delete <nazwa> — snapshoty sesji/configu/pluginów (~/.zlom/backups, SHA-256)"),
     ("bg", "bg [%id] — wznów zadanie w tle (SIGCONT)"),
@@ -227,6 +230,9 @@ pub fn run(
         "session" => crate::tools::cmd_session(Some(shell), args, out, err),
         "backup" => crate::backup::cmd_backup(Some(shell), args, out, err),
         "sysmon" => crate::tools::cmd_sysmon(args, out, err),
+        "android" => crate::android::cmd_android(shell, args, out, err),
+        "flash" => crate::android::cmd_flash(shell, args, out, err),
+        "serial" => crate::android::cmd_serial(shell, args, out, err),
         _ => {
             // Dynamiczne komendy pluginów API 2.0 (commands w
             // plugin.rdza): ładowane na żądanie, bez restartu.

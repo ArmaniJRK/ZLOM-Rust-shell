@@ -1,0 +1,15 @@
+# PuTTY/plink — build ze źródeł upstream (chiark.greenend.org.uk).
+# Wymaga: cmake, cc. Budujemy tylko plink (CLI, bez GUI).
+dependencies {
+    tools = ["cmake", "make", "cc"]
+    libraries = []
+}
+build {
+    step { program = "sh" args = ["build.sh"] }
+}
+install {
+    step { program = "sh" args = ["install.sh"] }
+}
+clean {
+    step { program = "sh" args = ["-c", "rm -rf build src"] }
+}

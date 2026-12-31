@@ -18,8 +18,12 @@ cola \- natywny builder w miejscu cargo i make
 .br
 .B cola watch [--once] [--interval 500ms] [--command check|build|test|run]
 .br
+.B cola apk install|run [-s SERIAL] [--dry-run]
+.br
+.B cola android|flash|serial|usb ...
+.br
 .SH OPIS
-COLA buduje projekty z manifestem Cola.rdza/Cargo.rdza bezpośrednio przez rustc, bez cargo i bez TOML. Zależności path: i swapsrv:nazwa@wersja (semver), workspace'y, cache przyrostowy, lockfile cola.lock.rdza. cola watch przebudowuje projekt przy zmianie plików. Komendy cargo deleguje do prawdziwego cargo tylko w trybie zgodności.
+COLA buduje projekty z manifestem Cola.rdza/Cargo.rdza bezpośrednio przez rustc, bez cargo i bez TOML. Zależności path: i swapsrv:nazwa@wersja (semver), workspace'y, cache przyrostowy, lockfile cola.lock.rdza. cola watch przebudowuje projekt przy zmianie plików. Android\-tools: cola apk install/run przez adb, cola flash fastboot/heimdall z potwierdzeniem serialem i allowlistą partycji (bez unlock/FRP), cola serial putty/plink/picocom, cola usb usb_modeswitch; instalacja narzędzi rdza install android\-tools. Komendy cargo deleguje do prawdziwego cargo tylko w trybie zgodności.
 .SH OPCJE
 .TP
 .B \-h, \-\-help

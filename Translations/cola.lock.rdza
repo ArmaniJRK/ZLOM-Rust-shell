@@ -1,0 +1,5 @@
+# cola.lock.rdza — generowane przez cola native, nie edytuj
+root {
+    name = "translations"
+    version = "0.4.0"
+}

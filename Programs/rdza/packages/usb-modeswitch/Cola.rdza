@@ -1,0 +1,16 @@
+# usb_modeswitch — build ze źródeł upstream (draisberghof.de).
+# Wymaga: make, libusb-1.0. Dane urządzeń: pakiet usb-modeswitch-data
+# z dystrybucji albo ręcznie do /usr/share/usb_modeswitch.
+dependencies {
+    tools = ["make", "cc"]
+    libraries = ["libusb-1.0"]
+}
+build {
+    step { program = "sh" args = ["build.sh"] }
+}
+install {
+    step { program = "sh" args = ["install.sh"] }
+}
+clean {
+    step { program = "sh" args = ["-c", "rm -rf build"] }
+}

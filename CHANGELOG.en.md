@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- Android tools in ZLOM and COLA: `android`/`flash`/`serial`
+  builtins and `cola android|flash|serial|usb` (adb/fastboot,
+  heimdall, usb_modeswitch, putty/plink, picocom), device
+  detection, own-device flashing with `--confirm <serial>`,
+  `--dry-run` with image SHA-256, partition allowlist,
+  unlock/FRP/erase rejected; `cola apk install|run` via adb.
+  RDZA packages: repo/android-tools-index.json and source
+  descriptors Programs/rdza/packages/{heimdall,usb-modeswitch,putty}.
+  Docs: docs/android-tools.en.md.
+
+- ZLOM mouse and touch: SGR 1006 in the editor (click cursor,
+  selection + OSC 52 copy, wheel/swipe history), TUI (clickable
+  tabs/rows) and mux (border drag resizes panes, window click,
+  double-click zoom, swipe paging); tap/double/long/swipe
+  gestures from Termux touch, pinch stays with Termux,
+  `ZLOM_MOUSE=0` disables.
+
+- COLA without cargo: `cola test` like cargo (lib and every bin,
+  integration, doctests, examples, selectors/filter/--no-fail-fast,
+  CARGO_BIN_EXE_*), src/bin autodiscovery (Translations 57 bins),
+  --all-features/--no-default-features and optional deps,
+  Cargo.toml-only projects built natively, rust-toolchain.toml
+  without the rustup shim, rustc version in the fingerprint
+  (no more E0786), registry artifact cache, root workspace
+  (cola test at the root = all projects).
+
 - Bug-hunt fixes + small features: `zlom doctor --fix` creates
   missing configs (0600, never overwriting), directories and
   history, fixes permissions and removes stale mux sockets;
