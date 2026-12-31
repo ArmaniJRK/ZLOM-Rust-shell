@@ -1,6 +1,6 @@
 [package]
 name = "zlom-ai"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version = "1.75"
 description = "ZLOM-AI offline local assistant: local knowledge/rules, explain/suggest/doctor, offline tests and code fixing, self-learning, ClamAV/auditd/Wazuh/OpenDKIM security modules; Rust core + MOULD core, no network by default"

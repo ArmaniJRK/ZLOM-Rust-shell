@@ -42,6 +42,7 @@ it does not know something.
     zlom-ai test auditd          # Linux Audit, read-only
     zlom-ai test wazuh           # Wazuh local offline
     zlom-ai test opendkim        # OpenDKIM config/header offline
+    zlom-ai test meth            # meth: binary metadata offline
     zlom-ai fix .                # code fix plan (dry-run)
     zlom-ai test fix . --apply   # test->fix->retest loop
     zlom-ai learn stats          # self-learning: rule weights
@@ -60,7 +61,7 @@ before the command; everything after the command is its argument.
 `test` runs ecosystem modules and any project with no network
 (`CARGO_NET_OFFLINE=true`, `--offline`; cola when available and
 the project has Cargo.rdza), reports in `~/.zlom-ai/tests/`.
-Test apps (buggy-rust, mould-ok, cx80-mix, clamav-smoke, audit-smoke, wazuh-smoke, opendkim-smoke, translations-smoke)
+Test apps (buggy-rust, mould-ok, cx80-mix, clamav-smoke, audit-smoke, wazuh-smoke, opendkim-smoke, meth-smoke, translations-smoke)
 run in a work copy; the repo original is untouched. `fix` is a
 dry-run with diff by default; writing only with `--apply` and a
 backup in `~/.zlom-ai/fix-backups/`. Self-learning means
@@ -122,11 +123,28 @@ user entries take precedence over the built-in base.
 
     cargo test
 
+## Security: meth (binary metadata)
+
+`test meth [path]` (alias `meth`) analyzes ELF/PE/APK binary
+metadata offline: sections with entropy, imports, strings
+(counted only), ELF hardening (PIE/NX/RELRO). Without a path
+it takes the ecosystem binaries from PATH/cache/target and
+the SWAPSRV index. It prefers `rdza meth analyze --json`,
+otherwise a built-in parser; the report says which path was
+used. Findings: section entropy > 7.2, `.symtab`/`.strtab`
+in the binary (strip for release), missing PIE/NX/RELRO,
+network/crypto imports not declared in capabilities,
+extension not matching the type, SHA-256 change since the
+previous audit. Metadata and heuristics only, no payload
+signatures — findings are hints, not proof. Meth is the 5th
+security module in `audit security`/`all` and the schedule;
+the meth-smoke test app exercises it on a synthetic ELF.
+
 ## Auditing app and schedule
 
 `zlom-ai audit all|security|modules` (alias `audyt`) runs one
 combined audit of the 12 ecosystem programs plus the
-ClamAV/auditd/Wazuh/OpenDKIM security modules: an
+ClamAV/auditd/Wazuh/OpenDKIM/meth security modules: an
 OK/WARN/FAIL/CRITICAL verdict (codes 0/1/2/3), the
 WARN/CRITICAL/INFECTED/SKIP list, the trend vs the previous
 audit, and history in `~/.zlom-ai/audits/` (`audit report`,

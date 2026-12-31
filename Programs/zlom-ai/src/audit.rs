@@ -1412,11 +1412,14 @@ mod tests {
         assert_eq!(Scope::parse("security").unwrap(), Scope::Security);
         assert!(Scope::parse("nie-ma").is_err());
         let (security, _) = scope_modules(&Scope::Security, false);
-        assert_eq!(security, vec!["clamav", "auditd", "wazuh", "opendkim"]);
+        assert_eq!(
+            security,
+            vec!["clamav", "auditd", "wazuh", "opendkim", "meth"]
+        );
         let (modules, _) = scope_modules(&Scope::Modules, false);
         assert_eq!(modules.len(), 12);
         let (all, source) = scope_modules(&Scope::All, false);
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 17);
         assert_eq!(source, "builtin");
     }
 

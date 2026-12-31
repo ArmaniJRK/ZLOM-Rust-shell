@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- ZLOM-AI 0.2.2: meth jako 5. moduł bezpieczeństwa aplikacji
+  audytującej (`test meth [sciezka]`, alias `meth`) — metadata
+  binarek ELF/PE/APK offline, entropia sekcji, .symtab,
+  hardening PIE/NX/RELRO, importy, zmiana SHA-256; preferuje
+  `rdza meth analyze --json`, bez RDZY wbudowany parser.
+  Bez sygnatur payloadów. audit security = 5 modułów,
+  audit all = 17, index SWAPSRV 19 programów, aplikacja
+  testowa meth-smoke.
+
 - CX80 0.3.0: trzy nowe rdzenie Go, Java i PHP tak samo jak
   pozostałe (src/cores/{go,java,php}.rs: reguły, wykrywanie,
   parse/emit/check, snippet 42) — razem 11 rdzeni, język x11,

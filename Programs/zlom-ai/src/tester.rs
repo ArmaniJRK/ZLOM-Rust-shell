@@ -13,6 +13,7 @@ use crate::clamav;
 use crate::config::Lang;
 use crate::fixer;
 use crate::learning;
+use crate::meth;
 use crate::mould_core;
 use crate::ollama::json_escape;
 use crate::opendkim;
@@ -34,6 +35,8 @@ pub enum ModuleKind {
     Wazuh,
     /// OpenDKIM: config/nagłówek DKIM offline (SKIP bez instalacji).
     Opendkim,
+    /// Meth: metadata binarek ELF/PE/APK, heurystyki offline.
+    Meth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,6 +153,13 @@ const MODULES: &[ModuleInfo] = &[
         desc_pl: "OpenDKIM: podpisywanie/weryfikacja DKIM, config offline (SKIP bez instalacji)",
         desc_en: "OpenDKIM: DKIM signing/verification, offline config (SKIP without installation)",
         kind: ModuleKind::Opendkim,
+    },
+    ModuleInfo {
+        name: "meth",
+        dir: ".",
+        desc_pl: "meth: metadata binarek ekosystemu ELF/PE/APK, entropia/sekcje/hardening (heurystyki, bez sygnatur payloadów)",
+        desc_en: "meth: ecosystem binary metadata ELF/PE/APK, entropy/sections/hardening (heuristics, no payload signatures)",
+        kind: ModuleKind::Meth,
     },
     ModuleInfo {
         name: "zlom-usb",
@@ -649,6 +659,28 @@ pub fn run_module(
                 output_tail: opendkim::format_report(&report, lang),
             }
         }
+        ModuleKind::Meth => {
+            let report = meth::analyze(None, Some(root), home, lang);
+            let skipped = report.verdict == meth::Verdict::Skip;
+            ModuleResult {
+                name: module.name.to_string(),
+                dir: root.to_path_buf(),
+                command: "zlom-ai test meth".into(),
+                summary: TestSummary {
+                    passed: report.files.len(),
+                    failed: report.warnings.len(),
+                    ignored: report.infos.len(),
+                    failed_names: report.warnings.clone(),
+                    error_lines: Vec::new(),
+                },
+                success: matches!(report.verdict, meth::Verdict::Ok | meth::Verdict::Skip),
+                skipped,
+                verdict_override: Some(report.verdict.code()),
+                duration_ms: report.duration_ms,
+                error: report.message.clone(),
+                output_tail: meth::format_report(&report, lang),
+            }
+        }
     }
 }
 
@@ -851,6 +883,11 @@ const APPS: &[TestApp] = &[
         desc_en: "OpenDKIM: synthetic config and DKIM-Signature header offline (tools SKIP without installation)",
     },
     TestApp {
+        name: "meth-smoke",
+        desc_pl: "meth: syntetyczny ELF generowany w kopii roboczej, metadata/hardening/.symtab",
+        desc_en: "meth: synthetic ELF generated in the work copy, metadata/hardening/.symtab",
+    },
+    TestApp {
         name: "translations-smoke",
         desc_pl: "tłumaczenia py/rust/mould tam i z powrotem przez Translations",
         desc_en: "py/rust/mould round-trip translations via Translations",
@@ -940,7 +977,7 @@ fn copy_tree(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
 pub fn copy_app(name: &str, home: &Path, root: Option<&Path>) -> Result<PathBuf, String> {
     if app_by_name(name).is_none() {
         return Err(format!(
-            "nieznana aplikacja testowa {name:?} (buggy-rust|mould-ok|cx80-mix|clamav-smoke|audit-smoke|wazuh-smoke|opendkim-smoke|translations-smoke)"
+            "nieznana aplikacja testowa {name:?} (buggy-rust|mould-ok|cx80-mix|clamav-smoke|audit-smoke|wazuh-smoke|opendkim-smoke|meth-smoke|translations-smoke)"
         ));
     }
     let apps_dir = find_apps_dir(root)
@@ -1204,6 +1241,40 @@ fn run_app_once(name: &str, work: &Path, lang: Lang) -> AppOutcome {
                 summary: None,
             }
         }
+        "meth-smoke" => {
+            // Syntetyczny ELF powstaje dopiero w kopii roboczej.
+            let file = work.join("synthetic");
+            if let Err(e) = std::fs::write(&file, meth::synthetic_elf()) {
+                return AppOutcome {
+                    success: false,
+                    skipped: false,
+                    output: e.to_string(),
+                    summary: None,
+                };
+            }
+            let report = meth::analyze(Some(&file), None, None, lang);
+            let parsed_ok = report.files.len() == 1
+                && report.files[0].kind == "ELF"
+                && report.warnings.iter().any(|w| w.contains(".symtab"))
+                && !report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("entropia") || w.contains("PIE"));
+            AppOutcome {
+                success: parsed_ok,
+                skipped: false,
+                output: format!(
+                    "{}\nrdza meth: {}",
+                    meth::format_report(&report, lang),
+                    if meth::find_rdza(None).is_some() {
+                        "dostępna (preferowana droga)"
+                    } else {
+                        "brak, wbudowany parser"
+                    }
+                ),
+                summary: None,
+            }
+        }
         "translations-smoke" => {
             let mut lines = Vec::new();
             let mut ok = true;
@@ -1434,6 +1505,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
             "auditd",
             "wazuh",
             "opendkim",
+            "meth",
         ] {
             assert!(names.contains(&expected), "{names:?}");
         }

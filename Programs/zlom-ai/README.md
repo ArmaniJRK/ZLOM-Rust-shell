@@ -40,6 +40,7 @@ gdy czegoś nie wie.
     zlom-ai test auditd          # Linux Audit tylko-do-odczytu
     zlom-ai test wazuh           # Wazuh lokalnie offline
     zlom-ai test opendkim        # OpenDKIM config/nagłówek offline
+    zlom-ai test meth            # meth: metadata binarek offline
     zlom-ai fix .                # plan poprawek kodu (dry-run)
     zlom-ai test fix . --apply   # pętla test->poprawka->retest
     zlom-ai learn stats          # samonauka: wagi reguł
@@ -60,7 +61,7 @@ komendą; wszystko po komendzie jest jej argumentem.
 i projekt ma Cargo.rdza), raporty w `~/.zlom-ai/tests/`.
 Aplikacje testowe (buggy-rust, mould-ok, cx80-mix,
 clamav-smoke, audit-smoke, wazuh-smoke, opendkim-smoke,
-translations-smoke) działają w kopii roboczej, oryginał
+meth-smoke, translations-smoke) działają w kopii roboczej, oryginał
 w repo nietknięty. `fix` domyślnie dry-run z diffem; zapis
 tylko z `--apply` i backupem do `~/.zlom-ai/fix-backups/`.
 Samonauka to uczenie na lokalnych doświadczeniach i indeksie
@@ -69,9 +70,9 @@ niewiadomych) — nie trening modelu językowego i nigdy nie
 omija zgody na zapis. Szczegóły: `docs/zlom-ai-testy.md`
 w korzeniu repo.
 
-## Bezpieczeństwo: ClamAV, auditd, Wazuh, OpenDKIM
+## Bezpieczeństwo: ClamAV, auditd, Wazuh, OpenDKIM, meth
 
-Cztery moduły bezpieczeństwa w aplikacji testującej, offline
+Pięć modułów bezpieczeństwa w aplikacji testującej, offline
 i tylko-do-odczytu domyślnie; brak narzędzia/instalacji to
 werdykt SKIP z podpowiedzią, nie porażka (`test all` też):
 
@@ -92,10 +93,24 @@ werdykt SKIP z podpowiedzią, nie porażka (`test all` też):
   prawa kluczy po metadanych (treści nigdy nie czyta),
   nagłówek DKIM-Signature offline; DNS tylko za jawnym
   `--dns`. Kluczy nie generuje, usług nie restartuje.
+- `test meth [sciezka]` (alias `meth`) — metadata binarek
+  ELF/PE/APK offline: sekcje z entropią, importy, stringi
+  (tylko liczone), hardening ELF (PIE/NX/RELRO). Bez ścieżki
+  binarki ekosystemu z PATH/cache/target i indexu SWAPSRV.
+  Preferuje `rdza meth analyze --json`, bez RDZY wbudowany
+  parser; raport mówi, której drogi użyto. Ustalenia:
+  entropia sekcji > 7,2, `.symtab`/`.strtab` w binarce
+  (strip na release), brak PIE/NX/RELRO, importy
+  sieciowe/krypto niedeklarowane w capabilities,
+  rozszerzenie niezgodne z typem, zmiana SHA-256 od
+  poprzedniego audytu (hashe w `~/.zlom-ai/tests/`).
+  Tylko metadata i heurystyki, bez sygnatur payloadów —
+  ustalenia to wskazówki, nie dowód. Meth jest 5. modułem
+  bezpieczeństwa w `audit security`/`all` i harmonogramie.
 
 Aplikacje testowe clamav-smoke (EICAR generowany tylko
-w kopii roboczej), audit-smoke, wazuh-smoke i opendkim-smoke
-ćwiczą parsery na sztucznych danych.
+w kopii roboczej), audit-smoke, wazuh-smoke, opendkim-smoke
+i meth-smoke (syntetyczny ELF w kopii roboczej) ćwiczą parsery na sztucznych danych.
 
 ## Opcjonalna ollama (tylko localhost)
 
@@ -158,7 +173,7 @@ wpisy użytkownika mają pierwszeństwo przed wbudowaną bazą.
 
 `zlom-ai audit all|security|modules` (alias `audyt`) robi jeden
 łączny audyt 12 programów ekosystemu i modułów bezpieczeństwa
-ClamAV/auditd/Wazuh/OpenDKIM: werdykt OK/WARN/FAIL/CRITICAL
+ClamAV/auditd/Wazuh/OpenDKIM/meth: werdykt OK/WARN/FAIL/CRITICAL
 (kody 0/1/2/3), lista WARN/CRITICAL/INFECTED/SKIP, trend
 względem poprzedniego audytu, historia w `~/.zlom-ai/audits/`
 (`audit report`, `audit history`). SKIP (brak narzędzia, np.

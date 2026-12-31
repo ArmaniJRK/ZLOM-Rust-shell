@@ -60,6 +60,11 @@ pub const ECOSYSTEM: &[(&str, &str, &str)] = &[
         "",
         "moduł bezpieczeństwa: OpenDKIM (zlom-ai test opendkim)",
     ),
+    (
+        "meth",
+        "",
+        "moduł bezpieczeństwa: meth, metadata binarek (zlom-ai test meth)",
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq)]

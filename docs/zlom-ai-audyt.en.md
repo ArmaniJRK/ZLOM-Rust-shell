@@ -1,7 +1,7 @@
 # zlom-ai auditing app and SWAPSRV autostart
 
 A small security package for the ZLOM ecosystem: the ClamAV,
-auditd, Wazuh and OpenDKIM modules gathered into the zlom-ai
+auditd, Wazuh, OpenDKIM and meth modules gathered into the zlom-ai
 auditing app, which tests all programs periodically, while the
 SWAPSRV server starts itself when any program starts and exposes
 an index of shareable programs/modules.
@@ -14,7 +14,7 @@ and the module can be swapped.
 ## Combined audit
 
 ```bash
-zlom-ai audit all          # 12 programs + ClamAV/auditd/Wazuh/OpenDKIM
+zlom-ai audit all          # 12 programs + ClamAV/auditd/Wazuh/OpenDKIM/meth (17 modules)
 zlom-ai audit security     # only the 4 security modules
 zlom-ai audit modules      # only the 12 programs
 zlom-ai audyt              # alias
@@ -34,11 +34,19 @@ audits). The program list comes from the SWAPSRV index when the
 server runs; otherwise the built-in list applies.
 
 Security modules individually:
-`zlom-ai test clamav|auditd|wazuh|opendkim` (details:
+`zlom-ai test clamav|auditd|wazuh|opendkim|meth` (details:
 docs/zlom-ai-testy.en.md). Read-only/report by default, offline;
 quarantine, rules and config only explicitly with `--apply` and
 a backup. ClamAV never updates its database (freshclam manually),
 OpenDKIM checks DNS only with explicit `--dns`.
+Meth (`test meth [path]`, alias `meth`) analyzes ELF/PE/APK
+binary metadata offline: sections with entropy, imports,
+PIE/NX/RELRO hardening; without a path, the ecosystem
+binaries. It prefers `rdza meth analyze --json`, otherwise
+a built-in parser. Findings are heuristics (entropy > 7.2,
+.symtab, missing PIE/NX/RELRO, undeclared network imports,
+SHA-256 change), with no payload signatures — hints, not
+proof.
 
 ## Periodic testing (schedule)
 

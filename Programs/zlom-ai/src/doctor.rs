@@ -4,8 +4,8 @@
 
 use crate::config::{check_model_file, validate_ollama_url, Config, Lang};
 use crate::{
-    audit, auditd, clamav, history, knowledge, mould_core, ollama, opendkim, swapsrv_autostart,
-    tester, wazuh,
+    audit, auditd, clamav, history, knowledge, meth, mould_core, ollama, opendkim,
+    swapsrv_autostart, tester, wazuh,
 };
 use std::time::Duration;
 
@@ -356,6 +356,27 @@ pub fn doctor(config: &Config, probe: bool, lang: Lang) -> Vec<Check> {
             "opendkim",
             Status::Warn,
             opendkim::install_hint(lang).to_string(),
+        )),
+    }
+
+    // Meth: metadata binarek; preferowana rdza meth, inaczej parser wbudowany.
+    match meth::find_rdza(None) {
+        Some(path) => checks.push(check(
+            "meth",
+            Status::Ok,
+            format!(
+                "{} (rdza meth analyze --json; metadata ELF/PE/APK offline)",
+                path.display()
+            ),
+        )),
+        None => checks.push(check(
+            "meth",
+            Status::Ok,
+            if pl {
+                "wbudowany parser metadata ELF/PE/APK (bez RDZY też działa)".to_string()
+            } else {
+                "built-in ELF/PE/APK metadata parser (works without RDZA too)".to_string()
+            },
         )),
     }
 

@@ -1,7 +1,7 @@
 # Aplikacja audytująca zlom-ai i autostart SWAPSRV
 
 Mała paczka bezpieczeństwa ekosystemu ZLOM: moduły ClamAV, auditd,
-Wazuh i OpenDKIM zebrane w aplikacji audytującej zlom-ai, która
+Wazuh, OpenDKIM i meth zebrane w aplikacji audytującej zlom-ai, która
 testuje wszystkie programy co jakiś czas, a serwer SWAPSRV
 uruchamia się sam przy starcie któregokolwiek programu i wystawia
 index programów/modułów do współdzielenia.
@@ -14,8 +14,8 @@ o coś innego — sprostuj, moduł da się podmienić.
 ## Audyt łączny
 
 ```bash
-zlom-ai audit all          # 12 programów + ClamAV/auditd/Wazuh/OpenDKIM
-zlom-ai audit security     # tylko 4 moduły bezpieczeństwa
+zlom-ai audit all          # 12 programów + ClamAV/auditd/Wazuh/OpenDKIM/meth (17 modułów)
+zlom-ai audit security     # tylko 5 modułów bezpieczeństwa
 zlom-ai audit modules      # tylko 12 programów
 zlom-ai audyt              # alias
 zlom-ai audit all --json
@@ -34,11 +34,18 @@ Historia: `~/.zlom-ai/audits/` (0600, rotacja 100 audytów).
 Lista programów do audytu pochodzi z indexu SWAPSRV, gdy serwer
 działa; bez serwera obowiązuje lista wbudowana.
 
-Moduły bezpieczeństwa osobno: `zlom-ai test clamav|auditd|wazuh|opendkim`
+Moduły bezpieczeństwa osobno: `zlom-ai test clamav|auditd|wazuh|opendkim|meth`
 (szczegóły: docs/zlom-ai-testy.md). Domyślnie tylko odczyt/raport,
 offline; kwarantanna, reguły i config tylko świadomie z `--apply`
 i backupem. ClamAV nie aktualizuje bazy (freshclam ręcznie),
 OpenDKIM sprawdza DNS tylko za jawnym `--dns`.
+Meth (`test meth [sciezka]`, alias `meth`) analizuje metadata
+binarek ELF/PE/APK offline: sekcje z entropią, importy,
+hardening PIE/NX/RELRO; bez ścieżki binarki ekosystemu.
+Preferuje `rdza meth analyze --json`, inaczej wbudowany
+parser. Ustalenia to heurystyki (entropia > 7,2, .symtab,
+brak PIE/NX/RELRO, niedeklarowane importy sieciowe, zmiana
+SHA-256), bez sygnatur payloadów — wskazówki, nie dowód.
 
 ## Testowanie co jakiś czas (harmonogram)
 

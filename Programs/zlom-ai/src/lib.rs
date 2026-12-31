@@ -22,6 +22,7 @@ pub mod fixer;
 pub mod history;
 pub mod knowledge;
 pub mod learning;
+pub mod meth;
 pub mod mould_core;
 pub mod ollama;
 pub mod opendkim;

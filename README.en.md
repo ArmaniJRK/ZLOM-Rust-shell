@@ -35,9 +35,9 @@ offline anywhere cargo runs (Linux, Termux).
   service registry, app data.
 - `Programs/zlom-dev` — ZLOM-DEV dev center: git, Rust build/tests,
   diagnostics, RDZA/COLA integration.
-- `Programs/zlom-ai` — ZLOM-AI 0.2.1 offline local assistant
+- `Programs/zlom-ai` — ZLOM-AI 0.2.2 offline local assistant
   and auditing app; offline module/test-app tests, a combined
-  audit of the programs + ClamAV/auditd/Wazuh/OpenDKIM with a
+  audit of the programs + ClamAV/auditd/Wazuh/OpenDKIM/meth with a
   trend and a periodic-testing schedule (off by default),
   rule-based code fixing (dry-run/--apply with backup) and
   self-learning from experience and a BM25 index (not model

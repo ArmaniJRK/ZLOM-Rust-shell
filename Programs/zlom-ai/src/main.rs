@@ -10,8 +10,8 @@ use std::time::Duration;
 use zlom_ai::config::{validate_ollama_url, Config, Lang};
 use zlom_ai::knowledge::{self, Answer, Source};
 use zlom_ai::{
-    audit, auditd, clamav, doctor, explain_command, fixer, history, learning, mould_core, ollama,
-    opendkim, suggest, swapsrv_autostart, tester, wazuh,
+    audit, auditd, clamav, doctor, explain_command, fixer, history, learning, meth, mould_core,
+    ollama, opendkim, suggest, swapsrv_autostart, tester, wazuh,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -63,7 +63,7 @@ KOMENDY:
   audit [all|security|modules] [--json] [--notify]
                                aplikacja audytująca: łączny audyt
                                12 programów + ClamAV/auditd/Wazuh/
-                               OpenDKIM, trend, historia w
+                               OpenDKIM/meth, trend, historia w
                                ~/.zlom-ai/audits/ (alias: audyt;
                                SKIP = brak narzędzia, nie porażka;
                                kody OK=0 WARN=1 FAIL=2 CRITICAL=3)
@@ -95,6 +95,11 @@ KOMENDY:
                                proponowana konfiguracja dry-run;
                                --apply z backupem, kluczy nie
                                generuje, usług nie restartuje
+  test meth [sciezka]          meth: metadata binarek ELF/PE/APK
+                               offline, entropia/sekcje/hardening
+                               (alias: meth; bez ścieżki binarki
+                               ekosystemu; heurystyki, bez
+                               sygnatur payloadów)
   test fix [sciezka|app NAZWA] [--apply] [--rounds N]
                                pętla test->poprawka->retest
                                (domyślnie dry-run, maks. 3 rundy)
@@ -713,12 +718,39 @@ fn cmd_opendkim(config: &Config, rest: &[String]) -> Result<i32, String> {
     Ok(report.verdict.exit_code())
 }
 
+fn cmd_meth(config: &Config, rest: &[String]) -> Result<i32, String> {
+    let lang = config.lang.unwrap_or(Lang::Pl);
+    let (json_flag, rest) = take_flag(rest, "--json");
+    let json = config.json || json_flag;
+    let (root_arg, rest) = take_value_flag(&rest, "--root")?;
+    for arg in &rest {
+        if arg.starts_with("--") {
+            return Err(format!("meth: nieznana opcja {arg}"));
+        }
+    }
+    if rest.len() > 1 {
+        return Err("meth: jedna ścieżka albo żadna (binarki ekosystemu)".into());
+    }
+    let home = config.ai_home();
+    let root = repo_root_arg(&root_arg).ok();
+    let target = rest.first().map(PathBuf::from);
+    let report = meth::analyze(target.as_deref(), root.as_deref(), Some(&home), lang);
+    record(config, "meth", "");
+    if json {
+        println!("{}", meth::report_json(&report));
+    } else {
+        println!("{}", meth::format_report(&report, lang));
+    }
+    Ok(report.verdict.exit_code())
+}
+
 fn cmd_test(config: &Config, rest: &[String]) -> Result<i32, String> {
     match rest.first().map(|s| s.as_str()) {
         Some("clamav") | Some("antywirus") => return cmd_clamav(config, &rest[1..]),
         Some("auditd") => return cmd_auditd(config, &rest[1..]),
         Some("wazuh") => return cmd_wazuh(config, &rest[1..]),
         Some("opendkim") => return cmd_opendkim(config, &rest[1..]),
+        Some("meth") => return cmd_meth(config, &rest[1..]),
         _ => {}
     }
     let lang = config.lang.unwrap_or(Lang::Pl);
@@ -753,6 +785,7 @@ fn cmd_test(config: &Config, rest: &[String]) -> Result<i32, String> {
                         tester::ModuleKind::Auditd => "zlom-ai test auditd".to_string(),
                         tester::ModuleKind::Wazuh => "zlom-ai test wazuh".to_string(),
                         tester::ModuleKind::Opendkim => "zlom-ai test opendkim".to_string(),
+                        tester::ModuleKind::Meth => "zlom-ai test meth".to_string(),
                         tester::ModuleKind::Project => root
                             .as_ref()
                             .and_then(|r| tester::test_command(&r.join(module.dir)).ok())
@@ -1527,6 +1560,7 @@ fn run(parsed: Parsed) -> Result<i32, String> {
         "audit" | "audyt" => cmd_audit(config, rest),
         "wazuh" => cmd_wazuh(config, rest),
         "opendkim" => cmd_opendkim(config, rest),
+        "meth" => cmd_meth(config, rest),
         "fix" | "popraw" => cmd_fix(config, rest),
         "learn" | "samonauka" => cmd_learn(config, rest),
         "naucz" => {
@@ -1550,7 +1584,7 @@ fn run(parsed: Parsed) -> Result<i32, String> {
             Ok(0)
         }
         other => Err(format!(
-            "nieznana komenda {other:?} (ask|chat|doctor|explain|suggest|history|knowledge|privacy|mould|test|audit|clamav|auditd|wazuh|opendkim|fix|learn; -h = pomoc)"
+            "nieznana komenda {other:?} (ask|chat|doctor|explain|suggest|history|knowledge|privacy|mould|test|audit|clamav|auditd|wazuh|opendkim|meth|fix|learn; -h = pomoc)"
         )),
     }
 }

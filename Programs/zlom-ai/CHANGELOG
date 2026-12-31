@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.2
+
+- Meth jako 5. moduł bezpieczeństwa aplikacji audytującej:
+  `zlom-ai test meth [sciezka]` (alias `meth`) — metadata
+  binarek ELF/PE/APK offline (sekcje z entropią, importy,
+  stringi tylko liczone, hardening PIE/NX/RELRO), bez ścieżki
+  binarki ekosystemu z PATH/cache/target i indexu SWAPSRV
+  (19 programów). Preferuje `rdza meth analyze --json`
+  (ZLOM_AI_RDZA), bez RDZY wbudowany parser; raport mówi,
+  której drogi użyto. Ustalenia heurystyczne: entropia
+  sekcji > 7,2, .symtab/.strtab (strip), brak PIE/NX/RELRO,
+  importy sieciowe/krypto niedeklarowane, rozszerzenie
+  niezgodne z typem, zmiana SHA-256 od poprzedniego audytu.
+  Bez sygnatur payloadów. `audit security` = 5 modułów,
+  `audit all` = 17, harmonogram obejmuje meth automatycznie.
+  Aplikacja testowa meth-smoke (syntetyczny ELF w kopii
+  roboczej). doctor/knowledge/suggest/wrapper/man/docs.
+
 ## 0.2.1
 
 - Aplikacja audytująca: `zlom-ai audit all|security|modules`

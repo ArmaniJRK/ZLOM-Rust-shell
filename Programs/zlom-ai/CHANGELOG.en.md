@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.2
+
+- Meth as the 5th security module of the auditing app:
+  `zlom-ai test meth [path]` (alias `meth`) — ELF/PE/APK
+  binary metadata offline (sections with entropy, imports,
+  strings counted only, PIE/NX/RELRO hardening), without a
+  path the ecosystem binaries from PATH/cache/target and the
+  SWAPSRV index (19 programs). Prefers
+  `rdza meth analyze --json` (ZLOM_AI_RDZA), otherwise a
+  built-in parser; the report says which path was used.
+  Heuristic findings: section entropy > 7.2,
+  .symtab/.strtab (strip), missing PIE/NX/RELRO, undeclared
+  network/crypto imports, extension/type mismatch, SHA-256
+  change since the previous audit. No payload signatures.
+  `audit security` = 5 modules, `audit all` = 17, the
+  schedule covers meth automatically. meth-smoke test app
+  (synthetic ELF in the work copy). doctor/knowledge/
+  suggest/wrapper/man/docs updated.
+
 ## 0.2.1
 
 - Auditing app: `zlom-ai audit all|security|modules` (alias

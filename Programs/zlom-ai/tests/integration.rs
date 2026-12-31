@@ -895,20 +895,21 @@ fn cli_audit_security_skip_trend_history_schedule_daemon() {
         ("ZLOM_AI_WAZUH_CONTROL", missing.to_str().unwrap()),
         ("ZLOM_AI_WAZUH_HOME", missing.to_str().unwrap()),
         ("ZLOM_AI_OPENDKIM", missing.to_str().unwrap()),
+        ("ZLOM_AI_METH_BINARIES", "none"),
         ("ZLOM_AI_SYSTEMCTL", "none"),
     ];
     // Audyt bezpieczeństwa bez narzędzi: same SKIP, werdykt OK.
     let (code, out, err) = run_bin_env(&["audit", "security"], &history, &envs);
     assert_eq!(code, Some(0), "{out} {err}");
     assert!(out.contains("[OK] audyt security"), "{out}");
-    assert!(out.contains("4 SKIP"), "{out}");
+    assert!(out.contains("5 SKIP"), "{out}");
     assert!(out.contains("pierwszy audyt"), "{out}");
     // Drugi audyt: trend bez zmian; alias audyt działa tak samo.
     let (code, out, _) = run_bin_env(&["audyt", "security", "--json"], &history, &envs);
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("\"verdict\":\"OK\""), "{out}");
     assert!(out.contains("\"trend\":\"same\""), "{out}");
-    assert!(out.contains("\"skipped\":4"), "{out}");
+    assert!(out.contains("\"skipped\":5"), "{out}");
     // Historia i ostatni raport; pliki 0600.
     let (code, out, _) = run_bin_env(&["audit", "history"], &history, &envs);
     assert_eq!(code, Some(0), "{out}");
@@ -1132,4 +1133,34 @@ HTTPServer((host, int(port)), H).serve_forever()
         .args(["-TERM", &pid.to_string()])
         .status();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_meth_synthetic_json_and_app() {
+    let dir = temp_dir("meth");
+    let home = dir.join("home");
+    let history = dir.join("history.rdza");
+    let file = dir.join("synthetic");
+    std::fs::write(&file, zlom_ai::meth::synthetic_elf()).unwrap();
+    let missing_rdza = dir.join("nie-ma-rdzy");
+    let envs: Vec<(&str, &str)> = vec![
+        ("ZLOM_AI_HOME", home.to_str().unwrap()),
+        ("ZLOM_AI_RDZA", missing_rdza.to_str().unwrap()),
+    ];
+    // Syntetyczny ELF: WARN za .symtab, kod wyjścia 1.
+    let (code, out, err) = run_bin_env(&["test", "meth", file.to_str().unwrap()], &history, &envs);
+    assert_eq!(code, Some(1), "{out} {err}");
+    assert!(out.contains("[WARN] meth"), "{out}");
+    assert!(out.contains(".symtab"), "{out}");
+    assert!(out.contains("wbudowany parser"), "{out}");
+    assert!(home.join("tests/meth-hashes.rdza").is_file());
+    // JSON + alias meth.
+    let (code, out, _) = run_bin_env(&["meth", file.to_str().unwrap(), "--json"], &history, &envs);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("\"verdict\":\"WARN\""), "{out}");
+    assert!(out.contains("\"type\":\"ELF\""), "{out}");
+    // Aplikacja testowa meth-smoke.
+    let (code, out, err) = run_bin_env(&["test", "app", "meth-smoke"], &history, &envs);
+    assert_eq!(code, Some(0), "{out} {err}");
+    assert!(out.contains("meth-smoke"), "{out}");
 }

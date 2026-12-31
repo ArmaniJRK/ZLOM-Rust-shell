@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- ZLOM-AI 0.2.2: meth as the 5th security module of the
+  auditing app (`test meth [path]`, alias `meth`) — ELF/PE/APK
+  binary metadata offline, section entropy, .symtab,
+  PIE/NX/RELRO hardening, imports, SHA-256 change; prefers
+  `rdza meth analyze --json`, otherwise a built-in parser.
+  No payload signatures. audit security = 5 modules,
+  audit all = 17, SWAPSRV index 19 programs, meth-smoke
+  test app.
+
 - CX80 0.3.0: three new cores, Go, Java and PHP, just like the
   rest (src/cores/{go,java,php}.rs: rules, detection,
   parse/emit/check, 42 snippet) — 11 cores in total, the x11

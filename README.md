@@ -33,10 +33,10 @@ buduje się offline wszędzie, gdzie jest cargo (Linux, Termux).
   historia operacji, rejestr usług, dane aplikacji.
 - `Programs/zlom-dev` — ZLOM-DEV, centrum programistyczne: git,
   kompilacja i testy Rust, diagnostyka, integracja RDZA/COLA.
-- `Programs/zlom-ai` — ZLOM-AI 0.2.1, offline lokalny asystent
+- `Programs/zlom-ai` — ZLOM-AI 0.2.2, offline lokalny asystent
   i aplikacja audytująca, opcjonalna lokalna ollama tylko
   loopback; testy offline modułów i aplikacji testowych, audyt
-  łączny programów + ClamAV/auditd/Wazuh/OpenDKIM z trendem
+  łączny programów + ClamAV/auditd/Wazuh/OpenDKIM/meth z trendem
   i harmonogramem okresowego testowania (domyślnie wyłączonym),
   poprawki kodu regułami (dry-run/--apply z backupem) oraz
   samonauka na doświadczeniach i indeksie BM25 (nie trening

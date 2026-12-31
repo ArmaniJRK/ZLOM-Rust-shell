@@ -1,4 +1,4 @@
-.TH ZLOM-AI 1 "2026-12-31" "zlom-ai 0.2.1" "ZLOM"
+.TH ZLOM-AI 1 "2026-12-31" "zlom-ai 0.2.2" "ZLOM"
 .SH NAZWA
 zlom\-ai \- offline asystent ZLOM\-AI: wiedza/reguły, testy offline, poprawki kodu, samonauka
 .SH SKŁADNIA
@@ -21,6 +21,8 @@ zlom\-ai \- offline asystent ZLOM\-AI: wiedza/reguły, testy offline, poprawki k
 .B zlom-ai test opendkim [--config PLIK] [--message PLIK.eml] [--dns]
 .br
 .B zlom-ai test opendkim config [--apply]
+.br
+.B zlom-ai test meth [SCIEZKA]
 .br
 .B zlom-ai audit all|security|modules [--json] [--notify]
 .br
@@ -46,7 +48,7 @@ z backupem) oraz samonauka na lokalnych doświadczeniach i indeksie BM25
 (wagi reguł, nie trening modelu językowego; nie omija zgody na zapis).
 .SH AUDYT I HARMONOGRAM
 audit all to łączny audyt 12 programów i modułów bezpieczeństwa
-ClamAV/auditd/Wazuh/OpenDKIM z trendem i historią; SKIP (brak
+ClamAV/auditd/Wazuh/OpenDKIM/meth z trendem i historią; SKIP (brak
 narzędzia) nie jest porażką. Harmonogram okresowego testowania
 jest domyślnie wyłączony; audit schedule --apply instaluje ZLOM
 cron, systemd user timer albo daemon. Przy starcie zlom-ai
@@ -61,7 +63,9 @@ JSON
 .SH ŚRODOWISKO
 ZLOM_AI_OLLAMA, ZLOM_AI_NO_HISTORY, ZLOM_AI_HOME, ZLOM_AI_TEST_APPS,
 ZLOM_AI_TEST_TIMEOUT_SECS, ZLOM_AI_CLAMSCAN, ZLOM_AI_AUDITCTL,
-ZLOM_AI_WAZUH_HOME, ZLOM_AI_OPENDKIM, SWAPSRV_AUTOSTART
+ZLOM_AI_WAZUH_HOME, ZLOM_AI_OPENDKIM, ZLOM_AI_RDZA,
+ZLOM_AI_METH_BINARIES (none wyłącza odkrywanie binarek meth),
+SWAPSRV_AUTOSTART
 (0 wyłącza autostart SWAPSRV), SWAPSRV_BIN, SWAPSRV_HOME
 .SH PLIKI
 ~/.zlom-ai/history.rdza, ~/.zlom-ai/tests/, ~/.zlom-ai/test-apps-work/,

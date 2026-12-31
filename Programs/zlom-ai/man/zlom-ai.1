@@ -1,4 +1,4 @@
-.TH ZLOM-AI 1 "2026" "zlom-ai 0.2.1" "ZLOM"
+.TH ZLOM-AI 1 "2026" "zlom-ai 0.2.2" "ZLOM"
 .SH NAZWA
 zlom-ai \- offline'owy lokalny asystent ZLOM (rdzeń Rust + rdzeń MOULD)
 .SH SKŁADNIA
@@ -60,6 +60,7 @@ dostępna i projekt ma Cargo.rdza). Raporty w ~/.zlom-ai/tests/,
 .B test apps | test app \fInazwa\fR [\-\-apply]
 Aplikacje testowe (buggy-rust, mould-ok, cx80-mix,
 clamav-smoke, audit-smoke, wazuh-smoke, opendkim-smoke,
+meth-smoke,
 translations-smoke) w kopii roboczej; oryginał w repo
 nietknięty.
 .TP
@@ -89,6 +90,15 @@ selektora tylko za jawnym \fB\-\-dns\fR.
 Proponowana konfiguracja OpenDKIM dry-run; \fB\-\-apply\fR
 z backupem, kluczy nie generuje, usług nie restartuje.
 .TP
+.B test meth [\fIsciezka\fR]
+Meth: metadata binarek ELF/PE/APK offline (sekcje z entropią,
+importy, hardening PIE/NX/RELRO); bez ścieżki binarki
+ekosystemu. Preferuje rdza meth analyze \-\-json, inaczej
+wbudowany parser. Heurystyki bez sygnatur payloadów:
+entropia sekcji > 7,2, .symtab/.strtab, brak PIE/NX/RELRO,
+niedeklarowane importy sieciowe, zmiana SHA\-256.
+Alias: meth. Kody: OK=0, WARN=1, ERROR=2, SKIP=3.
+.TP
 .B test fix [\fIsciezka\fR|app \fInazwa\fR] [\-\-apply] [\-\-rounds N]
 Pętla test\->poprawka\->retest, domyślnie dry-run, maks. 3 rundy.
 .TP
@@ -106,7 +116,7 @@ samonauka nie omija zgody na zapis kodu.
 .B \-h, \-\-help | \-\-version
 .SH AUDYT I HARMONOGRAM
 audit all to łączny audyt 12 programów i modułów bezpieczeństwa
-ClamAV/auditd/Wazuh/OpenDKIM z trendem i historią; SKIP (brak
+ClamAV/auditd/Wazuh/OpenDKIM/meth z trendem i historią; SKIP (brak
 narzędzia) nie jest porażką. Harmonogram okresowego testowania
 jest domyślnie wyłączony; audit schedule --apply instaluje ZLOM
 cron, systemd user timer albo daemon. Przy starcie zlom-ai

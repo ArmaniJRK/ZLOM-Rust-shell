@@ -122,6 +122,16 @@ pub fn suggest(context: &str, cwd: Option<&Path>, lang: Lang) -> Vec<String> {
         push!("zlom-ai test opendkim   # config/prawa kluczy/nagłówek offline".into());
         push!("zlom-ai test opendkim config   # proponowana konfiguracja (dry-run)".into());
     }
+    if ctx.contains("meth")
+        || ctx.contains("symtab")
+        || ctx.contains("entropia")
+        || ctx.contains("metadata binarek")
+        || ctx.contains("binary metadata")
+        || ctx.contains("hardening")
+    {
+        push!("zlom-ai test meth   # metadata binarek ekosystemu offline".into());
+        push!("zlom-ai test meth PLIK   # jedna binarka ELF/PE/APK".into());
+    }
     if ctx.contains("git")
         || ctx.contains("commit")
         || ctx.contains("merge")

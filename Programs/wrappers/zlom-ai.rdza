@@ -5,12 +5,12 @@
 # tego — rejestracja/IPC idą tylko do lokalnego SWAPSRV albo lokalnie.
 wrapper {
     name = "zlom-ai"
-    version = "0.2.1"
-    description = "Lokalny asystent offline i aplikacja audytująca: wiedza/reguły, explain/suggest/doctor, testy offline, audyt ekosystemu z harmonogramem, poprawki kodu, samonauka, ClamAV/auditd/Wazuh/OpenDKIM"
+    version = "0.2.2"
+    description = "Lokalny asystent offline i aplikacja audytująca: wiedza/reguły, explain/suggest/doctor, testy offline, audyt ekosystemu z harmonogramem, poprawki kodu, samonauka, ClamAV/auditd/Wazuh/OpenDKIM/meth"
     command = ["zlom-ai"]
-    capabilities = ["assistant", "offline", "explain", "suggest", "testing", "fixing", "learning", "clamav", "antivirus", "auditd", "wazuh", "opendkim", "audit", "schedule", "swapsrv-index"]
-    publish = ["zlom-ai.events", "zlom-ai.test.results", "zlom-ai.fix.reports", "zlom-ai.learn.stats", "zlom-ai.clamav.results", "zlom-ai.auditd.results", "zlom-ai.wazuh.results", "zlom-ai.opendkim.results", "zlom-ai.audit.results", "zlom-ai.audit.schedule"]
-    subscribe = ["zlom-ai.ask", "zlom-ai.test.run", "zlom-ai.fix.plan", "zlom-ai.learn.teach", "zlom-ai.clamav.scan", "zlom-ai.auditd.audit", "zlom-ai.wazuh.audit", "zlom-ai.opendkim.audit", "zlom-ai.audit.run", "zlom-ai.audit.schedule.set"]
+    capabilities = ["assistant", "offline", "explain", "suggest", "testing", "fixing", "learning", "clamav", "antivirus", "auditd", "wazuh", "opendkim", "meth", "audit", "schedule", "swapsrv-index"]
+    publish = ["zlom-ai.events", "zlom-ai.test.results", "zlom-ai.fix.reports", "zlom-ai.learn.stats", "zlom-ai.clamav.results", "zlom-ai.auditd.results", "zlom-ai.wazuh.results", "zlom-ai.opendkim.results", "zlom-ai.meth.results", "zlom-ai.audit.results", "zlom-ai.audit.schedule"]
+    subscribe = ["zlom-ai.ask", "zlom-ai.test.run", "zlom-ai.fix.plan", "zlom-ai.learn.teach", "zlom-ai.clamav.scan", "zlom-ai.auditd.audit", "zlom-ai.wazuh.audit", "zlom-ai.opendkim.audit", "zlom-ai.meth.analyze", "zlom-ai.audit.run", "zlom-ai.audit.schedule.set"]
     autonomous = true
     restart = "never"
     heartbeat_secs = 15
